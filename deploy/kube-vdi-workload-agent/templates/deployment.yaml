@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "kube-vdi-workload-agent.name" . }}
+  labels:
+    {{- include "kube-vdi-workload-agent.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kube-vdi-workload-agent.name" . }}
+  template:
+    metadata:
+      labels:
+        {{- include "kube-vdi-workload-agent.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      # No ServiceAccount token is mounted: the agent makes no Kubernetes
+      # API calls and is granted no RBAC permissions of its own (AC #3).
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # distroless nonroot images set USER nonroot (a name, not a UID);
+        # kubelet can't verify non-root from a name alone under
+        # runAsNonRoot, so pin the numeric UID/GID explicitly.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: TUNNEL_BACKEND_URL
+              value: {{ required "tunnelBackendUrl is required (portal backend base URL reachable from the workload cluster)" .Values.tunnelBackendUrl | quote }}
+            - name: TUNNEL_BOOTSTRAP_TOKEN
+              value: {{ .Values.tunnelBootstrapToken | quote }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

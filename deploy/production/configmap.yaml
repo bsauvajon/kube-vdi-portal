@@ -1,0 +1,39 @@
+# Non-secret configuration boundary for the portal backend.
+# Override values per-environment via `kustomize edit set configmap` or an overlay
+# patch; do not put secrets (tokens, client secrets) in this file — see secret.yaml.example.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: portal-backend-config
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+data:
+  NFS_MOUNT_PATH: "/mnt/nfs"
+  CLAMAV_HOST: "clamav.kube-vdi.svc.cluster.local"
+  CLAMAV_PORT: "3310"
+  KANIKO_SERVICE_ACCOUNT: "kaniko-builder"
+  DEV_MODE: "false"
+  # Comma-separated list of allowed browser origins for CORS. Must be set to the
+  # real production frontend origin(s); do not leave as "*" or the sandbox default.
+  PORTAL_ALLOWED_ORIGINS: "__FRONTEND_ORIGIN__"
+  OIDC_ISSUER: "__OIDC_ISSUER__"
+  OIDC_AUDIENCE: "__OIDC_AUDIENCE__"
+  OIDC_JWKS_URL: "__OIDC_JWKS_URL__"
+  # Operator console access (Epic 7). A caller reaching /api/v1/operator/* is an
+  # operator if ANY of these matches: its `groups` claim contains
+  # OIDC_OPERATOR_GROUP, its `email` claim is in OPERATOR_EMAILS
+  # (case-insensitive), or its `sub` is in OPERATOR_SUBJECTS. Emails/subjects are
+  # comma-separated.
+  #
+  # Leaving all three empty is FAIL-CLOSED: every caller gets 403. That is
+  # deliberate — an unconfigured deployment must lock the console rather than
+  # open it. OIDC_OPERATOR_GROUP has no default for the same reason.
+  OIDC_OPERATOR_GROUP: "__OPERATOR_GROUP__"
+  OPERATOR_EMAILS: "__OPERATOR_EMAILS__"
+  OPERATOR_SUBJECTS: "__OPERATOR_SUBJECTS__"
+  # Fetched by cloud-init on guest VM first boot (session_controller.go's
+  # buildCloudInitUserData) to install kube-vdi-agent — served by the backend
+  # itself (HandleAgentBinaryDownload) so no extra NetworkPolicy is needed,
+  # the zero-trust per-namespace policy already allows egress to portal-backend.
+  AGENT_BINARY_URL: "http://portal-backend.kube-vdi.svc.cluster.local:8080/api/v1/internal/agent/binary"

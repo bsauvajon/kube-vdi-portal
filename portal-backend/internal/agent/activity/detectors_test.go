@@ -1,0 +1,161 @@
+package activity
+
+import (
+	"testing"
+	"time"
+)
+
+func TestParseXprintidle(t *testing.T) {
+	tests := []struct {
+		name    string
+		out     string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"plain", "12345\n", 12345 * time.Millisecond, false},
+		{"padded", "  500  ", 500 * time.Millisecond, false},
+		{"zero", "0", 0, false},
+		{"garbage", "abc", 0, true},
+		{"empty", "", 0, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseXprintidle(tc.out)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q", tc.out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("parseXprintidle(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseGPUUtil(t *testing.T) {
+	tests := []struct {
+		name      string
+		out       string
+		threshold float64
+		want      bool
+	}{
+		{"all idle", "0\n5\n", 10, false},
+		{"one busy", "0\n50\n", 10, true},
+		{"exactly threshold", "10\n", 10, true},
+		{"skips garbage line", "N/A\n15\n", 10, true},
+		{"empty", "", 10, false},
+		{"whitespace", "  \n  ", 10, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseGPUUtil(tc.out, tc.threshold); got != tc.want {
+				t.Errorf("parseGPUUtil(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCPUStat(t *testing.T) {
+	// cpu user nice system idle iowait irq softirq ...
+	out := "cpu  100 0 100 700 100 0 0 0 0 0\ncpu0 50 0 50 350 50 0 0\n"
+	idle, total, err := parseCPUStat(out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// idle = idle(700) + iowait(100) = 800; total = sum = 1000.
+	if idle != 800 {
+		t.Errorf("idle = %d, want 800", idle)
+	}
+	if total != 1000 {
+		t.Errorf("total = %d, want 1000", total)
+	}
+
+	if _, _, err := parseCPUStat("garbage\n"); err == nil {
+		t.Error("expected error when no cpu line present")
+	}
+	if _, _, err := parseCPUStat("cpu 1 2 notanumber\n"); err == nil {
+		t.Error("expected error on non-numeric field")
+	}
+}
+
+func TestCPUBusyFrom(t *testing.T) {
+	tests := []struct {
+		name                         string
+		idle1, total1, idle2, total2 uint64
+		want                         float64
+	}{
+		// 1000 total delta, 200 idle delta => 80% busy.
+		{"busy", 0, 0, 200, 1000, 80},
+		// 1000 total delta, 1000 idle delta => 0% busy.
+		{"idle", 0, 0, 1000, 1000, 0},
+		// non-positive delta guards to 0.
+		{"no delta", 500, 1000, 500, 1000, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cpuBusyFrom(tc.idle1, tc.total1, tc.idle2, tc.total2); got != tc.want {
+				t.Errorf("cpuBusyFrom = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyTmuxPanes(t *testing.T) {
+	tests := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"job running", "bash\nvim\n", true},
+		{"only shells", "bash\nzsh\n", false},
+		{"login shell", "-bash\n", false},
+		{"empty", "", false},
+		{"blank lines", "\n\n", false},
+		{"python job", "python3\n", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyTmuxPanes(tc.out); got != tc.want {
+				t.Errorf("classifyTmuxPanes(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsShell(t *testing.T) {
+	for _, cmd := range []string{"bash", "zsh", "sh", "-bash", "fish", "tmux"} {
+		if !isShell(cmd) {
+			t.Errorf("isShell(%q) = false, want true", cmd)
+		}
+	}
+	for _, cmd := range []string{"vim", "python3", "node", "make", "ssh"} {
+		if isShell(cmd) {
+			t.Errorf("isShell(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestParseScreenList(t *testing.T) {
+	tests := []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"detached session", "There is a screen on:\n\t12345.pts-0.host\t(Detached)\n1 Socket in /run/screen.\n", true},
+		{"attached session", "\t999.tty1.host\t(Attached)\n", true},
+		{"none", "No Sockets found in /run/screen.\n", false},
+		{"empty", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseScreenList(tc.out); got != tc.want {
+				t.Errorf("parseScreenList(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+}

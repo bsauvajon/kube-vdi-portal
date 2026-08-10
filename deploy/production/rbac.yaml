@@ -1,0 +1,163 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: portal-backend
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+---
+# Cluster-scoped rules only: resource types that have no namespace (Namespace itself,
+# PriorityClass) and therefore cannot be granted via a namespaced RoleBinding. Bound
+# cluster-wide because there's no narrower scope for these resource *types* — this does
+# NOT grant access to per-user data (secrets, pods, etc.), see the namespaced ClusterRole
+# below for that.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kube-vdi-portal-backend-cluster
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+rules:
+  - apiGroups: [""]
+    # update/patch: EnsureNamespace re-labels an existing namespace on repeat calls.
+    # delete: rollback path when RBAC/NetworkPolicy provisioning fails after namespace creation.
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["scheduling.k8s.io"]
+    resources: ["priorityclasses"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # PersistentVolume is cluster-scoped like Namespace/PriorityClass above — a namespaced
+  # RoleBinding (even one referencing a ClusterRole) cannot grant permissions on it, so
+  # the per-user JuiceFS PV that EnsureNamespace provisions (internal/api/k8s.go) must be
+  # granted here, not in the namespaced ClusterRole below.
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get", "list", "watch", "create", "update"]
+  # Residual risk (accepted, documented): Kubernetes RBAC's "create" verb has no
+  # resourceNames/namespace-pattern restriction, so this "create rolebindings" grant
+  # is unavoidably cluster-wide even though RoleBinding is a namespaced resource — the
+  # backend needs it to bootstrap the very first RoleBinding in a brand-new vdi-<hash>
+  # namespace (chicken-and-egg: no narrower binding exists there yet). The blast radius
+  # is bounded by the "bind" rule below: a RoleBinding created anywhere (including
+  # kube-system) can only ever reference the kube-vdi-portal-backend-namespaced
+  # ClusterRole, never escalate to cluster-admin or any other permission set.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "list", "watch", "create"]
+  # Kubernetes' RBAC escalation guard requires explicit "bind" on the specific
+  # ClusterRole before a subject can reference it in a RoleBinding it doesn't
+  # already hold — without this, EnsureRBAC's RoleBinding creation is Forbidden.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    verbs: ["bind"]
+    resourceNames: ["kube-vdi-portal-backend-namespaced"]
+  # Read-only, cluster-wide: the reconciliation loops in internal/controllers
+  # (SessionController.Start, ImageController, BatchController, sweeper,
+  # scheduling) List() VdiSessions/VdiBuildJobs/VdiBatchJobs without a
+  # namespace to reconcile across every user's vdi-<hash> namespace at once,
+  # and VdiProfile is itself cluster-scoped (Get with no namespace). A
+  # namespaced RoleBinding can never authorize either of those: Kubernetes
+  # RBAC requires a ClusterRoleBinding for any cluster-scoped resource or any
+  # cross-namespace List/Watch on a namespaced resource, regardless of which
+  # ClusterRole a RoleBinding references. Mutations (create/update/delete)
+  # stay on the per-namespace ClusterRole below, so a compromised backend pod
+  # still can't write into a namespace it's not bound to.
+  - apiGroups: ["vdi.corp.internal"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch"]
+  # VdiSizeProfile (Story 7.4) is cluster-scoped, so the operator CRUD in
+  # internal/api/operator_handler.go cannot be authorized through the
+  # per-namespace ClusterRole/RoleBinding — a RoleBinding can never grant a
+  # write to a cluster-scoped resource. These writes therefore need their own
+  # narrow cluster rule. It is deliberately restricted to vdisizeprofiles only
+  # and does NOT widen the blanket get/list/watch rule above nor the "resources:
+  # ['*']" mutation rules: a compromised backend pod still cannot mutate any
+  # other VDI resource cluster-wide, only this single sizing table the operator
+  # console manages.
+  - apiGroups: ["vdi.corp.internal"]
+    resources: ["vdisizeprofiles"]
+    verbs: ["create", "update", "patch", "delete"]
+  # Global GPO policy (Story 7.5) is stored on the cluster-scoped "global"
+  # VdiProfile, so the same RoleBinding limitation applies: the operator
+  # console's GPO writes in internal/api/operator_gpo.go need their own
+  # narrow cluster rule. Restricted to vdiprofiles only, and to
+  # create/update/patch (no delete — the operator console never deletes a
+  # VdiProfile), so it does NOT widen the blanket get/list/watch rule above
+  # nor the "resources: ['*']" mutation rules below.
+  - apiGroups: ["vdi.corp.internal"]
+    resources: ["vdiprofiles"]
+    verbs: ["create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kube-vdi-portal-backend-cluster
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kube-vdi-portal-backend-cluster
+subjects:
+  - kind: ServiceAccount
+    name: portal-backend
+    namespace: kube-vdi
+---
+# Namespaced rules: everything the controllers in internal/controllers touch per
+# user (vdi-<hash>) namespace. This ClusterRole is a reusable template — it is NEVER
+# bound cluster-wide. The backend binds it into each vdi-<hash> namespace at namespace
+# creation time via a per-namespace RoleBinding (see EnsureRBAC in internal/api/k8s.go),
+# so a compromised backend pod only ever has these permissions inside namespaces it
+# actually manages, not cluster-wide (e.g. not in kube-system or other tenants).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kube-vdi-portal-backend-namespaced
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "services", "configmaps", "events", "persistentvolumeclaims"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # ExecInPod (internal/api/pod_exec.go) shells into the file-explorer pod for
+  # every browse/upload/download and into the quarantine-sweeper pod on each
+  # sweep. pods/exec only supports "create" (it's an upgrade-to-SPDY subresource),
+  # and it is not covered by the "pods" rule above — a separate resource entirely.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # EnsureRBAC (internal/api/k8s.go) creates a Kaniko builder ServiceAccount in
+  # every new user namespace — without this rule the very first EnsureNamespace
+  # call on a brand-new namespace fails Forbidden, since no other rule in this
+  # ClusterRole grants the ServiceAccount resource type.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "list", "watch", "create"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  # DNS-based (toFQDNs) egress for the NFS server, since a vanilla NetworkPolicy's
+  # ipBlock.cidr only accepts a literal IP/CIDR, never the NFS server's DNS name
+  # (see ensureNfsCiliumEgressPolicy in internal/api/k8s.go). Best-effort: absent
+  # on non-Cilium clusters, where the CRD itself won't exist either.
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachines", "virtualmachineinstances"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["subresources.kubevirt.io"]
+    resources: ["virtualmachineinstances/vnc", "virtualmachines/start", "virtualmachines/stop"]
+    verbs: ["get", "update"]
+  - apiGroups: ["vdi.corp.internal"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

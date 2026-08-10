@@ -1,0 +1,69 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vditransfercases.vdi.corp.internal
+spec:
+  group: vdi.corp.internal
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - user
+                - direction
+                - fileName
+                - subPath
+              properties:
+                user:
+                  type: string
+                direction:
+                  type: string
+                  enum: ["UPLOAD", "DOWNLOAD"]
+                fileName:
+                  type: string
+                subPath:
+                  type: string
+            status:
+              type: object
+              properties:
+                state:
+                  type: string
+                  enum: ["ANALYSE EN COURS", "APPROUVÉ", "ATTENTE VALIDATION", "REJETÉ"]
+                sizeBytes:
+                  type: integer
+                  format: int64
+                scanSignature:
+                  type: string
+                reviewReason:
+                  type: string
+                message:
+                  type: string
+                startedAt:
+                  type: string
+                completedAt:
+                  type: string
+                # Operator review decision (Story 7.2). These MUST stay declared
+                # here: the schema is structural with no
+                # x-kubernetes-preserve-unknown-fields, so any status field
+                # missing from this list is silently pruned on write.
+                reviewedBy:
+                  type: string
+                reviewDecisionReason:
+                  type: string
+                reviewedAt:
+                  type: string
+      subresources:
+        status: {}
+  scope: Namespaced
+  names:
+    plural: vditransfercases
+    singular: vditransfercase
+    kind: VdiTransferCase
+    shortNames:
+      - vtc

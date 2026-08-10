@@ -1,0 +1,42 @@
+# Default values for kube-vdi-workload-agent.
+
+replicaCount: 1
+
+image:
+  repository: kube-vdi-workload-agent
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# tunnelBackendUrl is the portal backend's base URL (e.g.
+# https://portal.example.internal) reachable from the workload cluster.
+# The agent appends /api/v1/internal/tunnel/token and .../connect itself.
+# It has no default: the chart intentionally fails to render without it.
+tunnelBackendUrl: ""
+
+# tunnelBootstrapToken is the pre-shared token used to authenticate the agent's
+# initial token requests to the backend (AD-5). If set, the portal backend
+# must have TUNNEL_BOOTSTRAP_TOKEN set to the same value in its environment.
+tunnelBootstrapToken: ""
+
+# recommendedNamespace documents the namespace this chart's release is
+# expected to be installed into. It is not enforced by the chart itself
+# (Helm always installs into whatever --namespace/-n the caller passes),
+# but portal-backend/internal/api/k8s.go's EnsureNetworkPolicies (Task 7)
+# hardcodes this same value to build the per-user-namespace NetworkPolicy
+# ingress whitelist admitting this agent's pods when cross-cluster mode is
+# enabled — keep the two in sync if you rename it.
+recommendedNamespace: kube-vdi-workload-agent
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 32Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+podLabels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

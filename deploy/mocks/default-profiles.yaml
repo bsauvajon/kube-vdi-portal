@@ -1,0 +1,65 @@
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiProfile
+metadata:
+  name: default
+spec:
+  displayName: "Debian Desktop"
+  description: "Environnement de bureau Debian XFCE standard."
+  image: "registry.local/vdi/base-debian:latest"
+  defaultResources:
+    cpu: "2"
+    ram: "8Gi"
+---
+# Reserved global GPO profile (Story 7.5, AC1) — not a bootable image, hence
+# the sentinel image/defaultResources values. Excluded from GetVdiProfiles
+# and rejected as a session profileName (portal-backend/internal/api/gpo.go).
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiProfile
+metadata:
+  name: global
+spec:
+  displayName: "Politiques globales"
+  description: "Politique GPO globale appliquée à toutes les sessions VDI, sauf surcharge par le profil d'image (Story 7.5)."
+  image: "n/a"
+  defaultResources:
+    cpu: "0"
+    ram: "0"
+  clipboardEnabled: true
+---
+# VdiSizeProfile seeding (Story 7.4, AC1). These are the exact T-shirt values
+# that were previously hard-coded across the codebase, so no existing session
+# changes size after this story ships. metadata.name is lowercase — Kubernetes
+# object names cannot be "Light" etc.
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSizeProfile
+metadata:
+  name: light
+spec:
+  displayName: "Light"
+  description: "1 CPU, 2 Go de RAM"
+  cpu: "1"
+  ram: "2Gi"
+  order: 1
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSizeProfile
+metadata:
+  name: standard
+spec:
+  displayName: "Standard"
+  description: "2 CPU, 4 Go de RAM"
+  cpu: "2"
+  ram: "4Gi"
+  order: 2
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSizeProfile
+metadata:
+  name: gpu
+spec:
+  displayName: "GPU"
+  description: "4 CPU, 8 Go de RAM, 1 GPU"
+  cpu: "4"
+  ram: "8Gi"
+  gpu: "1"
+  order: 3

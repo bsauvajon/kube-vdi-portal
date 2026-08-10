@@ -1,0 +1,41 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vdiworkloadclusters.vdi.corp.internal
+spec:
+  group: vdi.corp.internal
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - kubeconfigSecret
+              properties:
+                kubeconfigSecret:
+                  type: string
+                backendURL:
+                  type: string
+            status:
+              type: object
+              properties:
+                status:
+                  type: string
+                nodeCount:
+                  type: integer
+                lastConnected:
+                  type: string
+      subresources:
+        status: {}
+  scope: Cluster
+  names:
+    plural: vdiworkloadclusters
+    singular: vdiworkloadcluster
+    kind: VdiWorkloadCluster
+    shortNames:
+      - vcluster

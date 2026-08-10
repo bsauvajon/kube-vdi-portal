@@ -1,0 +1,74 @@
+# JuiceFS storage configuration boundary: replaces the NFS stand-in (storage.yaml)
+# as the backing store for all user home directories.
+#
+# Static provisioning only (no StorageClass): this file provides credentials
+# (juicefs-secret) plus one non-per-user PersistentVolume/PersistentVolumeClaim
+# pair mounting the JuiceFS filesystem *root* (no `subdir`), used exclusively by
+# the portal-backend Deployment itself so initUserHomeDir can mkdir/chown
+# per-user `users/<userId>` directories before any per-user workload exists.
+#
+# Per-user PVs/PVCs (mountOptions: [subdir=users/<userId>]) are NOT defined here
+# — they are provisioned programmatically per-namespace by EnsureNamespace
+# (see internal/api/k8s.go).
+#
+# Operator-facing knobs: fill in __JUICEFS_META_URL__ (Redis in-cluster for
+# sandbox, managed Redis for prod), __JUICEFS_STORAGE__/__JUICEFS_BUCKET__
+# (MinIO in-cluster for sandbox, S3 for prod), and the access/secret key pair
+# before applying. The JuiceFS filesystem itself must already be formatted
+# (`juicefs format ...`) once per environment — this manifest does not do that.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: juicefs-secret
+  namespace: kube-vdi
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+type: Opaque
+stringData:
+  name: "kube-vdi"
+  metaurl: "__JUICEFS_META_URL__"
+  storage: "__JUICEFS_STORAGE__"
+  bucket: "__JUICEFS_BUCKET__"
+  access-key: "__JUICEFS_ACCESS_KEY__"
+  secret-key: "__JUICEFS_SECRET_KEY__"
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: juicefs-pv-backend-root
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  capacity:
+    storage: "10Ti"
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: csi.juicefs.com
+    volumeHandle: juicefs-pv-backend-root
+    fsType: juicefs
+    nodePublishSecretRef:
+      name: juicefs-secret
+      namespace: kube-vdi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: juicefs-backend-root
+  namespace: kube-vdi
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: juicefs-pv-backend-root
+  resources:
+    requests:
+      storage: "10Ti"

@@ -1,0 +1,12 @@
+.git
+.serena
+node_modules
+# The vite outDir here is dist-operator, not dist — listing "dist" alone let a
+# stale local bundle into the build context.
+dist
+dist-operator
+# Never let a developer's local env into the image: vite reads .env* during the
+# `npm run build` that runs inside the builder stage.
+.env
+.env.*
+*.log

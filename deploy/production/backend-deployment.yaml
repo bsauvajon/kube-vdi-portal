@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: portal-backend
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  # Replica sizing configuration boundary — bump for HA; the backend is stateless
+  # (all state lives in CRDs), so it scales horizontally without coordination.
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: portal-backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: portal-backend
+        app.kubernetes.io/part-of: kube-vdi
+    spec:
+      serviceAccountName: portal-backend
+      securityContext:
+        runAsNonRoot: true
+        # distroless:nonroot resolves USER nonroot to UID/GID 65532, but that
+        # name is non-numeric in the image config — kubelet can't verify
+        # runAsNonRoot from a name, only a UID, hence the explicit values here.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: portal-backend
+          # Image reference configuration boundary — set via
+          # `kustomize edit set image kube-vdi-backend=<registry>/kube-vdi-backend:<tag>`
+          image: kube-vdi-backend:__IMAGE_TAG__
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: portal-backend-config
+            - secretRef:
+                name: portal-backend-secrets
+                optional: true
+          volumeMounts:
+            - name: nfs-home
+              mountPath: /mnt/nfs
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: nfs-home
+          persistentVolumeClaim:
+            claimName: juicefs-backend-root
+        - name: tmp
+          emptyDir: {}

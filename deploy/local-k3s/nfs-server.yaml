@@ -1,0 +1,50 @@
+# Serveur NFS in-cluster exportant le PVC JuiceFS partagé, pour le montage
+# futur des home directories des VMs KubeVirt (voir session_controller.go —
+# non encore consommé par un contrôleur, préparation en avance de phase).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nfs-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nfs-server
+  template:
+    metadata:
+      labels:
+        app: nfs-server
+    spec:
+      containers:
+      - name: nfs-server
+        image: itsthenetwork/nfs-server-alpine:latest
+        env:
+        - name: SHARED_DIRECTORY
+          value: /exports
+        ports:
+        - containerPort: 2049
+          name: nfs
+        - containerPort: 111
+          name: rpcbind
+        securityContext:
+          privileged: true
+        volumeMounts:
+        - name: backend-root
+          mountPath: /exports
+      volumes:
+      - name: backend-root
+        persistentVolumeClaim:
+          claimName: juicefs-backend-root
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nfs-server
+spec:
+  ports:
+  - port: 2049
+    name: nfs
+  - port: 111
+    name: rpcbind
+  selector:
+    app: nfs-server

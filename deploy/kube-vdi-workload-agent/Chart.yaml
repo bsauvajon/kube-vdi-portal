@@ -1,0 +1,10 @@
+apiVersion: v2
+name: kube-vdi-workload-agent
+description: >
+  Deploys the kube-vdi-workload-agent, a pure network relay that dials out
+  from the workload cluster to the portal backend's cross-cluster VNC
+  tunnel (AD-1). It makes no Kubernetes API calls and holds no RBAC
+  permissions of its own.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

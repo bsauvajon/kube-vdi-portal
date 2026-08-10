@@ -1,0 +1,131 @@
+# Requires Cilium as the cluster CNI. These policies grant the narrow egress paths
+# that a plain Kubernetes NetworkPolicy can't express without opening up to any
+# destination (`to: []`): the Kubernetes API server (identity-aware, no hardcoded
+# IP/CIDR) and cluster DNS.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: portal-backend-egress-apiserver-dns
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-backend
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # OIDC/JWKS egress: replace __OIDC_ISSUER_HOST__ with the FQDN of the identity
+    # provider set in OIDC_JWKS_URL / OIDC_ISSUER before applying (same substitution
+    # pattern as __IMAGE_TAG__ in kustomization.yaml). Without this rule, JWT
+    # verification will fail closed in production — Cilium denies egress by default
+    # once any egress rule exists for a selected endpoint.
+    - toFQDNs:
+        - matchPattern: "__OIDC_ISSUER_HOST__"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+# freshclam has to reach the ClamAV CDN or clamd never starts (see the
+# allow-clamav-egress rationale in networkpolicy.yaml). toFQDNs narrows the
+# plain policy's unavoidable 0.0.0.0/0:443 down to ClamAV's own domain.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: clamav-egress-dns-databases
+  labels:
+    app.kubernetes.io/name: clamav
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: clamav
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          # toFQDNs only works if Cilium's DNS proxy sees the replies, which
+          # requires an explicit dns rule on the DNS port - without it the
+          # FQDN rule below matches nothing and every download is denied.
+          rules:
+            dns:
+              - matchPattern: "*"
+    # database.clamav.net for the CVD/CDIFF downloads, current.cvd.clamav.net
+    # for the TXT record freshclam checks the version with.
+    - toFQDNs:
+        - matchPattern: "*.clamav.net"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: portal-frontend-egress-dns
+  labels:
+    app.kubernetes.io/name: portal-frontend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-frontend
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+---
+# Same as above for the operator console pod: its nginx must resolve
+# portal-backend before it can proxy /api/ to it.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: portal-operator-egress-dns
+  labels:
+    app.kubernetes.io/name: portal-operator
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-operator
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP

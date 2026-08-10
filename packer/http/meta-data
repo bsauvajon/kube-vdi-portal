@@ -1,0 +1,2 @@
+instance-id: base-debian-packer
+local-hostname: base-debian

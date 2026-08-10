@@ -1,0 +1,94 @@
+# Egress rules for the base-image-build Job (base-image-build-job.yaml).
+# default-deny-all (deploy/production/networkpolicy.yaml) blocks all egress
+# by default, including DNS — without these, the in-pod podman push to
+# local-registry.registry.svc.cluster.local can't resolve the name or reach
+# the registry namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-base-image-build-egress-registry
+  namespace: kube-vdi
+  labels:
+    app.kubernetes.io/name: base-image-build
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: base-image-build
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: registry
+      ports:
+        - port: 5000
+          protocol: TCP
+    # DNS resolution (CoreDNS) — required for both the ipBlock egress below
+    # and the podman registry push to resolve local-registry's DNS name.
+    # The CiliumNetworkPolicy below allows this too, but per Cilium's
+    # union-enforcement of both policy kinds (see comment there), the plain
+    # NetworkPolicy's default-deny still blocks port 53 without this rule.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Packer downloads the source Debian cloud image (iso_url) straight from
+    # cloud.debian.org over HTTPS — this is the only egress this Job
+    # needs to the public internet, unlike the always-on stack which is
+    # fully internal.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - port: 443
+          protocol: TCP
+        # provision.sh's apt-get update/install runs inside the QEMU guest.
+        # QEMU's slirp (user-mode) networking routes the guest's traffic
+        # through the host process itself, so it's subject to this pod's own
+        # egress policy just like any other outbound connection — hence port
+        # 80 for the plain-HTTP Debian archive/security mirrors.
+        - port: 80
+          protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: base-image-build-egress-dns
+  namespace: kube-vdi
+  labels:
+    app.kubernetes.io/name: base-image-build
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: base-image-build
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    # Cilium's own default-deny (endpointSelector match implies default-deny
+    # for this pod's egress) requires an explicit toEntities/toCIDR rule too,
+    # in addition to the plain NetworkPolicy ipBlock rule above — Cilium
+    # enforces the union of both policy types.
+    - toEntities:
+        - world
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "80"
+              protocol: TCP

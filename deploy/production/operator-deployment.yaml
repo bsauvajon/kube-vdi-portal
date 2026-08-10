@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: portal-operator
+  labels:
+    app.kubernetes.io/name: portal-operator
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: portal-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: portal-operator
+        app.kubernetes.io/part-of: kube-vdi
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # nginx-unprivileged resolves USER nginx to UID/GID 101, but that name
+        # is non-numeric in the image config — kubelet can't verify
+        # runAsNonRoot from a name, only a UID, hence the explicit values here.
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: portal-operator
+          # Image reference configuration boundary — set via
+          # `kustomize edit set image kube-vdi-operator=<registry>/kube-vdi-operator:<tag>`
+          # A distinct image from kube-vdi-frontend by design (ADR-05): the user
+          # portal's bundle must contain zero administrative code.
+          image: kube-vdi-operator:__IMAGE_TAG__
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: BACKEND_SERVICE_HOST
+              value: portal-backend
+            - name: BACKEND_SERVICE_PORT
+              value: "8080"
+          # Probes hit /operator/, not /: the bundle is built with
+          # base: '/operator/' and nginx serves it from a matching subdirectory,
+          # so the document root itself has no index.html.
+          readinessProbe:
+            httpGet:
+              path: /operator/
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /operator/
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          # The four writable paths nginx needs under a read-only root
+          # filesystem; dropping any of them makes the container crash on start.
+          volumeMounts:
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
+        - name: nginx-conf
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,26 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: vdi-interactive
+value: 1000
+globalDefault: false
+preemptionPolicy: Never
+description: "High priority for interactive VDI sessions (always)"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: vdi-batch-high
+value: 1001
+globalDefault: false
+preemptionPolicy: Never
+description: "High priority for batch jobs during off-peak hours (controller-managed eviction only)"
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: vdi-batch-normal
+value: 500
+globalDefault: false
+preemptionPolicy: Never
+description: "Normal priority for batch jobs during business hours (cannot preempt)"

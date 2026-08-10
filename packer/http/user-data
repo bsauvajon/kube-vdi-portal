@@ -1,0 +1,22 @@
+#cloud-config
+users:
+  - name: debian
+    uid: 1500
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: false
+
+chpasswd:
+  expire: false
+  users:
+    - name: debian
+      password: packer
+      type: text
+
+ssh_pwauth: true
+
+growpart:
+  mode: auto
+  devices: ["/"]
+
+resize_rootfs: true
