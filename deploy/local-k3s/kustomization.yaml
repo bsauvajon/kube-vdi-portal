@@ -1,0 +1,171 @@
+# Overlay 100% in-cluster pour `make local-up-k3s`.
+# Réutilise tel quel le socle de deploy/production/ (RBAC, backend, frontend,
+# clamav, networkpolicy, secret/PV/PVC JuiceFS) et ajoute les ressources
+# spécifiques au dev local (Redis/MinIO, NFS server, profils/snippets VDI,
+# IngressRoute Traefik). Le registre local et Keycloak vivent dans leurs
+# propres namespaces et sont appliqués séparément par scripts/local-setup-k3s.sh
+# pour ne pas subir le transformer `namespace:` ci-dessous.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kube-vdi
+
+resources:
+  - ../production/namespace.yaml
+  - ../production/rbac.yaml
+  - ../production/juicefs.yaml
+  - ../production/clamav.yaml
+  - ../production/configmap.yaml
+  - ../production/backend-deployment.yaml
+  - ../production/backend-service.yaml
+  - ../production/frontend-deployment.yaml
+  - ../production/frontend-service.yaml
+  - ../production/operator-deployment.yaml
+  - ../production/operator-service.yaml
+  - ../production/networkpolicy.yaml
+  - ../production/ciliumnetworkpolicy.yaml
+  - juicefs-backends.yaml
+  - networkpolicy-juicefs.yaml
+  - nfs-server.yaml
+  - profiles-snippets.yaml
+  - ingressroute.yaml
+
+images:
+  - name: kube-vdi-backend
+    newTag: local
+  - name: kube-vdi-frontend
+    newTag: local
+  - name: kube-vdi-operator
+    newTag: local
+
+patches:
+  - target:
+      kind: Deployment
+      name: portal-backend
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target:
+      kind: Deployment
+      name: portal-frontend
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target:
+      kind: Deployment
+      name: portal-operator
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target:
+      kind: ConfigMap
+      name: portal-backend-config
+    patch: |-
+      - op: replace
+        path: /data/PORTAL_ALLOWED_ORIGINS
+        # __LOCAL_HOST__ substitué par scripts/local-setup-k3s.sh (IP externe
+        # + sslip.io) — cohérent avec l'issuer Keycloak et le build arg frontend.
+        # La console d'exploitation est servie sous /operator/ sur ce même
+        # host (routage par chemin, cf. ADR-05 / story 7.1) : même origine,
+        # donc rien à ajouter ici. Les serveurs de dev (:5173 et :5174) sont
+        # déjà autorisés en dur par parseAllowedOrigins (router.go).
+        value: "https://__LOCAL_HOST__"
+      - op: replace
+        path: /data/OIDC_ISSUER
+        value: "https://__LOCAL_HOST__/keycloak/realms/vdi"
+      - op: replace
+        path: /data/OIDC_AUDIENCE
+        value: "vdi-portal"
+      - op: replace
+        path: /data/OIDC_JWKS_URL
+        value: "http://keycloak.keycloak.svc.cluster.local:8080/keycloak/realms/vdi/protocol/openid-connect/certs"
+      # Keycloak (deploy/keycloak/realm-export.template.json) émet une vraie
+      # claim `groups` via un group-membership mapper — le contournement par
+      # allowlist d'e-mails (nécessaire avec Dex, cf. story 7.1 Dev Notes)
+      # n'est donc plus utile ici.
+      - op: replace
+        path: /data/OIDC_OPERATOR_GROUP
+        value: "vdi-operators"
+      - op: replace
+        path: /data/OPERATOR_EMAILS
+        value: ""
+      - op: replace
+        path: /data/OPERATOR_SUBJECTS
+        value: ""
+      # Absent de la base production (le NFS de prod est externe au cluster) :
+      # SessionController.buildCloudInitUserData exige nfsServerAddr pour monter
+      # le home NFS du VMI invité, sans quoi la session ne démarre jamais
+      # ("nfsServerAddr is required for guest NFS home mount"). En local-k3s le
+      # serveur NFS tourne in-cluster (deploy/local-k3s/nfs-server.yaml).
+      - op: add
+        path: /data/NFS_SERVER_ADDR
+        value: "nfs-server.kube-vdi.svc.cluster.local"
+      # isKvmEnabled() (image_controller.go) fait un os.Stat("/dev/kvm") dans
+      # le conteneur portal-backend lui-même, qui n'a pas /dev/kvm monté et
+      # retourne donc toujours false même quand le nœud le supporte. Sans ce
+      # override, Packer bascule sur l'accélérateur "tcg" (émulation logicielle)
+      # pour customiser les images, trop lent pour booter dans le
+      # ssh_timeout de 10m du template.
+      - op: add
+        path: /data/KVM_ENABLED
+        value: "true"
+  # Keycloak tourne in-cluster (namespace keycloak, port 8080) : la règle
+  # toFQDNs de production visait un IdP externe joignable en HTTPS. On la
+  # remplace par une règle toEndpoints ciblant directement le pod Keycloak.
+  # `toEntities: host` ajouté à la règle apiserver (index 0) : sur un k3s
+  # single-node, l'apiserver tourne sur le nœud lui-même, et Cilium résout ce
+  # trafic en identité `reserved:host` plutôt que `reserved:kube-apiserver` —
+  # sans quoi la connexion est droppée (`cilium monitor`: "Policy denied ...
+  # identity X->host"). Non pertinent en production (apiserver sur un nœud
+  # dédié), d'où le patch confiné à cet overlay local.
+  - target:
+      kind: CiliumNetworkPolicy
+      name: portal-backend-egress-apiserver-dns
+    patch: |-
+      - op: add
+        path: /spec/egress/0/toEntities/-
+        value: host
+      # Port 6443 ajouté en plus du 443 de production : Cilium traduit le
+      # ClusterIP du service `kubernetes` (443) vers le port réel de
+      # l'apiserver k3s (6443) avant/pendant l'évaluation de la policy
+      # d'egress — sans cette entrée, `toPorts` ne matche jamais et le
+      # trafic est droppé silencieusement (0 byte/packet sur la règle dans
+      # `cilium bpf policy get`), même une fois l'entité `host` autorisée.
+      - op: add
+        path: /spec/egress/0/toPorts/0/ports/-
+        value:
+          port: "6443"
+          protocol: TCP
+      - op: replace
+        path: /spec/egress/2
+        value:
+          toEndpoints:
+            - matchLabels:
+                io.kubernetes.pod.namespace: keycloak
+                app: keycloak
+          toPorts:
+            - ports:
+                - port: "8080"
+                  protocol: TCP
+  - target:
+      kind: Secret
+      name: juicefs-secret
+    patch: |-
+      - op: replace
+        path: /stringData/metaurl
+        value: "redis://redis.kube-vdi.svc.cluster.local:6379/1"
+      - op: replace
+        path: /stringData/storage
+        value: "minio"
+      - op: replace
+        path: /stringData/bucket
+        value: "http://minio.kube-vdi.svc.cluster.local:9000/kube-vdi"
+      - op: replace
+        path: /stringData/access-key
+        value: "minioadmin"
+      - op: replace
+        path: /stringData/secret-key
+        value: "minioadmin"

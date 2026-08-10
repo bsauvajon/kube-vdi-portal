@@ -1,0 +1,25 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: portal-backend
+  labels:
+    app.kubernetes.io/name: portal-backend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: portal-backend
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: portal-frontend
+  labels:
+    app.kubernetes.io/name: portal-frontend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: portal-frontend

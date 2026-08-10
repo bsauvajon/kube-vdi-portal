@@ -1,0 +1,53 @@
+# DEV-ONLY STUB: permissive CRDs (x-kubernetes-preserve-unknown-fields: true, no
+# real schema) so a plain k3d cluster (`make local-up`, no real KubeVirt installed)
+# can accept VirtualMachine/VirtualMachineInstance objects for local development.
+# NOT the authoritative upstream CRD bundle. Wherever a real KubeVirt operator is
+# installed (production, demo sandbox), its own CRDs supersede this stub — see the
+# "KubeVirt Prerequisites" section of docs/deployment/production.md.
+# scripts/deploy-demo-sandbox.sh deliberately excludes this file from its CRD apply
+# step to avoid clobbering the real operator's structural schema.
+
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachines.kubevirt.io
+spec:
+  group: kubevirt.io
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+  scope: Namespaced
+  names:
+    plural: virtualmachines
+    singular: virtualmachine
+    kind: VirtualMachine
+    shortNames:
+      - vm
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: virtualmachineinstances.kubevirt.io
+spec:
+  group: kubevirt.io
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true
+  scope: Namespaced
+  names:
+    plural: virtualmachineinstances
+    singular: virtualmachineinstance
+    kind: VirtualMachineInstance
+    shortNames:
+      - vmi

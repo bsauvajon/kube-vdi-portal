@@ -1,0 +1,62 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vdisizeprofiles.vdi.corp.internal
+spec:
+  group: vdi.corp.internal
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          properties:
+            spec:
+              type: object
+              required:
+                - displayName
+                - cpu
+                - ram
+              properties:
+                displayName:
+                  type: string
+                  minLength: 1
+                description:
+                  type: string
+                # These patterns must stay identical to validateSizeProfile
+                # (portal-backend/internal/api/operator_handler.go): anything the
+                # handler accepts has to be accepted here too, or an operator
+                # typo surfaces as a 500 instead of the 400 AC3 requires.
+                cpu:
+                  # Integer, decimal, or whole milli-cores — the only forms
+                  # parseCpuCores understands. "2.5m" is deliberately excluded.
+                  type: string
+                  pattern: '^([0-9]+|[0-9]+\.[0-9]+|[0-9]+m)$'
+                ram:
+                  # A binary suffix is mandatory: a bare number is a byte count.
+                  type: string
+                  pattern: '^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti)$'
+                gpu:
+                  # Empty means "no GPU". "0" is not a way to say that — the
+                  # controller branches on gpu != "" and would pin the VM to a
+                  # GPU node for zero GPUs.
+                  type: string
+                  pattern: '^([1-9][0-9]*)?$'
+                order:
+                  type: integer
+                  format: int32
+                estimatedCostPerHour:
+                  type: string
+                co2GramsPerHour:
+                  type: string
+      subresources: {}
+  scope: Cluster
+  names:
+    plural: vdisizeprofiles
+    singular: vdisizeprofile
+    kind: VdiSizeProfile
+    shortNames:
+      - vsp

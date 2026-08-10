@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: portal-frontend
+  labels:
+    app.kubernetes.io/name: portal-frontend
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: portal-frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: portal-frontend
+        app.kubernetes.io/part-of: kube-vdi
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        # nginx-unprivileged resolves USER nginx to UID/GID 101, but that name
+        # is non-numeric in the image config — kubelet can't verify
+        # runAsNonRoot from a name, only a UID, hence the explicit values here.
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: portal-frontend
+          # Image reference configuration boundary — set via
+          # `kustomize edit set image kube-vdi-frontend=<registry>/kube-vdi-frontend:<tag>`
+          image: kube-vdi-frontend:__IMAGE_TAG__
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: BACKEND_SERVICE_HOST
+              value: portal-backend
+            - name: BACKEND_SERVICE_PORT
+              value: "8080"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
+        - name: nginx-conf
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

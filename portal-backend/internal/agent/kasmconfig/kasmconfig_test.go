@@ -1,0 +1,247 @@
+package kasmconfig
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// withTestPaths redirects every package-level path/exec seam into t.TempDir()
+// so tests never touch the real /etc or invoke real systemd/usermod/kasmvncpasswd.
+func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
+	t.Helper()
+
+	tmp := t.TempDir()
+	origUnitPath, origHashPath, origYAMLPath := unitPath, appliedHashPath, systemKasmVncYAML
+	origRunCmd, origPasswd, origChown := runCmd, runKasmvncpasswd, chown
+
+	unitPath = filepath.Join(tmp, "kasmvnc.service")
+	appliedHashPath = filepath.Join(tmp, "applied-config.hash")
+	systemKasmVncYAML = filepath.Join(tmp, "system-kasmvnc.yaml") // absent by default
+	if err := os.WriteFile(systemKasmVncYAML, []byte("desktop:\n  resolution: \"1280x720\"\n"), 0o644); err != nil {
+		t.Fatalf("failed to seed system kasmvnc yaml: %v", err)
+	}
+
+	var recorded []string
+	runCmd = func(name string, args ...string) error {
+		recorded = append(recorded, name+" "+strings.Join(args, " "))
+		return nil
+	}
+	runKasmvncpasswd = func(tmp, password string) error {
+		recorded = append(recorded, "kasmvncpasswd "+tmp)
+		return os.WriteFile(tmp, []byte("kasm-user:dummy-hash:rw"), 0o600)
+	}
+	// The test process isn't root, so it can't chown to an arbitrary uid/gid.
+	chown = func(string, int, int) error { return nil }
+
+	t.Cleanup(func() {
+		unitPath, appliedHashPath, systemKasmVncYAML = origUnitPath, origHashPath, origYAMLPath
+		runCmd, runKasmvncpasswd, chown = origRunCmd, origPasswd, origChown
+	})
+
+	home := filepath.Join(t.TempDir(), "home", "brice")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatalf("failed to create home dir: %v", err)
+	}
+	return home, &recorded
+}
+
+func testConfig(home string) Config {
+	return Config{
+		PosixUID:    2000,
+		PosixGID:    2000,
+		VncPassword: "s3cret",
+		Resolution:  "1920x1080",
+		HomeDir:     home,
+	}
+}
+
+// TestApply_FullSequenceOnDrift covers AC4: on a config the agent hasn't
+// applied yet, Apply performs the remap, writes the .vnc files, writes/reloads
+// the unit, restarts kasmvnc, and only then records the hash marker.
+func TestApply_FullSequenceOnDrift(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{"groupmod -g 2000 kasm-user", "usermod -u 2000 -g 2000 -d " + home + " kasm-user", "systemctl daemon-reload", "systemctl restart kasmvnc"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q, got calls:\n%s", want, joined)
+		}
+	}
+
+	vncDir := filepath.Join(home, ".vnc")
+	passwdPath := filepath.Join(home, ".kasmpasswd")
+	if _, err := os.Stat(passwdPath); err != nil {
+		t.Errorf("expected passwd file to exist: %v", err)
+	}
+	passwdContent, err := os.ReadFile(passwdPath)
+	if err != nil || string(passwdContent) != "kasm-user:dummy-hash:rw" {
+		t.Errorf("unexpected passwd content: %q, err=%v", passwdContent, err)
+	}
+	yamlContent, err := os.ReadFile(filepath.Join(vncDir, "kasmvnc.yaml"))
+	if err != nil || !strings.Contains(string(yamlContent), "width: 1920") || !strings.Contains(string(yamlContent), "height: 1080") || !strings.Contains(string(yamlContent), `public_ip: "127.0.0.1"`) {
+		t.Errorf("unexpected kasmvnc.yaml content: %q, err=%v", yamlContent, err)
+	}
+	if _, err := os.Stat(filepath.Join(vncDir, "xstartup")); err != nil {
+		t.Errorf("expected xstartup file to exist: %v", err)
+	}
+	xstartup, err := os.ReadFile(filepath.Join(vncDir, "xstartup"))
+	if err != nil || string(xstartup) != "#!/bin/sh\nstartxfce4\n" {
+		t.Errorf("unexpected xstartup content: %q, err=%v", xstartup, err)
+	}
+	if _, err := os.Stat(filepath.Join(vncDir, ".de-was-selected")); err != nil {
+		t.Errorf("expected .de-was-selected marker to exist: %v", err)
+	}
+	if _, err := os.Stat(unitPath); err != nil {
+		t.Errorf("expected unit file to exist: %v", err)
+	}
+	if _, err := os.Stat(appliedHashPath); err != nil {
+		t.Errorf("expected hash marker to be written after a successful apply: %v", err)
+	}
+}
+
+// TestApply_NoopWhenHashUnchanged covers AC5: a config identical (by hash) to
+// what was last applied makes no filesystem writes and issues no commands -
+// an idempotent heartbeat must not restart/interrupt an active VNC session.
+func TestApply_NoopWhenHashUnchanged(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := os.MkdirAll(filepath.Dir(appliedHashPath), 0o755); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := os.WriteFile(appliedHashPath, []byte(desiredHash(cfg)), 0o600); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands on a no-op apply, got: %v", *calls)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".vnc")); !os.IsNotExist(err) {
+		t.Errorf("expected no .vnc dir to be created on a no-op apply, stat err=%v", err)
+	}
+}
+
+func TestApply_RewritesPasswordAndResolutionOnDrift(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	vncDir := filepath.Join(home, ".vnc")
+	passwdPath := filepath.Join(home, ".kasmpasswd")
+	if err := os.MkdirAll(vncDir, 0o700); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := os.WriteFile(passwdPath, []byte("old-passwd"), 0o600); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(vncDir, "kasmvnc.yaml"), []byte("desktop:\n  resolution: \"1280x720\"\n"), 0o600); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply failed: %v", err)
+	}
+
+	passwdContent, err := os.ReadFile(passwdPath)
+	if err != nil || string(passwdContent) != "kasm-user:dummy-hash:rw" {
+		t.Fatalf("expected passwd to be rewritten, got %q err=%v", passwdContent, err)
+	}
+	yamlContent, err := os.ReadFile(filepath.Join(vncDir, "kasmvnc.yaml"))
+	if err != nil || !strings.Contains(string(yamlContent), "width: 1920") || !strings.Contains(string(yamlContent), "height: 1080") || !strings.Contains(string(yamlContent), `public_ip: "127.0.0.1"`) {
+		t.Fatalf("expected kasmvnc.yaml to be updated with new resolution, got %q err=%v", yamlContent, err)
+	}
+	if len(*calls) == 0 {
+		t.Fatalf("expected apply sequence commands on drift")
+	}
+}
+
+// TestApply_PartialFailureLeavesMarkerUnwritten covers AC4's "only after
+// every step succeeds": if the restart step fails, the hash marker is not
+// written, so the next heartbeat retries the same drift instead of treating
+// it as applied.
+func TestApply_PartialFailureLeavesMarkerUnwritten(t *testing.T) {
+	home, _ := withTestPaths(t)
+	cfg := testConfig(home)
+
+	runCmd = func(name string, args ...string) error {
+		if name == "systemctl" && len(args) > 0 && args[0] == "restart" {
+			return errRestartFailed
+		}
+		return nil
+	}
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to fail when the restart step fails")
+	}
+
+	if _, err := os.Stat(appliedHashPath); !os.IsNotExist(err) {
+		t.Errorf("expected no hash marker to be written after a partial failure, stat err=%v", err)
+	}
+}
+
+// TestApply_RejectsNonPositiveUidGid covers the security-sensitive-input note
+// in the story's Dev Notes: posixUid/posixGid come from an authenticated but
+// still network-delivered channel and must be bounded before reaching exec.
+func TestApply_RejectsNonPositiveUidGid(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+	cfg.PosixUID = 0
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to reject a non-positive posixUid")
+	}
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands to run when posixUid is rejected, got: %v", *calls)
+	}
+}
+
+func TestApply_RequiresHomeDir(t *testing.T) {
+	_, calls := withTestPaths(t)
+	cfg := testConfig("")
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to require a non-empty HomeDir")
+	}
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands to run when HomeDir is missing, got: %v", *calls)
+	}
+}
+
+func TestApply_RequiresResolution(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+	cfg.Resolution = ""
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to require a non-empty Resolution")
+	}
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands to run when Resolution is missing, got: %v", *calls)
+	}
+}
+
+func TestApply_RejectsMalformedResolution(t *testing.T) {
+	home, _ := withTestPaths(t)
+	cfg := testConfig(home)
+	cfg.Resolution = "1920"
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to reject a resolution missing the WIDTHxHEIGHT separator")
+	}
+	if _, err := os.Stat(appliedHashPath); !os.IsNotExist(err) {
+		t.Errorf("expected no hash marker to be written when Resolution is malformed, stat err=%v", err)
+	}
+}
+
+var errRestartFailed = errors.New("systemctl restart kasmvnc failed")

@@ -1,0 +1,105 @@
+{
+  "realm": "vdi",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "groups": [
+    { "name": "vdi-users" },
+    { "name": "vdi-operators" }
+  ],
+  "clients": [
+    {
+      "clientId": "vdi-portal",
+      "name": "VDI Portal",
+      "enabled": true,
+      "publicClient": true,
+      "protocol": "openid-connect",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": __REDIRECT_URIS_JSON__,
+      "webOrigins": ["+"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "consentRequired": false,
+          "config": {
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "claim.name": "groups"
+          }
+        },
+        {
+          "name": "uid_number",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "uid_number",
+            "claim.name": "uid_number",
+            "jsonType.label": "int",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        },
+        {
+          "name": "gid_number",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "gid_number",
+            "claim.name": "gid_number",
+            "jsonType.label": "int",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "dev",
+      "email": "dev@vdi.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Dev",
+      "lastName": "User",
+      "credentials": [{ "type": "password", "value": "password", "temporary": false }],
+      "groups": ["/vdi-users"],
+      "attributes": { "uid_number": ["1001"], "gid_number": ["1001"] }
+    },
+    {
+      "username": "operator",
+      "email": "operator@vdi.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "Op",
+      "lastName": "Erator",
+      "credentials": [{ "type": "password", "value": "password", "temporary": false }],
+      "groups": ["/vdi-operators"],
+      "attributes": { "uid_number": ["1002"], "gid_number": ["1002"] }
+    },
+    {
+      "username": "noaccess",
+      "email": "noaccess@vdi.local",
+      "emailVerified": true,
+      "enabled": true,
+      "firstName": "No",
+      "lastName": "Access",
+      "credentials": [{ "type": "password", "value": "password", "temporary": false }],
+      "attributes": { "uid_number": ["1003"], "gid_number": ["1003"] }
+    }
+  ]
+}

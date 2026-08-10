@@ -1,0 +1,38 @@
+server {
+    listen 8080;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # TLS terminates at the ingress and this server listens on plain 8080, so
+    # nginx's default absolute redirects would send the browser to
+    # http://<host>:8080/... — an HTTPS downgrade pointing at a port that is not
+    # reachable from outside the cluster. Relative Location headers keep the
+    # client's own scheme, host and port.
+    absolute_redirect off;
+
+    # The bundle lives under /operator/ (see Dockerfile and vite `base`).
+    # Falling back to /operator/index.html — not /index.html — is what makes
+    # deep links such as /operator/callback resolve to the SPA.
+    location /operator/ {
+        try_files $uri $uri/ /operator/index.html;
+    }
+
+    # Reached only when the ingress forwards the bare prefix without a trailing
+    # slash; keeps the SPA's own asset URLs (all absolute) valid.
+    location = /operator {
+        return 301 /operator/;
+    }
+
+    location /api/ {
+        proxy_pass http://${BACKEND_SERVICE_HOST}:${BACKEND_SERVICE_PORT}/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

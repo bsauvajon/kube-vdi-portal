@@ -1,0 +1,44 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: vdibuildjobs.vdi.corp.internal
+spec:
+  group: vdi.corp.internal
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - customImageName
+                - user
+              properties:
+                customImageName:
+                  type: string
+                user:
+                  type: string
+            status:
+              type: object
+              properties:
+                status:
+                  type: string
+                progress:
+                  type: integer
+                logSummary:
+                  type: string
+                buildTime:
+                  type: string
+      subresources:
+        status: {}
+  scope: Namespaced
+  names:
+    plural: vdibuildjobs
+    singular: vdibuildjob
+    kind: VdiBuildJob
+    shortNames:
+      - vbj

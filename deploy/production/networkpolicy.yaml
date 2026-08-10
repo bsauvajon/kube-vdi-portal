@@ -1,0 +1,242 @@
+# Zero-trust default for the kube-vdi namespace: deny all ingress/egress by
+# default, then explicitly allow the traffic the portal needs. Mirrors the
+# per-user-namespace posture in internal/api/k8s.go (HashUserNamespace NetworkPolicies).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-frontend
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-frontend
+  policyTypes: ["Ingress"]
+  ingress:
+    - from: []
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Same posture as the frontend: the ingress controller must reach the operator
+# console pod. Authorisation is enforced by the backend's OperatorAuthMiddleware,
+# not by network position — this only serves a static bundle.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-operator
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-operator
+  policyTypes: ["Ingress"]
+  ingress:
+    - from: []
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-to-backend
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-backend
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: portal-frontend
+        # The operator console proxies /api/ to the backend the same way the
+        # user portal does; /api/v1/operator/* is gated in the backend, not here.
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: portal-operator
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Guest VMs in per-user session namespaces call back (agent binary download,
+    # heartbeat, GPO polling). Every session namespace carries vdi.corp.internal/owner
+    # (see EnsureNamespace in internal/api/k8s.go), so match on that instead of name prefix.
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: vdi.corp.internal/owner
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 8080
+  # Egress to the Kubernetes API server (443) and DNS (53) is granted narrowly via
+  # CiliumNetworkPolicy (ciliumnetworkpolicy.yaml: toEntities: kube-apiserver /
+  # toEndpoints: kube-dns) instead of an open `to: []` (any destination) rule.
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: clamav
+      ports:
+        - protocol: TCP
+          port: 3310
+    # Same-cluster mode: the VNC websocket proxy (internal/proxy/websocket_
+    # hijack.go) dials the VMI pod's IP directly on kasmvncserver's port
+    # (session_controller.go's vncPort, 6901), bypassing any Service. Every
+    # session namespace carries vdi.corp.internal/owner (see EnsureNamespace
+    # in internal/api/k8s.go), so match on that instead of name prefix. Not
+    # needed in cross-cluster mode, where kube-vdi-workload-agent dials the
+    # VM locally on the backend's behalf instead (see the ingress rule above).
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - key: vdi.corp.internal/owner
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 6901
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend-to-clamav
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: clamav
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: portal-backend
+      ports:
+        - protocol: TCP
+          port: 3310
+---
+# clamd refuses to start until freshclam has fetched an initial signature
+# database, so without egress the pod never passes its startup probe and sits
+# in CrashLoopBackOff - allow-backend-to-clamav above only opens ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-clamav-egress
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: clamav
+  policyTypes: ["Egress"]
+  egress:
+    # DNS. The CiliumNetworkPolicy grants this too, but Cilium enforces the
+    # union of both policy kinds, so this plain policy's default-deny still
+    # blocks port 53 without an explicit rule here (same trap documented in
+    # deploy/local-k3s/base-image-build-netpol.yaml).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Signature downloads from the ClamAV CDN. A plain NetworkPolicy cannot
+    # express a hostname, so this is as narrow as it gets here; the
+    # CiliumNetworkPolicy pins it to *.clamav.net on top of this.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-vdi-sessions-to-nfs-server
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app: nfs-server
+  policyTypes: ["Ingress"]
+  ingress:
+    # Guest VM kernel NFS mounts (cc_mounts, /home/dev) go straight from the VMI
+    # pod to nfs-server over the pod network, bypassing portal-backend. Every
+    # session namespace carries vdi.corp.internal/owner (see EnsureNamespace in
+    # internal/api/k8s.go), so match on that instead of name prefix.
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: vdi.corp.internal/owner
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 2049
+        - protocol: TCP
+          port: 111
+        - protocol: UDP
+          port: 111
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-frontend-egress
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-frontend
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: portal-backend
+      ports:
+        - protocol: TCP
+          port: 8080
+    # DNS egress is granted narrowly via CiliumNetworkPolicy (ciliumnetworkpolicy.yaml:
+    # toEndpoints: kube-dns) instead of an open `to: []` (any destination) rule.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-operator-egress
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-operator
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: portal-backend
+      ports:
+        - protocol: TCP
+          port: 8080
+    # DNS egress is granted narrowly via CiliumNetworkPolicy (ciliumnetworkpolicy.yaml:
+    # portal-operator-egress-dns) instead of an open `to: []` (any destination) rule.

@@ -1,0 +1,49 @@
+version: "2"
+run:
+  tests: true
+linters:
+  default: none
+  enable:
+    - gosec
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+  settings:
+    gosec:
+      excludes:
+        - G101
+        - G104
+        - G122
+        - G304
+        - G306
+        - G401
+        - G402
+        - G501
+        - G706
+    staticcheck:
+      checks:
+        - "all"
+        - "-QF*"
+        - "-ST*"
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+formatters:
+  enable: []
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$

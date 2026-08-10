@@ -1,0 +1,45 @@
+# Registre de conteneurs local, namespace dédié `registry` — appliqué en
+# standalone par scripts/local-setup-k3s.sh (PAS via kustomization.yaml, dont
+# le transformer namespace: forcerait ces ressources dans kube-vdi).
+# Exposé en NodePort 30500 pour un accès direct localhost:30500, wiré côté
+# k3s via /etc/rancher/k3s/registries.yaml (insecure_skip_verify).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: local-registry
+  namespace: registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: local-registry
+  template:
+    metadata:
+      labels:
+        app: local-registry
+    spec:
+      containers:
+      - name: registry
+        image: registry:2
+        ports:
+        - containerPort: 5000
+        volumeMounts:
+        - name: registry-vol
+          mountPath: /var/lib/registry
+      volumes:
+      - name: registry-vol
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: local-registry
+  namespace: registry
+spec:
+  type: NodePort
+  ports:
+  - port: 5000
+    targetPort: 5000
+    nodePort: 30500
+  selector:
+    app: local-registry

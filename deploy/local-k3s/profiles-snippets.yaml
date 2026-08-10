@@ -1,0 +1,153 @@
+# VdiProfile/VdiSnippet de référence (cluster-scoped, non affectés par le
+# transformer namespace: de kustomization.yaml). Repris de
+# scripts/deploy-demo-sandbox.sh, avec l'image pointée vers le registre local
+# NodePort exposé par registry.yaml.
+# Un seul profil par image réellement présente dans le registre local
+# (vdi/base-debian, construite par packer/ : Debian + XFCE4 + KasmVNC).
+# N'ajouter un profil ici qu'une fois son image publiée — sinon le portail
+# propose une VM qui échouera à l'ImagePull.
+# Reserved global GPO profile (Story 7.5, AC1) — not a bootable image, hence
+# the sentinel image/defaultResources values. Excluded from GetVdiProfiles
+# and rejected as a session profileName (portal-backend/internal/api/gpo.go).
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiProfile
+metadata:
+  name: global
+spec:
+  displayName: "Politiques globales"
+  description: "Politique GPO globale appliquée à toutes les sessions VDI, sauf surcharge par le profil d'image (Story 7.5)."
+  image: "n/a"
+  defaultResources:
+    cpu: "0"
+    ram: "0"
+  clipboardEnabled: true
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiProfile
+metadata:
+  name: debian-desktop-standard
+spec:
+  displayName: "Debian Desktop Standard"
+  description: "Bureau Debian XFCE — 2 CPU, 2 Go RAM."
+  image: "localhost:30500/vdi/base-debian:latest"
+  defaultResources:
+    cpu: "2"
+    ram: "2Gi"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiProfile
+metadata:
+  name: debian-desktop-light
+spec:
+  displayName: "Debian Desktop Léger"
+  description: "Bureau Debian XFCE compact — 1 CPU, 2 Go RAM. Point de départ recommandé."
+  image: "localhost:30500/vdi/base-debian:latest"
+  defaultResources:
+    cpu: "1"
+    ram: "2Gi"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: git-cli
+spec:
+  displayName: "Git CLI"
+  type: "apt"
+  description: "Installe Git, le système de contrôle de version."
+  script: "git"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: htop-utility
+spec:
+  displayName: "htop"
+  type: "apt"
+  description: "Moniteur de processus interactif."
+  script: "htop"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: vim-editor
+spec:
+  displayName: "Vim"
+  type: "apt"
+  description: "Éditeur de texte avancé."
+  script: "vim"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: numpy-scientific
+spec:
+  displayName: "NumPy"
+  type: "pip"
+  description: "Bibliothèque de calcul scientifique pour Python."
+  script: "numpy"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: pandas-analysis
+spec:
+  displayName: "Pandas"
+  type: "pip"
+  description: "Boîte à outils d'analyse de données."
+  script: "pandas"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: pytorch-ml
+spec:
+  displayName: "PyTorch"
+  type: "pip"
+  description: "Framework de machine learning."
+  script: "torch"
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSnippet
+metadata:
+  name: firefox-esr
+spec:
+  displayName: "Firefox ESR"
+  type: "apt"
+  description: "Navigateur web Firefox Extended Support Release."
+  script: "firefox-esr"
+---
+# VdiSizeProfile seeding (Story 7.4, AC1). Exact T-shirt values previously
+# hard-coded across the codebase, so no existing session changes size.
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSizeProfile
+metadata:
+  name: light
+spec:
+  displayName: "Light"
+  description: "1 CPU, 2 Go de RAM"
+  cpu: "1"
+  ram: "2Gi"
+  order: 1
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSizeProfile
+metadata:
+  name: standard
+spec:
+  displayName: "Standard"
+  description: "2 CPU, 4 Go de RAM"
+  cpu: "2"
+  ram: "4Gi"
+  order: 2
+---
+apiVersion: vdi.corp.internal/v1alpha1
+kind: VdiSizeProfile
+metadata:
+  name: gpu
+spec:
+  displayName: "GPU"
+  description: "4 CPU, 8 Go de RAM, 1 GPU"
+  cpu: "4"
+  ram: "8Gi"
+  gpu: "1"
+  order: 3

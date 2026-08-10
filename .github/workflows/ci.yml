@@ -1,0 +1,144 @@
+name: Go & React CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  backend-lint:
+    name: Backend Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+          cache: true
+          cache-dependency-path: portal-backend/go.sum
+
+      - name: Install dependencies
+        run: go mod download
+        working-directory: portal-backend
+
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+
+      - name: Run golangci-lint
+        run: |
+          $(go env GOPATH)/bin/golangci-lint run ./... --timeout 5m
+        working-directory: portal-backend
+
+  backend-test:
+    name: Backend Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+          cache: true
+          cache-dependency-path: portal-backend/go.sum
+
+      - name: Install dependencies
+        run: go mod download
+        working-directory: portal-backend
+
+      - name: Run Backend Tests
+        run: go test -v -race ./...
+        working-directory: portal-backend
+
+      - name: Build Backend Server
+        run: go build -o bin/server cmd/server/main.go
+        working-directory: portal-backend
+
+  frontend-lint-build:
+    name: Frontend Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Dependencies
+        run: npm ci
+        working-directory: portal-frontend
+
+      - name: Check Linting & Formatting
+        run: npm run lint
+        working-directory: portal-frontend
+
+      - name: Build Frontend
+        run: npm run build
+        working-directory: portal-frontend
+
+      # ADR-05 / Story 7.1 AC1: the user bundle must contain zero administrative
+      # code. This is the only automated guard on that claim — without it the
+      # separation holds by convention until someone imports across projects.
+      - name: Assert no operator code leaked into the user bundle
+        run: |
+          if grep -rlE '/api/v1/operator|OperatorGate|ConsoleLayout|InboxQueue|PolicyConfig' portal-frontend/dist/; then
+            echo "::error::Operator code found in the user portal bundle (ADR-05 violation)."
+            exit 1
+          fi
+          echo "OK: no operator code in portal-frontend/dist/"
+
+  # Separate job, not extra steps on the one above: portal-operator is an
+  # independent codebase with its own lockfile and bundle (ADR-05).
+  operator-lint-build:
+    name: Operator Console Lint & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install Dependencies
+        run: npm ci
+        working-directory: portal-operator
+
+      - name: Check Linting & Formatting
+        run: npm run lint
+        working-directory: portal-operator
+
+      - name: Build Operator Console
+        run: npm run build
+        working-directory: portal-operator
+
+  packaging-validation:
+    name: Production Packaging Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+
+      - name: Install kustomize
+        run: go install sigs.k8s.io/kustomize/kustomize/v5@v5.4.3
+
+      - name: Install kubeconform
+        run: go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+
+      - name: Validate deploy/production manifests
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          ./scripts/validate-production-packaging.sh

@@ -1,0 +1,205 @@
+# Runbook de déploiement en production
+
+Ce runbook couvre le déploiement du portail Kube-VDI (backend + frontend) sur un
+cluster Kubernetes de production à partir des manifests dans `deploy/production/`.
+Il est distinct de la sandbox de démo (`scripts/deploy-demo-sandbox.sh`), qui
+exécute le backend comme processus systemd sur une VM k3s unique et ne constitue
+pas un chemin de packaging de production.
+
+## Prérequis
+
+- Un cluster Kubernetes (1.28+) avec :
+  - **Cilium comme CNI — exigence ferme, non négociable.** `ciliumnetworkpolicy.yaml`
+    est intégré directement dans la base `kustomization.yaml` (dans `resources:`, pas
+    en overlay), donc `kubectl apply -k deploy/production` échouera avec
+    `no matches for kind "CiliumNetworkPolicy"` sur tout cluster n'utilisant pas
+    Cilium. La policy utilise `CiliumNetworkPolicy` (`toEntities: kube-apiserver`,
+    `toEndpoints: kube-dns`, `toFQDNs` pour le fournisseur OIDC) pour limiter
+    l'egress backend/frontend sans coder d'IP/CIDR en dur. Si votre cluster
+    utilise un autre CNI, retirez `ciliumnetworkpolicy.yaml` de `kustomization.yaml`
+    et substituez une `NetworkPolicy` standard équivalente (avec allowlist egress
+    basée sur les IP) avant d'appliquer.
+  - KubeVirt installé (provisionnement des VM) — voir [Prérequis KubeVirt](#prérequis-kubevirt) ci-dessous pour la version, le feature gate et les exigences matérielles.
+  - Un contrôleur Ingress correspondant au `ingressClassName` que vous configurez.
+  - Une `StorageClass` adossée au NFS supportant `ReadWriteMany`, pour les répertoires
+    home utilisateur (`NFS_MOUNT_PATH`).
+  - Les CRD `vdi.corp.internal/v1alpha1` appliquées (`deploy/crds/`).
+- `kubectl`, `kustomize` (>= 5.4), et la possibilité de pousser des images vers un
+  registre de conteneurs joignable par le cluster.
+- Un fournisseur OIDC (issuer, audience, URL JWKS) pour `OIDCAuthMiddleware`.
+
+## Limites de configuration
+
+Tout ce qu'un opérateur doit régler avant d'appliquer est un placeholder de la
+forme `__NOM__` dans `deploy/production/`. N'appliquez pas les manifests sans
+substitution.
+
+| Placeholder | Fichier | Rôle |
+|---|---|---|
+| `__IMAGE_TAG__` (les trois images) | `kustomization.yaml` | Tag d'image backend/frontend/console opérateur à déployer |
+| `__FRONTEND_ORIGIN__` | `configmap.yaml` | `PORTAL_ALLOWED_ORIGINS` — doit correspondre à l'origine réelle du frontend, pas `*` |
+| `__OIDC_ISSUER__`, `__OIDC_AUDIENCE__`, `__OIDC_JWKS_URL__` | `configmap.yaml` | Paramètres de vérification OIDC |
+| `__OIDC_ISSUER_HOST__` | `ciliumnetworkpolicy.yaml` | FQDN (`toFQDNs.matchPattern`) du hôte OIDC/JWKS, pour que le backend puisse y accéder en egress — doit correspondre au hôte de `__OIDC_JWKS_URL__` ci-dessus |
+| `VITE_OIDC_AUTHORITY`, `VITE_OIDC_CLIENT_ID`, `VITE_OIDC_REDIRECT_URI`, `VITE_OIDC_SILENT_REDIRECT_URI` | build args `portal-frontend/Dockerfile` | Intégrés dans le bundle frontend au moment du `docker build` (Vite `import.meta.env`) — non modifiables à l'exécution du conteneur, contrairement aux réglages du backend via configmap |
+| les mêmes quatre `VITE_OIDC_*` | build args `portal-operator/Dockerfile` | Même mécanisme pour la console opérateur. Ses redirect URIs vivent **sous `/operator/`** (ex. `https://<domaine>/operator/callback` et `/operator/silent-renew`) et doivent être enregistrés comme `redirectURIs` supplémentaires sur le client OIDC |
+| `__OPERATOR_GROUP__`, `__OPERATOR_EMAILS__`, `__OPERATOR_SUBJECTS__` | `configmap.yaml` | Qui peut atteindre `/api/v1/operator/*`. Un appelant est opérateur si sa claim `groups` contient `OIDC_OPERATOR_GROUP`, **ou** si son `email` est dans la liste `OPERATOR_EMAILS` séparée par des virgules (insensible à la casse), **ou** si son `sub` est dans `OPERATOR_SUBJECTS`. Les claims de groupe sont le mécanisme de production prévu. **Laisser les trois vides verrouille la console pour tout le monde (fail-closed)** — c'est délibéré, pour qu'un réglage oublié ne puisse pas l'ouvrir. Voir les avertissements ci-dessous |
+
+### Avertissements sur l'allowlist opérateur
+
+- **`OIDC_OPERATOR_GROUP` est un groupe unique, comparé exactement.** Keycloak émet
+  des *chemins* de groupe par défaut, donc la claim vaut `/vdi-operators`, pas
+  `vdi-operators` — réglez la valeur sur ce que le token porte réellement, ou
+  ajoutez un group mapper qui retire le chemin. Une discordance échoue en
+  fail-closed (403 pour tout le monde) sans autre diagnostic que le 403.
+- **`OPERATOR_EMAILS` exige `email_verified: true` dans le token.** Un IdP qui
+  omet la claim, ou la rapporte à false, désactive entièrement l'allowlist email.
+  C'est délibéré : sur tout IdP où l'utilisateur peut modifier sa propre adresse,
+  matcher un email non vérifié serait une escalade de privilège en self-service.
+  Utilisez les claims de groupe en production ; la liste email existe comme
+  repli pour les connecteurs IdP qui ne peuvent pas émettre de groupes (ex. le
+  connecteur staticPasswords de Dex de la sandbox de démo).
+- **Le trafic API de la console est routé vers son propre pod**, via le chemin
+  Ingress `/api/v1/operator`. Retirer ce chemin ne casse pas la console (le
+  catch-all `/` atteindrait quand même le backend via `portal-frontend`), mais
+  réintroduit silencieusement une dépendance au portail utilisateur et rend les
+  NetworkPolicies opérateur inutiles.
+| `__NFS_STORAGE_CLASS__`, `__NFS_HOME_SIZE__` | `storage.yaml` | Classe/volume de stockage des répertoires home |
+| `__DOMAIN__`, `__INGRESS_CLASS__`, `__TLS_SECRET_NAME__` | `ingress.yaml` | Ingress/domaine/TLS |
+| comptes de réplicas | `backend-deployment.yaml`, `frontend-deployment.yaml`, `operator-deployment.yaml` | Dimensionnement des réplicas |
+
+Les secrets (s'il en faut au-delà de l'URL JWKS OIDC, qui est basée sur des clés
+publiques et n'est pas un secret) passent par `secret.yaml.example` — copiez-le,
+remplissez-le via votre gestionnaire de secrets, et appliquez-le hors bande. Il
+n'est volontairement **pas** inclus dans `resources:` de `kustomization.yaml`.
+
+## Étapes de déploiement
+
+1. Construisez et poussez les images (taguez-les avec votre version de release,
+   ex. un SHA git ou un tag semver) :
+   ```bash
+   docker build -t <registry>/kube-vdi-backend:<tag> portal-backend/
+   docker build -t <registry>/kube-vdi-frontend:<tag> portal-frontend/
+   docker build -t <registry>/kube-vdi-operator:<tag> portal-operator/
+   docker push <registry>/kube-vdi-backend:<tag>
+   docker push <registry>/kube-vdi-frontend:<tag>
+   docker push <registry>/kube-vdi-operator:<tag>
+   ```
+2. Réglez les références d'images :
+   ```bash
+   cd deploy/production
+   kustomize edit set image kube-vdi-backend=<registry>/kube-vdi-backend:<tag>
+   kustomize edit set image kube-vdi-frontend=<registry>/kube-vdi-frontend:<tag>
+   ```
+3. Remplacez les valeurs `__PLACEHOLDER__` restantes dans `configmap.yaml`,
+   `storage.yaml` et `ingress.yaml` (éditez directement, ou superposez un overlay
+   Kustomize sur cette base — ne committez pas de valeurs réelles dans cette base).
+4. Validez avant d'appliquer (échoue si un token `__PLACEHOLDER__` n'a pas été substitué) :
+   ```bash
+   STRICT_NO_PLACEHOLDERS=1 make validate-production-packaging
+   ```
+5. Appliquez :
+   ```bash
+   kubectl apply -k deploy/production
+   ```
+6. Si vous avez transformé `secret.yaml.example` en vrai Secret, appliquez-le à part :
+   ```bash
+   kubectl apply -f <votre-secret-rempli>.yaml -n kube-vdi
+   ```
+
+## Vérification post-déploiement
+
+```bash
+# Pods sains et prêts
+kubectl -n kube-vdi get pods -l app.kubernetes.io/part-of=kube-vdi
+
+# Les Services ont des endpoints
+kubectl -n kube-vdi get endpoints portal-backend portal-frontend
+
+# L'Ingress a une adresse
+kubectl -n kube-vdi get ingress portal
+
+# Health check backend (depuis le cluster, ou via l'ingress)
+kubectl -n kube-vdi run curl-test --rm -it --image=curlimages/curl --restart=Never \
+  -- curl -sf http://portal-backend:8080/api/v1/health
+
+# Frontend joignable via l'ingress
+curl -sf -o /dev/null -w '%{http_code}\n' https://<votre-domaine>/
+```
+
+Résultat attendu : tous les pods `Running`/`Ready`, les deux Services avec des
+endpoints non vides, le health check renvoie `200`, et la racine du frontend
+renvoie `200`.
+
+## Rollback
+
+```bash
+kubectl -n kube-vdi rollout undo deployment/portal-backend
+kubectl -n kube-vdi rollout undo deployment/portal-frontend
+```
+
+Les deux Deployments sont sans état (l'état des sessions vit dans les CRD, pas
+dans les pods), donc le rollback est sûr à tout moment et ne nécessite pas de
+vider les sessions au préalable.
+
+## Garde-fou CI
+
+Chaque push/PR exécute le job `packaging-validation` (`.github/workflows/ci.yml`),
+qui rend `deploy/production/` avec `kustomize` puis valide le schéma de la sortie
+avec `kubeconform`. Voir la section « Required status checks » du README pour la
+configuration de protection de branche qui rend ce check bloquant.
+
+## Prérequis KubeVirt
+
+KubeVirt est une infrastructure à portée cluster (DaemonSet privilégié
+`virt-handler`, CR `KubeVirt` unique au cluster, accès `/dev/kvm` au niveau des
+nœuds). En production, il est installé et maintenu par les opérateurs de la
+plateforme, hors bande du portail kube-vdi — `deploy/production/` ne livre ni ne
+patche volontairement les manifests KubeVirt.
+
+Avant de déployer kube-vdi sur un cluster de production, les opérateurs doivent
+satisfaire :
+
+1. **Opérateur KubeVirt v1.8.4 installé** (ou un équivalent v1.8.x
+   compatible-vérifié). C'est la version sur laquelle les contrôleurs
+   session/batch de ce codebase sont écrits et testés.
+2. **Feature gate `EnableVirtioFsStorageVolumes` activé** sur la CR `KubeVirt`
+   (`spec.configuration.developerConfiguration.featureGates`). Ce gate est requis
+   pour le montage du home en virtiofs (`session_controller.go`, partage PVC virtiofs).
+
+   > [!WARNING]
+   > Appliquer un patch `--type merge` sur le tableau JSON `featureGates`
+   > remplace/écrase complètement le tableau au lieu d'y ajouter. Si le cluster a
+   > d'autres feature gates KubeVirt actifs, un patch merge les désactivera. Vous
+   > devez fusionner `EnableVirtioFsStorageVolumes` avec votre liste existante,
+   > ou utiliser un patch JSON pour ajouter au tableau.
+
+   *Exemple d'ajout à `featureGates` via patch JSON (sûr si le tableau existe déjà) :*
+   ```bash
+   kubectl patch kubevirt kubevirt -n kubevirt --type='json' \
+     -p '[{"op": "add", "path": "/spec/configuration/developerConfiguration/featureGates/-", "value": "EnableVirtioFsStorageVolumes"}]'
+   ```
+
+   *Exemple d'écrasement/définition de la liste via patch merge (incluez les autres gates actifs) :*
+   ```bash
+   kubectl patch kubevirt kubevirt -n kubevirt --type merge \
+     -p '{"spec":{"configuration":{"developerConfiguration":{"featureGates":["EnableVirtioFsStorageVolumes", "LiveMigration", "GPU"]}}}}'
+   ```
+
+   > [!IMPORTANT]
+   > Le feature gate `EnableVirtioFsStorageVolumes` est une fonctionnalité
+   > **Alpha** dans KubeVirt v1.8.4 et n'est **pas activé par défaut**. Exécuter
+   > des fonctionnalités Alpha de KubeVirt en production introduit des risques de
+   > stabilité et de compatibilité. Testez les montées de version dans un
+   > environnement de staging.
+
+3. **Les nœuds offrant la capacité VDI exposent `/dev/kvm`** — ou le cluster
+   tourne en connaissance de cause sur le repli d'émulation logicielle lente
+   (`useEmulation: true` sur la CR `KubeVirt`).
+
+**Note de compatibilité :** KubeVirt v1.8 (GA 2026-03-25) est construit/testé
+contre Kubernetes v1.35 plus les deux versions mineures précédentes. Le
+`client-go`/`apimachinery` de ce dépôt sont épinglés en v0.36.2 (~Kubernetes 1.36)
+— une version mineure au-delà de la fenêtre de compatibilité déclarée de
+KubeVirt. C'est un décalage accepté et surveillé (un écart d'une version mineure
+est courant), pas un oubli ; à revérifier à chaque montée de version de KubeVirt
+ou de client-go.

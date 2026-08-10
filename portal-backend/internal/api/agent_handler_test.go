@@ -1,0 +1,1000 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic/fake"
+
+	"kube-vdi/backend/internal/security"
+	"kube-vdi/backend/pkg/gvr"
+)
+
+func newAgentFakeClient(objects ...runtime.Object) (*fake.FakeDynamicClient, func()) {
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvr.Session: "VdiSessionList",
+		ProfileGVR:  "VdiProfileList",
+		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}: "SecretList",
+	}
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objects...)
+	old := DynamicClient
+	DynamicClient = client
+	return client, func() { DynamicClient = old }
+}
+
+func agentSecretObject(namespace, sessionName, value string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      sessionName + agentCredentialSecretSuffix,
+				"namespace": namespace,
+			},
+			"stringData": map[string]interface{}{"value": value},
+		},
+	}
+}
+
+func agentSessionObject(namespace, name, profileName string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiSession",
+			"metadata": map[string]interface{}{
+				"name":      name,
+				"namespace": namespace,
+			},
+			"spec": map[string]interface{}{
+				"profileName": profileName,
+			},
+		},
+	}
+}
+
+func agentProfileObject(name string, clipboardEnabled *bool) *unstructured.Unstructured {
+	spec := map[string]interface{}{
+		"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"displayName": name,
+		"description": "test profile",
+		"defaultResources": map[string]interface{}{
+			"cpu": "2",
+			"ram": "4Gi",
+		},
+	}
+	if clipboardEnabled != nil {
+		spec["clipboardEnabled"] = *clipboardEnabled
+	}
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata": map[string]interface{}{
+				"name": name,
+			},
+			"spec": spec,
+		},
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// --- HandleAgentHeartbeat: mock mode ---
+
+func TestHandleAgentHeartbeat_MockMode_ValidTokenReturnsClipboardPolicy(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "golang-dev-standard",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.profiles["golang-dev-standard"] = map[string]interface{}{
+		"clipboardEnabled": false,
+	}
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'data' field: %s", w.Body.String())
+	}
+	if data["clipboardEnabled"] != false {
+		t.Errorf("clipboardEnabled = %v, want false", data["clipboardEnabled"])
+	}
+
+	if w.Header().Get("X-Agent-Token") == "" {
+		t.Errorf("expected rotated token in X-Agent-Token response header")
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_UnsetClipboardDefaultsEnabled(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "profile-no-clipboard-field",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	// Deliberately a profile with no clipboardEnabled key at all, to pin the
+	// documented "unset resolves to enabled" default (distinct from other
+	// tests in this file that mutate store.profiles["golang-dev-standard"],
+	// which ClearMockStore does not reset between tests).
+	delete(store.profiles, "profile-no-clipboard-field")
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true (default when unset)", data["clipboardEnabled"])
+	}
+}
+
+func TestHandleAgentHeartbeat_MissingAuthHeaderRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_InvalidTokenRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer not-a-jwt")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_ExpiredTokenRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", -time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_CrossSessionForgedTokenRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	store.mu.Lock()
+	store.sessions[namespace+"/session-a"] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.sessions[namespace+"/session-b"] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/session-a"] = "secret-a"
+	store.agentSecrets[namespace+"/session-b"] = "secret-b"
+	store.mu.Unlock()
+
+	// session-a's agent tries to impersonate session-b using its own secret.
+	forged, err := security.IssueAgentToken(namespace, "session-b", "secret-a", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+forged)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401 for forged cross-session token, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- HandleAgentHeartbeat: live (Kubernetes) mode ---
+
+func TestHandleAgentHeartbeat_LiveMode_ValidTokenReturnsClipboardPolicy(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true", data["clipboardEnabled"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_WrongSecretSignatureRejected(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "totally-wrong-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- HandleAgentHeartbeat: KasmVNC config (AD-4, Story 9.3) ---
+
+func TestHandleAgentHeartbeat_MockMode_KasmConfigDefaultsToUid1000(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "golang-dev-standard",
+		"vncToken":    "mock-vnc-token-12345",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
+		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["resolution"] != defaultKasmResolution {
+		t.Errorf("expected resolution %q, got %v", defaultKasmResolution, data["resolution"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_ReturnsKasmConfigDefaults(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	// agentSessionObject sets no spec.posixUid/posixGid and no status.vncToken -
+	// resolveKasmConfig must fall back to the same 1000/1000 default
+	// session_controller.go itself uses (ReconcileSession).
+	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
+		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["vncPassword"] != "" {
+		t.Errorf("expected empty vncPassword when status.vncToken is unset, got %v", data["vncPassword"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_ReturnsExplicitUidGidAndVncToken(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	session := agentSessionObject(namespace, sessionName, "cuda-profile")
+	_ = unstructured.SetNestedField(session.Object, int64(2000), "spec", "posixUid")
+	_ = unstructured.SetNestedField(session.Object, int64(2001), "spec", "posixGid")
+	_ = unstructured.SetNestedField(session.Object, "live-vnc-token", "status", "vncToken")
+
+	_, restore := newAgentFakeClient(
+		session,
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["posixUid"] != float64(2000) || data["posixGid"] != float64(2001) {
+		t.Errorf("expected explicit posixUid/posixGid 2000/2001, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["vncPassword"] != "live-vnc-token" {
+		t.Errorf("expected vncPassword to carry status.vncToken, got %v", data["vncPassword"])
+	}
+}
+
+// --- HandleAgentHeartbeat: policyHash / appliedPolicyHash (Story 7.5, Task 3) ---
+
+var testPolicyHashA = strings.Repeat("a", 64)
+var testPolicyHashB = strings.Repeat("b", 64)
+
+func TestHandleAgentHeartbeat_MockMode_ResponseIncludesPolicyHash(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	hash, _ := data["policyHash"].(string)
+	if len(hash) != 64 {
+		t.Errorf("expected a 64-char policyHash, got %q", hash)
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_EmptyBodyAccepted(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBufferString(""))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for an empty body, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_MalformedBodyAccepted(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBufferString("{not-json"))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for a malformed body, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_UnknownFieldBodyAccepted(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBufferString(`{"someFutureField": 42}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for a body with an unknown field, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_AppliedPolicyHash_WritesOnChange(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName":       "golang-dev-standard",
+		"appliedPolicyHash": testPolicyHashA,
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]string{"appliedPolicyHash": testPolicyHashB})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	store.mu.RLock()
+	sess := store.sessions[namespace+"/"+sessionName]
+	store.mu.RUnlock()
+	if sess["appliedPolicyHash"] != testPolicyHashB {
+		t.Errorf("expected appliedPolicyHash to be updated to %q, got %v", testPolicyHashB, sess["appliedPolicyHash"])
+	}
+	syncedAt, _ := sess["policySyncedAt"].(string)
+	if _, err := time.Parse(time.RFC3339, syncedAt); err != nil {
+		t.Errorf("expected policySyncedAt to be a valid RFC3339 timestamp, got %q: %v", syncedAt, err)
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_AppliedPolicyHash_NoWriteWhenUnchanged(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	const sentinelSyncedAt = "unchanged-marker"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName":       "golang-dev-standard",
+		"appliedPolicyHash": testPolicyHashA,
+		"policySyncedAt":    sentinelSyncedAt,
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]string{"appliedPolicyHash": testPolicyHashA})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	store.mu.RLock()
+	sess := store.sessions[namespace+"/"+sessionName]
+	store.mu.RUnlock()
+	if sess["policySyncedAt"] != sentinelSyncedAt {
+		t.Errorf("expected no write when the reported hash is unchanged, but policySyncedAt became %v", sess["policySyncedAt"])
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_AppliedPolicyHash_InvalidShapeIgnored(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	body, _ := json.Marshal(map[string]string{"appliedPolicyHash": "not-a-real-hash"})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	store.mu.RLock()
+	sess := store.sessions[namespace+"/"+sessionName]
+	store.mu.RUnlock()
+	if _, exists := sess["appliedPolicyHash"]; exists {
+		t.Errorf("expected an invalid-shape hash to be silently ignored, got appliedPolicyHash = %v", sess["appliedPolicyHash"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_WritesOnChange(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	client, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	body, _ := json.Marshal(map[string]string{"appliedPolicyHash": testPolicyHashB})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	updated, err := client.Resource(gvr.Session).Namespace(namespace).Get(context.Background(), sessionName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to re-fetch session: %v", err)
+	}
+	appliedHash, _, _ := unstructured.NestedString(updated.Object, "status", "appliedPolicyHash")
+	if appliedHash != testPolicyHashB {
+		t.Errorf("expected status.appliedPolicyHash = %q, got %q", testPolicyHashB, appliedHash)
+	}
+	syncedAt, _, _ := unstructured.NestedString(updated.Object, "status", "policySyncedAt")
+	if _, err := time.Parse(time.RFC3339, syncedAt); err != nil {
+		t.Errorf("expected status.policySyncedAt to be a valid RFC3339 timestamp, got %q: %v", syncedAt, err)
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_NoWriteWhenUnchanged(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	const sentinelSyncedAt = "2020-01-01T00:00:00Z"
+	session := agentSessionObject(namespace, sessionName, "cuda-profile")
+	_ = unstructured.SetNestedField(session.Object, testPolicyHashA, "status", "appliedPolicyHash")
+	_ = unstructured.SetNestedField(session.Object, sentinelSyncedAt, "status", "policySyncedAt")
+
+	client, restore := newAgentFakeClient(
+		session,
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	body, _ := json.Marshal(map[string]string{"appliedPolicyHash": testPolicyHashA})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	updated, err := client.Resource(gvr.Session).Namespace(namespace).Get(context.Background(), sessionName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to re-fetch session: %v", err)
+	}
+	syncedAt, _, _ := unstructured.NestedString(updated.Object, "status", "policySyncedAt")
+	if syncedAt != sentinelSyncedAt {
+		t.Errorf("expected no write when the reported hash is unchanged, but policySyncedAt became %q", syncedAt)
+	}
+}
+
+// --- HandleAgentToken (recovery endpoint): mock mode ---
+
+func TestHandleAgentToken_MockMode_CorrectSecretIssuesToken(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "correct-secret"
+	store.mu.Unlock()
+
+	body, _ := json.Marshal(map[string]string{
+		"namespace": namespace,
+		"name":      sessionName,
+		"secret":    "correct-secret",
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'data' field: %s", w.Body.String())
+	}
+	token, _ := data["token"].(string)
+	if token == "" {
+		t.Fatalf("expected non-empty token in response")
+	}
+
+	// The issued token must itself be a valid agent token for this session.
+	ns, name, _, err := security.ValidateAgentToken(token, func(n, s string) (string, error) {
+		if n == namespace && s == sessionName {
+			return "correct-secret", nil
+		}
+		return "", errNotFoundForTest
+	})
+	if err != nil || ns != namespace || name != sessionName {
+		t.Errorf("issued token did not validate as (%s, %s): ns=%s name=%s err=%v", namespace, sessionName, ns, name, err)
+	}
+}
+
+var errNotFoundForTest = fnErr("not found")
+
+type fnErr string
+
+func (e fnErr) Error() string { return string(e) }
+
+func TestHandleAgentToken_MockMode_WrongSecretRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "correct-secret"
+	store.mu.Unlock()
+
+	body, _ := json.Marshal(map[string]string{
+		"namespace": namespace,
+		"name":      sessionName,
+		"secret":    "wrong-secret",
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentToken_MockMode_UnknownSessionRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	body, _ := json.Marshal(map[string]string{
+		"namespace": "vdi-does-not-exist",
+		"name":      "session-x",
+		"secret":    "whatever",
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentToken_MockMode_PathTraversalRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	invalidPayloads := []map[string]string{
+		{"namespace": "vdi-test123", "name": "../session-1", "secret": "whatever"},
+		{"namespace": "vdi-test123/..", "name": "session-1", "secret": "whatever"},
+		{"namespace": "vdi-system", "name": "session-1", "secret": "whatever"},
+	}
+
+	for _, payload := range invalidPayloads {
+		body, _ := json.Marshal(payload)
+		req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("Payload %v: expected 401, got %d", payload, w.Code)
+		}
+	}
+}
+
+func TestHandleAgentToken_MockMode_EmptySecretRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "" // Empty secret
+	store.mu.Unlock()
+
+	// Try to recover token using empty secret
+	body, _ := json.Marshal(map[string]string{
+		"namespace": namespace,
+		"name":      sessionName,
+		"secret":    "",
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized && w.Code != http.StatusBadRequest {
+		t.Fatalf("Expected 400 or 401 for empty secret, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- HandleAgentToken: live mode ---
+
+func TestHandleAgentToken_LiveMode_CorrectSecretIssuesToken(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	r := SetupRouter()
+	body, _ := json.Marshal(map[string]string{
+		"namespace": namespace,
+		"name":      sessionName,
+		"secret":    "live-secret-value",
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentToken_LiveMode_WrongSecretRejected(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	r := SetupRouter()
+	body, _ := json.Marshal(map[string]string{
+		"namespace": namespace,
+		"name":      sessionName,
+		"secret":    "not-the-secret",
+	})
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/token", bytes.NewBuffer(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("Expected 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_MissingProfileDefaultsEnabled(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	// Profile object is missing from fake client!
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "missing-profile-name"),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, _ := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 on missing profile, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true (default when profile not found)", data["clipboardEnabled"])
+	}
+}

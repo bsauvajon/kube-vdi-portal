@@ -1,0 +1,93 @@
+# One-shot Job running the base-image Packer build (packer/base-image.pkr.hcl)
+# in-cluster instead of on the host (scripts/build-base-image.sh). Applied
+# standalone via `kubectl apply -f` — NOT part of kustomization.yaml's
+# resources list, same reasoning as registry.yaml: it's an on-demand dev tool,
+# not part of the always-on stack.
+#
+# KVM access: a hostPath mount of /dev/kvm is NOT enough — Kubernetes doesn't
+# add a cgroup "devices" allow-rule for hostPath device nodes, so even with
+# matching file permissions QEMU fails with "Could not access KVM kernel
+# module: Operation not permitted" (EPERM from the cgroup controller, not a
+# DAC permission error). This cluster already runs KubeVirt's virt-handler,
+# which registers a device plugin advertising devices.kubevirt.io/kvm — using
+# that resource (instead of hostPath) makes kubelet's device manager mount
+# /dev/kvm AND add the correct cgroup rule, no privileged:true needed.
+#
+# The OCI wrap/push step runs Podman with the vfs storage driver, which needs
+# no overlayfs/fuse device and therefore no extra capabilities either.
+#
+# Tool image pulled via localhost:30500 (node-local containerd resolves this
+# directly, already TLS-skip-verified in /etc/rancher/k3s/registries.yaml) —
+# NOT the in-cluster Service DNS name, which is only resolvable from the pod
+# network (CoreDNS), not from containerd's node-level image pull path.
+# base-image-build-netpol.yaml grants this pod's own egress (DNS + registry
+# namespace) for the final podman push step, which does run from the pod
+# network and can use the Service DNS name.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: base-image-build
+  namespace: kube-vdi
+  labels:
+    app.kubernetes.io/name: base-image-build
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: base-image-build
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: builder
+          image: localhost:30500/vdi-tools/base-image-builder:latest
+          imagePullPolicy: Always
+          env:
+            - name: REGISTRY
+              value: "local-registry.registry.svc.cluster.local:5000"
+            - name: IMAGE_REPO
+              value: "vdi/base-debian"
+            - name: IMAGE_TAG
+              value: "latest"
+            # This pod already runs as real root (runAsUser: 0), so podman
+            # doesn't need its usual rootless user-namespace emulation for
+            # the import/push step. Without this, podman still tries to
+            # unshare(CLONE_NEWUSER) to set up a "single mapping", which the
+            # default Kubernetes seccomp profile blocks regardless of granted
+            # capabilities, failing with "cannot write uid_map: operation not
+            # permitted". This tells containers/storage to skip that step.
+            - name: _CONTAINERS_USERNS_CONFIGURED
+              value: "done"
+          securityContext:
+            runAsUser: 0
+            # containers/storage applies each imported layer inside a
+            # sandboxed chroot (unshare mount namespace, remount / private,
+            # pivot_root) before extracting it — a hardening feature that
+            # needs far more than CAP_SYS_ADMIN/CAP_SYS_CHROOT in practice:
+            # the default seccomp/AppArmor profiles still deny the mount()
+            # calls involved even once those capabilities are granted
+            # ("remount /, flags: 0x44000: permission denied"). Since this
+            # Job is a self-contained, ephemeral internal build tool (not
+            # part of the always-on stack, no untrusted input), privileged
+            # is the pragmatic fix rather than chasing each denied syscall
+            # individually. Unrelated to the KVM access note below, which
+            # doesn't need this.
+            privileged: true
+          volumeMounts:
+            - name: build
+              mountPath: /build
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+              devices.kubevirt.io/kvm: "1"
+            limits:
+              cpu: "4"
+              memory: 6Gi
+              devices.kubevirt.io/kvm: "1"
+      volumes:
+        - name: build
+          emptyDir:
+            sizeLimit: 12Gi

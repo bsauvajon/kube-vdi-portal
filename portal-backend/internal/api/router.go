@@ -1,0 +1,186 @@
+package api
+
+import (
+	"os"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"kube-vdi/backend/internal/proxy"
+	"kube-vdi/backend/internal/security"
+)
+
+// parseAllowedOrigins builds an allowlist from a comma-separated env var.
+// Always includes the two dev-server origins: http://localhost:5173 for the
+// user portal and http://localhost:5174 for the operator console.
+func parseAllowedOrigins(raw string) map[string]bool {
+	origins := map[string]bool{
+		"http://localhost:5173": true,
+		"http://localhost:5174": true,
+	}
+	for _, o := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(o); s != "" {
+			origins[s] = true
+		}
+	}
+	return origins
+}
+
+// TokenVerifier holds the OIDC token verifier instance.
+var TokenVerifier *security.JWTVerifier
+
+// CrossClusterModeEnabled reports whether the cross-cluster VNC tunnel
+// (AD-1) is active for this deployment. It gates tunnel route registration
+// here, tunnel-server/credential-issuer startup in cmd/server/main.go, and
+// the NetworkPolicy ingress selector in k8s.go — all three must stay in
+// sync (Task 7).
+func CrossClusterModeEnabled() bool {
+	return os.Getenv("CROSS_CLUSTER_MODE") == "true"
+}
+
+// SetupRouter initializes and configures the Gin routing engine.
+func SetupRouter() *gin.Engine {
+	// Initialize proxy variables to avoid import cycle
+	proxy.SetDynamicClient(DynamicClient)
+	proxy.SetGetMockSession(func(namespace, name string) (map[string]interface{}, bool) {
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		sess, exists := store.sessions[namespace+"/"+name]
+		return sess, exists
+	})
+
+	// Initialize OIDC JWT Verifier
+	jwksURL := os.Getenv("OIDC_JWKS_URL")
+	issuer := os.Getenv("OIDC_ISSUER")
+	audience := os.Getenv("OIDC_AUDIENCE")
+	localMode := os.Getenv("VDI_LOCAL_MODE") == "true" || os.Getenv("OIDC_LOCAL_MODE") == "true" || jwksURL == ""
+	TokenVerifier = security.NewJWTVerifier(jwksURL, issuer, audience, localMode)
+
+	allowedOrigins := parseAllowedOrigins(os.Getenv("PORTAL_ALLOWED_ORIGINS"))
+	// Snapshotted here, like allowedOrigins: tests that change the operator
+	// allowlists must rebuild the router for the change to take effect.
+	operatorCfg := security.NewOperatorConfigFromEnv()
+	r := gin.Default()
+
+	// CORS Middleware
+	r.Use(func(c *gin.Context) {
+		origin := c.Request.Header.Get("Origin")
+		if origin != "" && allowedOrigins[origin] {
+			c.Writer.Header().Set("Access-Control-Allow-Origin", origin)
+			c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, accept, origin, Cache-Control, X-Requested-With, X-User-Id")
+		c.Writer.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET, PUT, DELETE, PATCH")
+
+		if c.Request.Method == "OPTIONS" {
+			c.AbortWithStatus(204)
+			return
+		}
+
+		c.Next()
+	})
+
+	// Health Check Group
+	r.GET("/api/v1/health", func(c *gin.Context) {
+		c.JSON(200, gin.H{
+			"status":    "UP",
+			"message":   "Kube-VDI API Server is running",
+			"timestamp": time.Now().Format(time.RFC3339),
+		})
+	})
+
+	// VDI Group
+	v1 := r.Group("/api/v1")
+	{
+		// Public / internally authenticated routes (no OIDC token required)
+		v1.POST("/vdi-sessions/:id/heartbeat", HeartbeatVdiSession)
+		v1.GET("/transfers/:id/download", StreamTransferDownload)
+
+		// Guest-VM agent routes (Story 2.6): the per-VM kube-vdi-agent,
+		// not a browser or the workload-agent, is the caller here.
+		// Unlike the internal/tunnel/* routes below, these are NOT
+		// trusted by network position alone — guest VMs are mutually
+		// untrusted within a namespace's zero-trust model, so each
+		// request must prove possession of that specific VM's own
+		// per-session credential (Task 3), checked inside the handlers.
+		v1.POST("/internal/agent/heartbeat", HandleAgentHeartbeat)
+		v1.POST("/internal/agent/token", HandleAgentToken)
+		// Unauthenticated by design: fetched by cloud-init before the
+		// guest agent has any credential of its own.
+		v1.GET("/internal/agent/binary", HandleAgentBinaryDownload)
+
+		// Cross-cluster VNC tunnel routes (AD-1..AD-7): the
+		// kube-vdi-workload-agent, not a browser, is the caller here, so
+		// these are trusted by network position like the routes above, not
+		// by OIDC. /connect itself is additionally protected by the agent's
+		// own rotating credential (Task 3), checked inside
+		// HandleTunnelConnect.
+		if CrossClusterModeEnabled() {
+			v1.POST("/internal/tunnel/token", proxy.HandleTunnelToken)
+			v1.GET("/internal/tunnel/connect", proxy.HandleTunnelConnect)
+		}
+
+		// Stream-authenticated routes (uses dedicated StreamAuthMiddleware)
+		v1.GET("/custom-images/:id/logs", TokenVerifier.StreamAuthMiddleware(), StreamBuildLogs)
+		v1.GET("/batch-jobs/:id/logs", TokenVerifier.StreamAuthMiddleware(), StreamBatchJobLogs)
+
+		// OIDC-protected user routes
+		secured := v1.Group("")
+		secured.Use(TokenVerifier.OIDCAuthMiddleware())
+		{
+			secured.GET("/vdi-profiles", GetVdiProfiles)
+			secured.GET("/size-profiles", GetSizeProfiles)
+			secured.POST("/vdi-sessions", CreateVdiSession)
+			secured.GET("/vdi-sessions", GetVdiSessions)
+			secured.DELETE("/vdi-sessions/:id", DeleteVdiSession)
+			secured.GET("/vdi-sessions/:id/status", GetVdiSessionStatus)
+			secured.POST("/vdi-sessions/:id/start", StartVdiSession)
+			secured.POST("/vdi-sessions/:id/stop", StopVdiSession)
+			secured.POST("/vdi-sessions/:id/restart", RestartVdiSession)
+			secured.POST("/vdi-sessions/:id/tier", UpdateVdiSessionTier)
+			secured.POST("/vdi-sessions/:id/vnc-token", GenerateVncSessionToken)
+			secured.GET("/approved-snippets", GetApprovedSnippets)
+			secured.POST("/custom-images", CreateCustomImage)
+			secured.GET("/custom-images", GetCustomImages)
+			secured.DELETE("/custom-images/:id", DeleteCustomImage)
+			secured.POST("/custom-images/:id/log-token", GenerateBuildLogToken)
+			secured.GET("/vdi-sessions/:id/vnc", proxy.HijackVncConnection)
+			secured.GET("/vdi-sessions/:id/vnc/*any", proxy.HijackVncConnection)
+			secured.GET("/nfs-quota", GetNfsQuota)
+			secured.POST("/user-secrets", CreateUserSecret)
+			secured.GET("/user-secrets", GetUserSecrets)
+			secured.DELETE("/user-secrets/:name", DeleteUserSecret)
+			secured.POST("/batch-jobs", CreateVdiBatchJob)
+			secured.GET("/batch-jobs", GetVdiBatchJobs)
+			secured.DELETE("/batch-jobs/:id", DeleteVdiBatchJob)
+			secured.POST("/batch-jobs/:id/log-token", GenerateBatchJobLogToken)
+			secured.GET("/schedule-info", GetScheduleInfo)
+			secured.GET("/files", ListFiles)
+			secured.POST("/files/upload", UploadFile)
+			secured.GET("/transfer-cases", GetTransferCases)
+			secured.POST("/transfers/:id/download-token", RequestDownloadToken)
+		}
+
+		// Operator console routes (Epic 7). Registered after `secured` so route
+		// matching stays unambiguous. Every route here is double-gated: OIDC
+		// first, then an explicit operator identity check that is fail-closed
+		// on an unconfigured deployment.
+		operator := v1.Group("/operator")
+		operator.Use(TokenVerifier.OIDCAuthMiddleware(), TokenVerifier.OperatorAuthMiddleware(operatorCfg))
+		{
+			operator.GET("/whoami", OperatorWhoami)
+			operator.GET("/transfer-cases", ListOperatorTransferCases)
+			operator.POST("/transfer-cases/:namespace/:name/approve", ApproveOperatorTransferCase)
+			operator.POST("/transfer-cases/:namespace/:name/reject", RejectOperatorTransferCase)
+			operator.GET("/size-profiles", ListOperatorSizeProfiles)
+			operator.POST("/size-profiles", CreateOperatorSizeProfile)
+			operator.PUT("/size-profiles/:name", UpdateOperatorSizeProfile)
+			operator.DELETE("/size-profiles/:name", DeleteOperatorSizeProfile)
+			operator.GET("/gpo", GetOperatorGPO)
+			operator.PUT("/gpo", UpdateOperatorGPO)
+			operator.GET("/gpo/sync-state", GetOperatorGPOSyncState)
+		}
+	}
+
+	return r
+}

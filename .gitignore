@@ -1,0 +1,46 @@
+# Node/Vite build outputs
+portal-frontend/node_modules/
+portal-frontend/dist/
+portal-frontend/dist-ssr/
+portal-frontend/*.local
+portal-frontend/.eslintcache
+portal-frontend/playwright-report/
+portal-operator/node_modules/
+portal-operator/dist-operator/
+portal-operator/*.local
+portal-operator/.eslintcache
+
+# Go build outputs
+portal-backend/bin/
+portal-backend/vendor/
+*.exe
+portal-backend/*.test
+*.out
+
+# IDEs and OS files
+.idea/
+.vscode/
+.claude/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.DS_Store
+thumbs.db
+
+# Local env files
+.env
+.env*.local
+.dex-portforward.pid
+
+# Outils d'agents de développement (BMAD, Serena, TokenSave, Antigravity, RTK)
+.serena/
+.tokensave/
+scripts/.antigravitycli/
+.github/copilot-instructions.md
+
+# Binaires et kubeconfigs locaux
+bin/
+.k3d-kubeconfig
+.local-nfs/

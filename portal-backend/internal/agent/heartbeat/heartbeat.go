@@ -1,0 +1,299 @@
+// Package heartbeat implements the kube-vdi-agent's outbound-only heartbeat/GPO
+// leg (Story 2.6's contract, packaged by Story 9.1): it recovers a JWT from the
+// per-VM agent secret, polls the heartbeat endpoint every Interval, adopts the
+// rotated token, and applies the returned clipboard GPO policy. It never opens
+// an inbound listener and never talks to the Kubernetes API (AD-2).
+package heartbeat
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net/http"
+	"strings"
+	"time"
+)
+
+const (
+	// Interval is the outbound poll cadence mandated by AC2.
+	Interval = 30 * time.Second
+
+	minBackoff     = 1 * time.Second
+	maxBackoff     = 30 * time.Second
+	requestTimeout = 10 * time.Second
+
+	tokenPath     = "/api/v1/internal/agent/token"
+	heartbeatPath = "/api/v1/internal/agent/heartbeat"
+)
+
+// errUnauthorized signals a 401 from the heartbeat endpoint, distinct from
+// transport/other-status errors so Run knows to fall back to recovery
+// immediately instead of backing off.
+var errUnauthorized = errors.New("agent credential rejected")
+
+// KasmConfig is the desired KasmVNC identity/credential state carried on the
+// heartbeat response (AD-4, Story 9.3), mirroring api.KasmConfig's JSON
+// shape. Kept as its own type here (not imported from the backend's api
+// package) since the guest agent must not depend on backend-internal code.
+type KasmConfig struct {
+	PosixUID    int64
+	PosixGID    int64
+	VncPassword string
+	Resolution  string
+}
+
+// Config identifies the VM to the backend and carries the clipboard-apply
+// seam Task 3 implements. Client defaults to a bounded http.Client if nil.
+type Config struct {
+	APIBase   string
+	Namespace string
+	Name      string
+	Secret    string
+
+	// ApplyClipboard is called with the GPO clipboard policy on every
+	// successful heartbeat, along with the posix uid/gid whose KasmVNC
+	// desktop it must be applied against (Story 9.3's kasm-user account,
+	// identified by numeric id since usermod/groupmod may have renumbered
+	// it). May be nil (no-op), which callers should avoid in production but
+	// is convenient for tests that don't care about it.
+	ApplyClipboard func(enabled bool, posixUID, posixGID int64) error
+
+	// ApplyKasmConfig is called with the desired KasmVNC config on every
+	// successful heartbeat (AD-4). Like ApplyClipboard, it is never called
+	// when the poll itself failed - a fetch failure leaves whatever the
+	// guest last applied untouched (AC6), it doesn't invoke this with a
+	// zero-value KasmConfig.
+	ApplyKasmConfig func(KasmConfig) error
+
+	Client *http.Client
+
+	// interval overrides Interval; zero-value means "use Interval". Exists
+	// so tests don't have to wait 30s per loop iteration.
+	interval time.Duration
+}
+
+// Run drives the recovery/heartbeat loop until ctx is cancelled. It never
+// returns an error: failures are logged and retried with backoff, matching
+// the workload-agent's resilience pattern (cmd/workload-agent/main.go).
+func Run(ctx context.Context, cfg Config) {
+	client := cfg.Client
+	if client == nil {
+		client = &http.Client{Timeout: requestTimeout}
+	}
+
+	interval := cfg.interval
+	if interval == 0 {
+		interval = Interval
+	}
+
+	var token string
+	var appliedPolicyHash string
+	backoff := minBackoff
+
+	for ctx.Err() == nil {
+		if token == "" {
+			t, err := recoverToken(ctx, client, cfg)
+			if err != nil {
+				slog.Error("agent token recovery failed", "error", err)
+				backoff = sleepBackoff(ctx, backoff)
+				continue
+			}
+			token = t
+			backoff = minBackoff
+		}
+
+		result, err := sendHeartbeat(ctx, client, cfg.APIBase, token, appliedPolicyHash)
+		if err != nil {
+			if errors.Is(err, errUnauthorized) {
+				slog.Warn("agent heartbeat unauthorized, recovering credential")
+				token = ""
+				backoff = sleepBackoff(ctx, backoff)
+				continue
+			}
+			slog.Error("agent heartbeat failed", "error", err)
+			backoff = sleepBackoff(ctx, backoff)
+			continue
+		}
+		backoff = minBackoff
+		if result.rotatedToken != "" {
+			token = result.rotatedToken
+		}
+
+		if cfg.ApplyClipboard != nil {
+			// Never report a hash for a policy that failed to apply - a false
+			// "Synchronise" is worse than none, so appliedPolicyHash is only
+			// advanced on success, and left untouched (not reset) on failure
+			// since the previously-applied policy is still in effect.
+			if err := cfg.ApplyClipboard(result.clipboardEnabled, result.kasmConfig.PosixUID, result.kasmConfig.PosixGID); err != nil {
+				slog.Error("failed to apply clipboard policy", "error", err)
+			} else if result.policyHash != "" {
+				appliedPolicyHash = result.policyHash
+			}
+		}
+
+		if cfg.ApplyKasmConfig != nil {
+			if err := cfg.ApplyKasmConfig(result.kasmConfig); err != nil {
+				slog.Error("failed to apply KasmVNC config", "error", err)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(interval):
+		}
+	}
+}
+
+func sleepBackoff(ctx context.Context, backoff time.Duration) time.Duration {
+	// Add random jitter of up to 500ms
+	jitter := time.Duration(rand.Intn(500)) * time.Millisecond //nolint:gosec // G404: backoff jitter, not security-sensitive
+	sleepDur := backoff + jitter
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(sleepDur):
+	}
+	next := backoff * 2
+	if next > maxBackoff {
+		next = maxBackoff
+	}
+	return next
+}
+
+type tokenRequest struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Secret    string `json:"secret"`
+}
+
+type tokenResponse struct {
+	Data struct {
+		Token string `json:"token"`
+	} `json:"data"`
+}
+
+// recoverToken implements AC3's cold-start/401 recovery path against
+// HandleAgentToken (internal/api/agent_handler.go).
+func recoverToken(ctx context.Context, client *http.Client, cfg Config) (string, error) {
+	//nolint:gosec // G117: AC3 requires posting the raw per-VM secret to recover a token; this is the documented recovery contract (HandleAgentToken), not an accidental leak.
+	body, err := json.Marshal(tokenRequest{Namespace: cfg.Namespace, Name: cfg.Name, Secret: cfg.Secret})
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(cfg.APIBase, "/")+tokenPath, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("token endpoint returned status %d", resp.StatusCode)
+	}
+
+	var tr tokenResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1048576)).Decode(&tr); err != nil {
+		return "", err
+	}
+	if tr.Data.Token == "" {
+		return "", fmt.Errorf("token endpoint returned an empty token")
+	}
+	return tr.Data.Token, nil
+}
+
+type heartbeatResponse struct {
+	Data struct {
+		ClipboardEnabled bool   `json:"clipboardEnabled"`
+		PosixUID         int64  `json:"posixUid"`
+		PosixGID         int64  `json:"posixGid"`
+		VncPassword      string `json:"vncPassword"`
+		Resolution       string `json:"resolution"`
+		PolicyHash       string `json:"policyHash"`
+	} `json:"data"`
+}
+
+// heartbeatRequest carries the previous cycle's successfully-applied
+// clipboard policy hash back to the backend (Story 7.5's sync-state), so it
+// is only ever sent once ApplyClipboard has confirmed the policy is live.
+type heartbeatRequest struct {
+	AppliedPolicyHash string `json:"appliedPolicyHash"`
+}
+
+// heartbeatResult is sendHeartbeat's decoded response, grouped into a struct
+// (AD-4) rather than growing the positional return list further now that it
+// carries both the clipboard leg's and the KasmVNC leg's GPO data.
+type heartbeatResult struct {
+	rotatedToken     string
+	clipboardEnabled bool
+	kasmConfig       KasmConfig
+	policyHash       string
+}
+
+// sendHeartbeat implements AC2's outbound poll against HandleAgentHeartbeat,
+// returning the rotated token (empty if unchanged) and the GPO data (both
+// clipboard and, per AD-4, KasmVNC config) from the response body.
+// appliedPolicyHash reports the last policy hash ApplyClipboard successfully
+// applied; empty (cold start, or last apply failed) sends no body.
+func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, appliedPolicyHash string) (heartbeatResult, error) {
+	var body io.Reader
+	if appliedPolicyHash != "" {
+		b, err := json.Marshal(heartbeatRequest{AppliedPolicyHash: appliedPolicyHash})
+		if err != nil {
+			return heartbeatResult{}, err
+		}
+		body = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(apiBase, "/")+heartbeatPath, body)
+	if err != nil {
+		return heartbeatResult{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return heartbeatResult{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return heartbeatResult{}, errUnauthorized
+	}
+	if resp.StatusCode != http.StatusOK {
+		return heartbeatResult{}, fmt.Errorf("heartbeat endpoint returned status %d", resp.StatusCode)
+	}
+
+	rotated := resp.Header.Get("X-Agent-Token")
+
+	var hr heartbeatResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1048576)).Decode(&hr); err != nil {
+		return heartbeatResult{rotatedToken: rotated}, err
+	}
+	return heartbeatResult{
+		rotatedToken:     rotated,
+		clipboardEnabled: hr.Data.ClipboardEnabled,
+		kasmConfig: KasmConfig{
+			PosixUID:    hr.Data.PosixUID,
+			PosixGID:    hr.Data.PosixGID,
+			VncPassword: hr.Data.VncPassword,
+			Resolution:  hr.Data.Resolution,
+		},
+		policyHash: hr.Data.PolicyHash,
+	}, nil
+}

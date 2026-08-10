@@ -1,0 +1,412 @@
+// Package kasmconfig applies the guest agent's continuously-reconciled
+// KasmVNC identity/credential/unit config (AD-4, Story 9.3): the UID/GID
+// remap, VNC password, and the kasmvnc.service unit itself are all delivered
+// over the existing heartbeat leg and applied here, instead of a one-shot
+// cloud-init runcmd that could never reach an already-running session.
+//
+// This ports the logic that used to live in the image's
+// configure-kasmvnc.sh + kasmvnc.service (scripts/build-base-image.sh) and
+// session_controller.go's cloud-init runcmd, unchanged in KasmVNC mechanics
+// (kasmvncserver's $HOME/.vnc config dir for kasmvnc.yaml/xstartup, but
+// $HOME/.kasmpasswd - not .vnc/passwd - for the write-access password file;
+// kasmvncpasswd's positional password_file argument; the
+// interactive-wizard-hang failure mode if any of these is missing or has no
+// write-access user) - only the delivery mechanism changes, and every exec
+// call uses argv slices, never a shell string.
+package kasmconfig
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// Config is the desired KasmVNC state for this VM. PosixUID/PosixGID,
+// VncPassword, and Resolution come verbatim off the heartbeat response
+// (api.KasmConfig); HomeDir is not part of that payload - it's derived once
+// at agent startup from VDI_USER_ID (cmd/kube-vdi-agent), matching
+// session_controller.go's own "/home/<user>" construction, since KasmVNC's
+// config must live in the NFS-mounted home, not kasm-user's local default.
+type Config struct {
+	PosixUID    int64
+	PosixGID    int64
+	VncPassword string
+	Resolution  string
+	HomeDir     string
+}
+
+// Overridable by tests (unexported package vars, not consts) so tests never
+// touch the real /etc.
+var (
+	unitPath          = "/etc/systemd/system/kasmvnc.service"
+	appliedHashPath   = "/etc/kasmvnc/applied-config.hash"
+	systemKasmVncYAML = "/etc/kasmvnc/kasmvnc.yaml"
+)
+
+// chown is os.Chown behind a package var so tests (running unprivileged) can
+// stub it out - only root can chown to an arbitrary uid/gid.
+var chown = os.Chown
+
+// runCmd executes name with args (never a shell string - argv slices avoid
+// injection by construction). A package var so tests can stub it out; no
+// real systemd/usermod/kasmvncpasswd is available in CI.
+var runCmd = func(name string, args ...string) error {
+	//nolint:gosec // G204: name/args are argv slices from this package's own fixed call sites (usermod/groupmod/pkill/systemctl), never a shell string built from untrusted input
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %v: %w: %s", name, args, err, out)
+	}
+	return nil
+}
+
+// Apply reconciles the guest's KasmVNC config to cfg (AC4), only writing
+// anything or restarting the service when cfg differs (by hash) from what
+// was last successfully applied (AC5) - an idempotent heartbeat must not
+// interrupt an active VNC session. The hash marker is written only after
+// every step below succeeds, so a failure partway through leaves the
+// previous marker in place and the next heartbeat cycle retries the same
+// drift rather than treating it as applied.
+func Apply(cfg Config) error {
+	if cfg.PosixUID <= 0 || cfg.PosixGID <= 0 {
+		return fmt.Errorf("kasmconfig: refusing non-positive posixUid/posixGid %d/%d", cfg.PosixUID, cfg.PosixGID)
+	}
+	if cfg.HomeDir == "" {
+		return fmt.Errorf("kasmconfig: HomeDir is required")
+	}
+	if strings.TrimSpace(cfg.Resolution) == "" {
+		return fmt.Errorf("kasmconfig: Resolution is required")
+	}
+
+	desired := desiredHash(cfg)
+	if current, err := os.ReadFile(appliedHashPath); err == nil && string(current) == desired {
+		return nil
+	}
+
+	if err := remapUser(cfg.PosixUID, cfg.PosixGID, cfg.HomeDir); err != nil {
+		return fmt.Errorf("kasmconfig: remap: %w", err)
+	}
+	// session_controller.go's initUserHomeDir creates the NFS-backed home dir
+	// as portal-backend's own (non-root, no CAP_CHOWN) uid - chownRecursive
+	// silently no-ops there, so the dir stays owned by that uid and kasm-user
+	// can't even traverse into it. Fix it up here instead: this agent runs as
+	// root, and the export has no_root_squash, so it can chown across NFS.
+	if err := chown(cfg.HomeDir, int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
+		return fmt.Errorf("kasmconfig: home dir ownership: %w", err)
+	}
+	if err := writeVncDir(cfg); err != nil {
+		return fmt.Errorf("kasmconfig: .vnc setup: %w", err)
+	}
+	if err := writeUnit(); err != nil {
+		return fmt.Errorf("kasmconfig: unit: %w", err)
+	}
+	if err := restartService(); err != nil {
+		return fmt.Errorf("kasmconfig: restart: %w", err)
+	}
+
+	return writeAtomic(appliedHashPath, []byte(desired), 0o600)
+}
+
+func desiredHash(cfg Config) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%s", cfg.PosixUID, cfg.PosixGID, cfg.VncPassword, cfg.Resolution, cfg.HomeDir)))
+	return hex.EncodeToString(sum[:])
+}
+
+// remapUser ports session_controller.go's removed cloud-init runcmd steps
+// (Decision 2A) verbatim: kill anything holding the old uid/gid open, then
+// remap kasm-user's group and user (including its $HOME, so KasmVNC's
+// config dir resolves into the NFS-mounted home, not the local default).
+func remapUser(uid, gid int64, home string) error {
+	_ = runCmd("pkill", "-u", "kasm-user") // exit-1 ("no process found") is not an error here
+	if err := runCmd("groupmod", "-g", fmt.Sprint(gid), "kasm-user"); err != nil {
+		if fallbackErr := runCmd("groupmod", "-g", fmt.Sprint(gid), currentPrimaryGroup()); fallbackErr != nil {
+			return err
+		}
+	}
+	if err := runCmd("usermod", "-u", fmt.Sprint(uid), "-g", fmt.Sprint(gid), "-d", home, "kasm-user"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func currentPrimaryGroup() string {
+	name, err := exec.Command("id", "-gn", "kasm-user").Output()
+	if err != nil {
+		return "kasm-user"
+	}
+	trimmed := strings.TrimSpace(string(name))
+	if trimmed == "" {
+		return "kasm-user"
+	}
+	return trimmed
+}
+
+// writeVncDir ports configure-kasmvnc.sh's file setup into Go. kasmvncserver
+// hardcodes its config dir to $HOME/.vnc (not .kasmvnc) for kasmvnc.yaml and
+// xstartup, but reads its write-access password file from $HOME/.kasmpasswd,
+// one level up (see writePassword) - either one missing/wrong falls back to
+// an interactive TextUI wizard that hangs forever with no tty. Unlike the
+// bash version (which ran as kasm-user via the unit's User= directive), this
+// runs as root (kube-vdi-agent.service has no User=), so every created path
+// is chowned to the target uid/gid explicitly.
+func writeVncDir(cfg Config) error {
+	uid, gid := int(cfg.PosixUID), int(cfg.PosixGID)
+
+	vncDir := filepath.Join(cfg.HomeDir, ".vnc")
+	if err := os.MkdirAll(vncDir, 0o700); err != nil {
+		return err
+	}
+	if err := chown(vncDir, uid, gid); err != nil {
+		return err
+	}
+
+	yamlPath := filepath.Join(vncDir, "kasmvnc.yaml")
+	yamlContent, err := renderKasmVncYAML(cfg)
+	if err != nil {
+		return err
+	}
+	if err := writeOwnedFile(yamlPath, yamlContent, 0o600, uid, gid); err != nil {
+		return err
+	}
+
+	if err := writePassword(cfg.HomeDir, cfg.VncPassword, uid, gid); err != nil {
+		return err
+	}
+
+	xstartupPath := filepath.Join(vncDir, "xstartup")
+	//nolint:gosec // G302: xstartup must be executable by kasm-user, matching the removed chmod +x in configure-kasmvnc.sh
+	if err := writeOwnedFile(xstartupPath, []byte("#!/bin/sh\nstartxfce4\n"), 0o755, uid, gid); err != nil {
+		return err
+	}
+
+	// select-de.sh unconditionally re-runs its interactive desktop-environment
+	// wizard on every kasmvncserver start unless this marker exists - it never
+	// checks whether xstartup is already valid. With no tty, that wizard hangs
+	// forever, just like the write-access wizard writePassword avoids above.
+	deSelectedPath := filepath.Join(vncDir, ".de-was-selected")
+	if err := writeOwnedFile(deSelectedPath, []byte{}, 0o600, uid, gid); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// renderKasmVncYAML appends a desktop.resolution block sized from cfg.Resolution
+// (WIDTHxHEIGHT) to the system template. desktop.resolution is a mapping of
+// width/height integers, not a "WxH" scalar - kasmvncserver's config parser
+// treats a scalar there as an unsupported key and exits shortly after logging
+// "Unsupported config keys found: desktop.resolution", which crash-loops the
+// unit (Restart=always) without ever binding port 6901.
+//
+// It also pins network.udp.public_ip to a fixed address instead of the
+// template's default "auto": with "auto" (or the key absent), Xvnc probes
+// several public STUN servers to self-discover its public IP before it ever
+// binds the display, which takes 70s+ when (as in this sandboxed cluster
+// network) none of them are reachable. kasmvncserver's own wrapper only
+// waits 3s (WaitForXvncToRespond) before deciding Xvnc failed to start and
+// aborting - the abandoned Xvnc keeps running in the background holding the
+// display's lock file, so every restart claims the next display number and
+// never converges. The UDP relay this IP is used for isn't reachable by our
+// browser/WebSocket-only access path anyway, so the exact value doesn't
+// matter as long as it isn't "auto".
+func renderKasmVncYAML(cfg Config) ([]byte, error) {
+	width, height, err := parseResolution(cfg.Resolution)
+	if err != nil {
+		return nil, err
+	}
+	block := []string{
+		"desktop:",
+		"  resolution:",
+		fmt.Sprintf("    width: %d", width),
+		fmt.Sprintf("    height: %d", height),
+		"network:",
+		"  udp:",
+		`    public_ip: "127.0.0.1"`,
+	}
+
+	content, err := os.ReadFile(systemKasmVncYAML)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []byte(strings.Join(block, "\n") + "\n"), nil
+		}
+		return nil, err
+	}
+
+	lines := strings.Split(string(content), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] != "" {
+		lines = append(lines, "")
+	}
+	lines = append(lines, block...)
+	return []byte(strings.Join(lines, "\n")), nil
+}
+
+// parseResolution parses the heartbeat's "WIDTHxHEIGHT" resolution string
+// into the integer width/height desktop.resolution actually expects.
+func parseResolution(resolution string) (width, height int, err error) {
+	w, h, ok := strings.Cut(resolution, "x")
+	if !ok {
+		return 0, 0, fmt.Errorf("kasmconfig: invalid resolution %q, want WIDTHxHEIGHT", resolution)
+	}
+	width, err = strconv.Atoi(w)
+	if err != nil {
+		return 0, 0, fmt.Errorf("kasmconfig: invalid resolution width %q: %w", w, err)
+	}
+	height, err = strconv.Atoi(h)
+	if err != nil {
+		return 0, 0, fmt.Errorf("kasmconfig: invalid resolution height %q: %w", h, err)
+	}
+	return width, height, nil
+}
+
+// writePassword targets $HOME/.kasmpasswd, kasmvncserver's hardcoded default
+// for server.advanced.kasm_password_file (NOT $HOME/.vnc/passwd - that path
+// is never consulted for write-access users). Without a valid write-access
+// entry there, kasmvncserver falls back to its interactive TextUI wizard,
+// which hangs forever with no tty. password_file is a positional argument
+// (no -f flag) and -w grants write/control access.
+func writePassword(homeDir, password string, uid, gid int) error {
+	passwdPath := filepath.Join(homeDir, ".kasmpasswd")
+
+	tmp := passwdPath + ".tmp"
+	if err := runKasmvncpasswd(tmp, password); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := chown(tmp, uid, gid); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, passwdPath)
+}
+
+// runKasmvncpasswd invokes kasmvncpasswd to (re)create tmp, a package var so
+// tests can stub the real binary out.
+var runKasmvncpasswd = func(tmp, password string) error {
+	//nolint:gosec // G204: tmp is this package's own temp-file path (os.CreateTemp-derived), not attacker-controlled; the password is passed via Stdin, never as an argv/shell token
+	cmd := exec.Command("kasmvncpasswd", "-u", "kasm-user", "-w", tmp)
+	cmd.Stdin = strings.NewReader(password + "\n" + password + "\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("kasmvncpasswd: %w: %s", err, out)
+	}
+	return nil
+}
+
+// writeOwnedFile writes content to path via a temp-file-then-rename (atomic,
+// matching internal/agent/clipboard's precedent), chowned to uid/gid so
+// kasm-user (not root) owns the result.
+func writeOwnedFile(path string, content []byte, perm os.FileMode, uid, gid int) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}()
+
+	if _, err := tmp.Write(content); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	if err := chown(tmpName, uid, gid); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// writeAtomic writes content to path via temp-file-then-rename, root-owned -
+// used only for the agent's own bookkeeping (the hash marker), never for
+// guest-user-facing config (writeOwnedFile handles that, with a chown).
+func writeAtomic(path string, content []byte, perm os.FileMode) error {
+	//nolint:gosec // G301: /etc/kasmvnc, world-traversable by design (matches clipboard.go's ConfigPath dir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}()
+
+	if _, err := tmp.Write(content); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
+
+// writeUnit writes kasmvnc.service (AD-4/AC7): Type=forking/Restart=always/
+// User=kasm-user stay as originally ported from the image build script -
+// only who writes the file changes, from the image to the agent.
+// ExecStart's flags, however, are NOT ported unchanged: kasmvncserver
+// (KasmVNC::CliOption's @supportedOptions) only recognizes -interface and
+// -websocketPort on its command line - -bg, -http-port and -ssl aren't
+// registered options at all. Unrecognized args fall through verbatim to the
+// underlying Xvnc invocation, which rejects them ("Unrecognized option:
+// -bg") and exits, so kasmvncserver "starts", fails, and gets restarted by
+// Restart=always in a tight loop, never binding 6901. HTTP+WS already share
+// -websocketPort (one port for both), and SSL/the snakeoil cert are on by
+// default without any CLI flag (network.ssl.require_ssl in kasmvnc.yaml).
+//
+// No PIDFile: kasmvncserver writes its pid file under $HOME/.vnc, which is
+// NFS-mounted here - systemd's own poll for that file after the Type=forking
+// parent exits is subject to NFS attribute-cache staleness, which delayed
+// visibility long enough to blow past TimeoutStartSec and made Restart=always
+// flap repeatedly (worse than the brief, self-converging double-start seen
+// without a PIDFile at all, from systemd's ordinary cgroup-based PID guess).
+func writeUnit() error {
+	const unit = `[Unit]
+Description=KasmVNC Remote Desktop Service
+After=network.target
+
+[Service]
+Type=forking
+User=kasm-user
+UMask=0002
+WorkingDirectory=/tmp
+ExecStart=/usr/bin/kasmvncserver -interface 0.0.0.0 -websocketPort 6901
+Restart=always
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
+`
+	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+		return err
+	}
+	return runCmd("systemctl", "daemon-reload")
+}
+
+func restartService() error {
+	return runCmd("systemctl", "restart", "kasmvnc")
+}

@@ -1,0 +1,39 @@
+# NOTE: This kustomization deliberately does NOT deploy or patch KubeVirt.
+# KubeVirt is cluster-operator-owned infrastructure; production clusters must
+# already satisfy the prerequisite checklist in the "KubeVirt Prerequisites"
+# section of docs/deployment/production.md
+# (operator v1.8.4, EnableVirtioFsStorageVolumes feature gate, /dev/kvm).
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: kube-vdi
+
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - juicefs.yaml
+  - clamav.yaml
+  - configmap.yaml
+  - backend-deployment.yaml
+  - backend-service.yaml
+  - frontend-deployment.yaml
+  - frontend-service.yaml
+  - operator-deployment.yaml
+  - operator-service.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+  - ciliumnetworkpolicy.yaml
+  - pdb.yaml
+
+# Image reference configuration boundary — override per environment with:
+#   kustomize edit set image kube-vdi-backend=<registry>/kube-vdi-backend:<tag>
+#   kustomize edit set image kube-vdi-frontend=<registry>/kube-vdi-frontend:<tag>
+#   kustomize edit set image kube-vdi-operator=<registry>/kube-vdi-operator:<tag>
+images:
+  - name: kube-vdi-backend
+    newTag: __IMAGE_TAG__
+  - name: kube-vdi-frontend
+    newTag: __IMAGE_TAG__
+  - name: kube-vdi-operator
+    newTag: __IMAGE_TAG__

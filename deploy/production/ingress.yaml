@@ -1,0 +1,52 @@
+# Ingress/domain configuration boundary. Set __DOMAIN__, __INGRESS_CLASS__ and
+# __TLS_SECRET_NAME__ per environment before applying (see docs/deployment/production.md).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: portal
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: "__INGRESS_CLASS__"
+  tls:
+    - hosts:
+        - "__DOMAIN__"
+      secretName: "__TLS_SECRET_NAME__"
+  rules:
+    - host: "__DOMAIN__"
+      http:
+        paths:
+          # The console's own API calls must reach the backend through the
+          # operator pod, not through portal-frontend's catch-all: otherwise the
+          # admin console depends on the user portal being up, its API traffic
+          # transits the user-facing pod, and the operator NetworkPolicies below
+          # never see any traffic. Longest-prefix wins, so this must stay more
+          # specific than both paths beneath it.
+          - path: /api/v1/operator
+            pathType: Prefix
+            backend:
+              service:
+                name: portal-operator
+                port:
+                  name: http
+          # Must precede the `/` catch-all: the operator console is a separate
+          # bundle served by its own pod (ADR-05), and the Ingress spec resolves
+          # overlapping Prefix paths by longest match, but ordering keeps the
+          # intent explicit for controllers that evaluate rules in order.
+          - path: /operator
+            pathType: Prefix
+            backend:
+              service:
+                name: portal-operator
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: portal-frontend
+                port:
+                  name: http

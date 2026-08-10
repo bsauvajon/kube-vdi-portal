@@ -1,0 +1,43 @@
+# Route Traefik (bundlé avec k3s) avec TLS auto-signé natif. La route
+# /keycloak traverse vers le namespace keycloak — nécessite le HelmChartConfig
+# allowCrossNamespace: true appliqué par scripts/local-setup-k3s.sh.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: kube-vdi
+spec:
+  entryPoints:
+    - websecure
+  tls: {}
+  routes:
+    - kind: Rule
+      # __LOCAL_HOST__ substitué par scripts/local-setup-k3s.sh (IP externe +
+      # sslip.io) — accès par IP nue sans ce Host() donnait un 404 sur le
+      # SNI/vhost par défaut de Traefik.
+      match: Host(`__LOCAL_HOST__`) && PathPrefix(`/keycloak`)
+      services:
+        - name: keycloak
+          namespace: keycloak
+          port: 8080
+    # Les appels API de la console passent par son propre pod, pas par le
+    # catch-all `/` (qui les enverrait au pod portal-frontend) : sans cette
+    # règle, la console d'admin dépend du portail utilisateur et les
+    # NetworkPolicies operator->backend ne voient jamais aucun trafic.
+    # Traefik priorise par longueur de règle, donc celle-ci l'emporte.
+    - kind: Rule
+      match: Host(`__LOCAL_HOST__`) && PathPrefix(`/api/v1/operator`)
+      services:
+        - name: portal-operator
+          port: 8080
+    # Avant le catch-all `/` : la console d'exploitation (story 7.1) est un
+    # bundle séparé servi par son propre pod, isolé du portail utilisateur.
+    - kind: Rule
+      match: Host(`__LOCAL_HOST__`) && PathPrefix(`/operator`)
+      services:
+        - name: portal-operator
+          port: 8080
+    - kind: Rule
+      match: Host(`__LOCAL_HOST__`) && PathPrefix(`/`)
+      services:
+        - name: portal-frontend
+          port: 8080

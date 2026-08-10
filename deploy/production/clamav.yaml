@@ -1,0 +1,126 @@
+# In-cluster ClamAV daemon (clamd) reached by the backend over TCP INSTREAM
+# for out-of-band scanning of quarantined file-explorer uploads/downloads
+# (Story 5.3, ADR-03). Shared, single-daemon MVP scope — not one clamd per
+# user/session.
+#
+# Memory sizing (Task 1.2, flagged for review):
+# ADR-03 (architecture.md) specifies 1.5Gi. Upstream ClamAV docs
+# (docs.clamav.net, checked 2026-07-06) note the default "concurrent database
+# reload" behaviour builds a full new signature engine before discarding the
+# old one on every freshclam update, transiently using up to ~2.4Gi, and now
+# recommend 4Gi total for that reason. We keep ConcurrentDatabaseReload's
+# default (reload without blocking new scans) and bump memory to the upstream
+# figure rather than silently keeping ADR-03's 1.5Gi and risking an OOM-kill
+# on every signature update — a killed clamd mid-reload is a worse outage than
+# the extra ~2.5Gi of headroom costs. See Completion Notes for the full
+# rationale.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: clamav-config
+  labels:
+    app.kubernetes.io/name: clamav
+    app.kubernetes.io/part-of: kube-vdi
+data:
+  clamd.conf: |
+    TCPSocket 3310
+    TCPAddr 0.0.0.0
+    # NetworkPolicy (see networkpolicy.yaml) is the real ingress boundary, not
+    # clamd's own bind address.
+    LocalSocket /tmp/clamd.sock
+    # No upload/download size cap is specified by this story's ACs; set a
+    # generous default and leave true size-tiering to Story 5.4's
+    # VdiProfile-driven threshold.
+    StreamMaxLength 2000M
+    MaxThreads 12
+    # No `LogFile` directive: `LogFile /dev/stdout` fails to open on the local container
+    # runtime with "Symbolic link loop" error, crash-looping the daemon.
+    # `Foreground yes` alone keeps logs flowing to standard output for `kubectl logs`.
+    LogTime yes
+    Foreground yes
+    User clamav
+  freshclam.conf: |
+    DatabaseMirror database.clamav.net
+    Foreground yes
+    Checks 24
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: clamav
+  labels:
+    app.kubernetes.io/name: clamav
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: clamav
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: clamav
+        app.kubernetes.io/part-of: kube-vdi
+    spec:
+      containers:
+        - name: clamav
+          # `stable` always tracks the newest patch of the current feature
+          # line (currently 1.5.x) — do not pin `unstable` (nightly `main`)
+          # or a hand-picked patch tag that will go stale.
+          image: clamav/clamav:stable
+          ports:
+            - name: tcp
+              containerPort: 3310
+          volumeMounts:
+            - name: config
+              mountPath: /etc/clamav/clamd.conf
+              subPath: clamd.conf
+            - name: config
+              mountPath: /etc/clamav/freshclam.conf
+              subPath: freshclam.conf
+            - name: clamav-db
+              mountPath: /var/lib/clamav
+          startupProbe:
+            tcpSocket:
+              port: 3310
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket:
+              port: 3310
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 3310
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "1.5Gi"
+            limits:
+              cpu: "1"
+              memory: "4Gi"
+      volumes:
+        - name: config
+          configMap:
+            name: clamav-config
+        - name: clamav-db
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: clamav
+  labels:
+    app.kubernetes.io/name: clamav
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  selector:
+    app.kubernetes.io/name: clamav
+  ports:
+    - name: tcp
+      port: 3310
+      targetPort: tcp

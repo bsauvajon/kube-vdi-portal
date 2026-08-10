@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+# Pin datasource to skip Azure/EC2/GCE/etc network probes on cloud-init-network.service,
+# which otherwise stack their timeouts and delay boot by ~3min under KubeVirt.
+mkdir -p /etc/cloud/cloud.cfg.d
+cat > /etc/cloud/cloud.cfg.d/99-nocloud.cfg <<'EOF'
+datasource_list: [ NoCloud, None ]
+EOF
+
+useradd -m -s /bin/bash -u 1000 kasm-user || true
+
+apt-get update
+apt-get install -y \
+  xfce4 \
+  xfce4-terminal \
+  xinit \
+  xserver-xorg-video-dummy \
+  ssl-cert \
+  curl \
+  wget \
+  dbus-x11 \
+  qemu-guest-agent \
+  nfs-common \
+  xprintidle
+
+# xprintidle above is what kube-vdi-agent's activity leg (internal/agent/
+# activity) shells out to for the visual-idle signal. Without it the detector
+# errors out every tick and only CPU load or an active tmux/screen keeps a
+# session alive - a user reading a document gets swept as idle.
+
+usermod -aG ssl-cert kasm-user || true
+systemctl enable qemu-guest-agent || true
+
+curl -L "${KASMVNC_DEB_URL}" -o /tmp/kasmvnc.deb
+apt-get install -y /tmp/kasmvnc.deb
+rm -f /tmp/kasmvnc.deb
+
+# kasmvnc.service and its config script are no longer baked into the image —
+# kube-vdi-agent owns both, applying them continuously from the heartbeat
+# leg (AD-4, Story 9.3). The image's job stops at installing the
+# kasmvncserver package and creating kasm-user, above.

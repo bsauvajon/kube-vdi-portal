@@ -1,0 +1,5 @@
+.git
+.serena
+node_modules
+dist
+*.log

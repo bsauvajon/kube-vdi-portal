@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "kube-vdi-workload-agent.name" . }}-deny-ingress
+  labels:
+    {{- include "kube-vdi-workload-agent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kube-vdi-workload-agent.name" . }}
+  # The agent never listens on any port — it only dials out to the portal
+  # backend (AD-1) — so all ingress is denied. Egress is left unrestricted
+  # here (no Egress policyType) because the backend's address is
+  # environment-specific (Values.tunnelBackendUrl); operators with a fixed
+  # egress CIDR/DNS policy can layer an additional NetworkPolicy on top.
+  policyTypes:
+    - Ingress
+  ingress: []
