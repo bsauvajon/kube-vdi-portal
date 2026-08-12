@@ -94,6 +94,17 @@ jobs:
           fi
           echo "OK: no operator code in portal-frontend/dist/"
 
+      # ADR-05 forces portal-frontend/src/lib/initials.ts and
+      # portal-operator/src/lib/initials.ts to be duplicates rather than a
+      # shared import. Nothing else stops them drifting apart silently, so
+      # diff the code (comment headers may legitimately differ between the
+      # two copies) on every CI run.
+      - name: Assert initials.ts stays in sync across portal-frontend and portal-operator
+        run: |
+          diff \
+            <(sed -n '/^export function/,$p' portal-frontend/src/lib/initials.ts) \
+            <(sed -n '/^export function/,$p' portal-operator/src/lib/initials.ts)
+
   # Separate job, not extra steps on the one above: portal-operator is an
   # independent codebase with its own lockfile and bundle (ADR-05).
   operator-lint-build:

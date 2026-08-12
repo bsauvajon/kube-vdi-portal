@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { OperatorIdentity } from '../auth/OperatorGate';
 import { isLocalMode } from '../auth/oidcConfig';
 import { useAuth } from '../auth/useAuth';
+import UserMenu from './UserMenu';
 import AuditLogs from '../views/AuditLogs';
 import InboxQueue from '../views/InboxQueue';
 import PolicyConfig from '../views/PolicyConfig';
@@ -24,9 +25,6 @@ export default function ConsoleLayout({ identity }: { identity: OperatorIdentity
   // it is the only value the backend actually authorised.
   const { logout } = useAuth(identity.userId);
 
-  const displayName = identity.username || identity.userId;
-  const initials = displayName.slice(0, 2).toUpperCase();
-
   return (
     <div className="app-container">
       <header className="main-header">
@@ -48,10 +46,13 @@ export default function ConsoleLayout({ identity }: { identity: OperatorIdentity
         </nav>
 
         <div className="user-profile">
-          <div className="user-avatar">{initials}</div>
-          <span id="operator-identity" style={{ fontSize: '0.9rem', color: 'var(--text-muted)' }}>
-            {displayName}
+          {/* Name stays visible at a glance — knowing which account is acting
+              matters on a console that approves transfer-cases and edits GPO.
+              The dropdown (email, uid, gid) is still a click away. */}
+          <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+            {identity.displayName || identity.username || identity.userId}
           </span>
+          <UserMenu identity={identity} />
           <button
             id="operator-logout"
             className="btn-secondary"

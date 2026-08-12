@@ -6,6 +6,12 @@ import { isLocalMode, userManager } from './oidcConfig';
 export interface OperatorIdentity {
   userId: string;
   username: string;
+  displayName: string;
+  email?: string;
+  emailVerified?: boolean;
+  picture?: string;
+  uid?: number;
+  gid?: number;
   isOperator: boolean;
 }
 

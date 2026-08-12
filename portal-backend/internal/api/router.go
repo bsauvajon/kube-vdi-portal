@@ -128,6 +128,7 @@ func SetupRouter() *gin.Engine {
 		secured := v1.Group("")
 		secured.Use(TokenVerifier.OIDCAuthMiddleware())
 		{
+			secured.GET("/whoami", Whoami)
 			secured.GET("/vdi-profiles", GetVdiProfiles)
 			secured.GET("/size-profiles", GetSizeProfiles)
 			secured.POST("/vdi-sessions", CreateVdiSession)

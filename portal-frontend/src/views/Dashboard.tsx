@@ -8,6 +8,7 @@ import {
 import CustomizationForm from './CustomizationForm';
 import { Console } from '../components/vdi/Console';
 import { FileExplorer } from '../components/vdi/FileExplorer';
+import UserMenu, { type UserIdentity } from '../components/UserMenu';
 import { useAuth } from '../auth/useAuth';
 import { isLocalMode } from '../auth/oidcConfig';
 
@@ -116,6 +117,50 @@ function useBatchJobsPolling(
 export default function Dashboard() {
   const [localUserId, setLocalUserId] = useState(localStorage.getItem('vdi_user_id') || 'demo');
   const { getToken, userId: currentUser, loading: authLoading } = useAuth(localUserId);
+
+  // Server-authorised identity for the header profile menu (Story: "afficher
+  // les informations du profil utilisateur"). Fetched from /api/v1/whoami —
+  // the same principle as the operator console: display what the backend
+  // actually authenticated, not claims the browser could edit. While the fetch
+  // is pending or failed the header falls back to the raw identifier, so a
+  // whoami outage never blanks the navigation.
+  const [identity, setIdentity] = useState<UserIdentity | null>(null);
+
+  const fetchIdentity = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const response = await fetch('/api/v1/whoami', {
+        signal,
+        headers: {
+          'Authorization': `Bearer ${getToken()}`,
+          'X-User-Id': currentUser
+        }
+      });
+      if (!response.ok) {
+        setIdentity(null);
+        return;
+      }
+      const res = await response.json();
+      if (res && res.data) {
+        setIdentity(res.data as UserIdentity);
+      }
+    } catch (err) {
+      const error = err as Error;
+      if (error.name === 'AbortError') return;
+      console.error('Error fetching identity:', err);
+    }
+  }, [getToken, currentUser]);
+
+  useEffect(() => {
+    // Wait for the OIDC user to resolve so the request carries a real bearer
+    // token. Re-runs on currentUser change (local-mode user switch) — reset
+    // first so the header never keeps showing the previous user's identity
+    // (name/email/uid) while the new one is in flight or if it fails.
+    if (authLoading) return;
+    setIdentity(null);
+    const controller = new AbortController();
+    fetchIdentity(controller.signal);
+    return () => controller.abort();
+  }, [authLoading, fetchIdentity]);
 
   // Mints a short-lived, single-purpose stream token so log-stream EventSource URLs
   // never carry the real OIDC access token in a query string (it'd leak into browser
@@ -1367,9 +1412,9 @@ export default function Dashboard() {
           </button>
         </nav>
 
-        {/* User profile section */}
+        {/* User profile section (Story: afficher les informations du profil utilisateur) */}
         <div className="user-profile" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {isLocalMode ? (
+          {isLocalMode && (
             <select
               value={localUserId}
               onChange={(e) => handleUserChange(e.target.value)}
@@ -1388,10 +1433,15 @@ export default function Dashboard() {
               <option value="lucas">Lucas</option>
               <option value="sophie">Sophie</option>
             </select>
-          ) : (
-            <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{currentUser}</span>
           )}
-          <div className="user-avatar" style={{ textTransform: 'uppercase' }}>{currentUser[0]}</div>
+          {identity ? (
+            <UserMenu identity={identity} triggerId="user-identity" />
+          ) : (
+            <>
+              <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{currentUser}</span>
+              <div className="user-avatar" style={{ textTransform: 'uppercase' }}>{currentUser[0]}</div>
+            </>
+          )}
         </div>
       </header>
 
