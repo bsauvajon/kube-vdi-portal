@@ -38,6 +38,11 @@ type Claims struct {
 	PreferredUsername *string `json:"preferred_username,omitempty"`
 	Name              *string `json:"name,omitempty"`
 	Email             *string `json:"email,omitempty"`
+	// Picture is the OIDC standard "picture" claim (profile scope): a URL to
+	// the user's avatar. It is display-only data served to the frontends so
+	// the header can render the real avatar instead of initials; it is never
+	// used for authorisation and never fetched server-side.
+	Picture *string `json:"picture,omitempty"`
 	// EmailVerified is the OIDC standard claim telling whether the IdP actually
 	// owns the address or merely recorded what the user typed. The operator
 	// email allowlist requires it: on an IdP that lets users edit their own
@@ -151,6 +156,19 @@ func (c *Claims) Username() string {
 	}
 	log.Printf("Warning: no usable username claim (preferred_username/name/email) and subject %q is not filesystem-safe; falling back to sanitized default", c.Subject)
 	return "user"
+}
+
+// DisplayName returns the IdP-provided human-readable name (the OIDC "name"
+// claim), trimmed. It is for display only — never for filesystem paths, for
+// which Username() is the safe choice. Falls back to Username() when the IdP
+// did not send a name claim.
+func (c *Claims) DisplayName() string {
+	if c.Name != nil {
+		if n := strings.TrimSpace(*c.Name); n != "" {
+			return n
+		}
+	}
+	return c.Username()
 }
 
 // PosixIDs returns the user's POSIX UID/GID, defaulting to 1000/1000 (matching
@@ -659,6 +677,7 @@ func (v *JWTVerifier) OIDCAuthMiddleware() gin.HandlerFunc {
 				if username, ok := SanitizeUsername(userId); ok {
 					c.Set("username", username)
 				}
+				c.Set("displayName", userId)
 				c.Set("posixUid", int64(1000))
 				c.Set("posixGid", int64(1000))
 				c.Next()
@@ -703,6 +722,7 @@ func (v *JWTVerifier) OIDCAuthMiddleware() gin.HandlerFunc {
 		}
 		c.Set("userId", claims.Subject)
 		c.Set("username", claims.Username())
+		c.Set("displayName", claims.DisplayName())
 		uid, gid := claims.PosixIDs()
 		c.Set("posixUid", uid)
 		c.Set("posixGid", gid)
@@ -716,6 +736,12 @@ func (v *JWTVerifier) OIDCAuthMiddleware() gin.HandlerFunc {
 			if claims.Email != nil {
 				c.Set("email", *claims.Email)
 				c.Set("emailVerified", claims.IsEmailVerified())
+			}
+			// The avatar URL is personal display data, so like email it is only
+			// published from a signature-verified token: in local mode the header
+			// falls back to initials, which is exactly the desired mock behaviour.
+			if claims.Picture != nil && *claims.Picture != "" {
+				c.Set("picture", *claims.Picture)
 			}
 		}
 		c.Next()

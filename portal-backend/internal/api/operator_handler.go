@@ -28,15 +28,11 @@ import (
 // OperatorWhoami reports the identity of the caller that just cleared
 // OperatorAuthMiddleware. The operator console probes it on boot to decide
 // between rendering the console and rendering the refusal screen (Story 7.1
-// AC2/AC5), so it must stay cheap and touch no Kubernetes resource.
+// AC2/AC5), and the header profile menu renders the enriched fields
+// (displayName/email/uid/gid/picture). It must stay cheap and touch no
+// Kubernetes resource.
 func OperatorWhoami(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{
-		"data": gin.H{
-			"userId":     c.GetString("userId"),
-			"username":   c.GetString("username"),
-			"isOperator": true,
-		},
-	})
+	c.JSON(http.StatusOK, gin.H{"data": identityPayload(c, true)})
 }
 
 // VdiTransferCase status.state literals. epics.md calls the pending state
