@@ -124,9 +124,9 @@ export default function Dashboard() {
   // actually authenticated, not claims the browser could edit. While the fetch
   // is pending or failed the header falls back to the raw identifier, so a
   // whoami outage never blanks the navigation.
-  const [profile, setProfile] = useState<UserIdentity | null>(null);
+  const [identity, setIdentity] = useState<UserIdentity | null>(null);
 
-  const fetchProfile = useCallback(async (signal?: AbortSignal) => {
+  const fetchIdentity = useCallback(async (signal?: AbortSignal) => {
     try {
       const response = await fetch('/api/v1/whoami', {
         signal,
@@ -135,26 +135,32 @@ export default function Dashboard() {
           'X-User-Id': currentUser
         }
       });
-      if (!response.ok) return;
+      if (!response.ok) {
+        setIdentity(null);
+        return;
+      }
       const res = await response.json();
       if (res && res.data) {
-        setProfile(res.data as UserIdentity);
+        setIdentity(res.data as UserIdentity);
       }
     } catch (err) {
       const error = err as Error;
       if (error.name === 'AbortError') return;
-      console.error('Error fetching profile:', err);
+      console.error('Error fetching identity:', err);
     }
   }, [getToken, currentUser]);
 
   useEffect(() => {
     // Wait for the OIDC user to resolve so the request carries a real bearer
-    // token. Re-runs on currentUser change (local-mode user switch).
+    // token. Re-runs on currentUser change (local-mode user switch) — reset
+    // first so the header never keeps showing the previous user's identity
+    // (name/email/uid) while the new one is in flight or if it fails.
     if (authLoading) return;
+    setIdentity(null);
     const controller = new AbortController();
-    fetchProfile(controller.signal);
+    fetchIdentity(controller.signal);
     return () => controller.abort();
-  }, [authLoading, fetchProfile]);
+  }, [authLoading, fetchIdentity]);
 
   // Mints a short-lived, single-purpose stream token so log-stream EventSource URLs
   // never carry the real OIDC access token in a query string (it'd leak into browser
@@ -1428,8 +1434,8 @@ export default function Dashboard() {
               <option value="sophie">Sophie</option>
             </select>
           )}
-          {profile ? (
-            <UserMenu identity={profile} />
+          {identity ? (
+            <UserMenu identity={identity} triggerId="user-identity" />
           ) : (
             <>
               <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>{currentUser}</span>

@@ -6,13 +6,16 @@ import { initialsOf } from '../lib/initials';
  * `/api/v1/operator/whoami`). `username` is the sanitized POSIX-style login,
  * `displayName` the IdP-provided human-readable name, `uid`/`gid` the POSIX
  * identity. Optional fields (`email`, `picture`, `uid`, `gid`) are absent when
- * the IdP did not supply them or the auth source could not vouch for them.
+ * the server never set them — no claim on the token, or an auth source that
+ * cannot vouch for them (only a signature-verified token publishes email and
+ * picture).
  */
 export interface UserIdentity {
   userId: string;
   username: string;
   displayName: string;
   email?: string;
+  emailVerified?: boolean;
   picture?: string;
   uid?: number;
   gid?: number;
@@ -21,14 +24,17 @@ export interface UserIdentity {
 /**
  * Header profile menu (Story: "afficher les informations du profil
  * utilisateur"). Renders the user's avatar — or their initials when the IdP
- * provided no picture claim — and, on click, a dropdown with the complete
- * profile: login, display name, email, uid and gid.
+ * provided no picture claim, or the avatar URL fails to load — and, on
+ * click, a dialog with the complete profile: login, display name, email and
+ * uid/gid.
  *
  * `triggerId` keeps the DOM contract stable for e2e specs that select by id.
  */
 export default function UserMenu({ identity, triggerId }: { identity: UserIdentity; triggerId?: string }) {
   const [open, setOpen] = useState(false);
+  const [imgFailed, setImgFailed] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   // Close on outside pointer-down and on Escape; the button itself toggles.
   useEffect(() => {
@@ -39,7 +45,12 @@ export default function UserMenu({ identity, triggerId }: { identity: UserIdenti
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        setOpen(false);
+        // Restore focus to the trigger so a keyboard user doesn't lose their
+        // place in the header after Escape closes the dialog.
+        triggerRef.current?.focus();
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
@@ -53,25 +64,26 @@ export default function UserMenu({ identity, triggerId }: { identity: UserIdenti
   const login = identity.username || identity.userId;
 
   const rows: { label: string; value: string }[] = [];
-  rows.push({ label: 'Login', value: login });
-  if (identity.displayName) rows.push({ label: 'Nom', value: identity.displayName });
-  if (identity.email) rows.push({ label: 'Email', value: identity.email });
+  if (identity.email) {
+    rows.push({ label: 'Email', value: identity.email + (identity.emailVerified ? '' : ' (non vérifié)') });
+  }
   if (typeof identity.uid === 'number') rows.push({ label: 'UID', value: String(identity.uid) });
   if (typeof identity.gid === 'number') rows.push({ label: 'GID', value: String(identity.gid) });
 
   return (
     <div className="user-menu" ref={rootRef}>
       <button
+        ref={triggerRef}
         id={triggerId}
         className="user-menu-trigger"
         type="button"
-        aria-haspopup="menu"
+        aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`Profil de ${displayName}`}
         title={displayName}
         onClick={() => setOpen((o) => !o)}
       >
-        {identity.picture ? (
+        {identity.picture && !imgFailed ? (
           <img
             className="user-avatar user-avatar-image"
             src={identity.picture}
@@ -79,6 +91,7 @@ export default function UserMenu({ identity, triggerId }: { identity: UserIdenti
             // The avatar URL is IdP-controlled; never leak the portal origin
             // (or any query string) to a third-party avatar host.
             referrerPolicy="no-referrer"
+            onError={() => setImgFailed(true)}
           />
         ) : (
           <div className="user-avatar">{initialsOf(identity)}</div>
@@ -86,7 +99,7 @@ export default function UserMenu({ identity, triggerId }: { identity: UserIdenti
       </button>
 
       {open && (
-        <div className="user-menu-dropdown" role="menu" aria-label={`Profil de ${displayName}`}>
+        <div className="user-menu-dropdown" role="dialog" aria-label={`Profil de ${displayName}`}>
           <div className="user-menu-header">
             <div className="user-menu-name">{displayName}</div>
             <div className="user-menu-login">{login}</div>

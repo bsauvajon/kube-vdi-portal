@@ -1,7 +1,6 @@
 /**
  * Computes avatar fallback initials from a display name, falling back to the
- * login then the userId. "Alice Martin" → "AM", "alice" → "AL". Exported for
- * unit tests.
+ * login then the userId. "Alice Martin" → "AM", "alice" → "AL".
  */
 export function initialsOf(identity: {
   displayName: string;
