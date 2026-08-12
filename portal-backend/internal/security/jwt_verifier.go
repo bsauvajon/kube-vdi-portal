@@ -127,6 +127,17 @@ func SanitizeUsername(raw string) (string, bool) {
 	return candidate, true
 }
 
+// truncateDisplayName caps raw at maxRunes, rune-safe so a multi-byte UTF-8
+// character is never split. Used for display-only values that, unlike
+// SanitizeUsername's output, are not restricted to a strict charset.
+func truncateDisplayName(raw string, maxRunes int) string {
+	runes := []rune(raw)
+	if len(runes) <= maxRunes {
+		return raw
+	}
+	return string(runes[:maxRunes])
+}
+
 // Username derives a human-readable, filesystem-safe name for the user,
 // trying the standard OIDC claims in order of preference before falling back
 // to a sanitized Subject. preferred_username is tried first because it is
@@ -677,7 +688,11 @@ func (v *JWTVerifier) OIDCAuthMiddleware() gin.HandlerFunc {
 				if username, ok := SanitizeUsername(userId); ok {
 					c.Set("username", username)
 				}
-				c.Set("displayName", userId)
+				// userId is raw, client-controlled X-User-Id input. username above
+				// is only set when SanitizeUsername accepts it; displayName has no
+				// such gate, so cap its length to keep an adversarial header from
+				// blowing up the title/aria-label/dropdown it ends up in.
+				c.Set("displayName", truncateDisplayName(userId, 64))
 				c.Set("posixUid", int64(1000))
 				c.Set("posixGid", int64(1000))
 				c.Next()

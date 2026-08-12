@@ -77,21 +77,17 @@ func TestClaimsIsEmailVerified(t *testing.T) {
 }
 
 func TestClaimsDisplayName(t *testing.T) {
-	name := "Alice Martin"
-	blank := "   "
-
 	str := func(s string) *string { return &s }
-	username := func(s string) *string { return &s }
 
 	tests := []struct {
 		name   string
 		claims Claims
 		want   string
 	}{
-		{"prefers the name claim as-is", Claims{Name: str(name), PreferredUsername: username("alice")}, "Alice Martin"},
-		{"trims the name claim", Claims{Name: str("  Alice Martin  "), PreferredUsername: username("alice")}, "Alice Martin"},
-		{"ignores a blank name claim", Claims{Name: str(blank), PreferredUsername: username("alice")}, "alice"},
-		{"falls back to preferred_username", Claims{PreferredUsername: username("alice")}, "alice"},
+		{"prefers the name claim as-is", Claims{Name: str("Alice Martin"), PreferredUsername: str("alice")}, "Alice Martin"},
+		{"trims the name claim", Claims{Name: str("  Alice Martin  "), PreferredUsername: str("alice")}, "Alice Martin"},
+		{"ignores a blank name claim", Claims{Name: str("   "), PreferredUsername: str("alice")}, "alice"},
+		{"falls back to preferred_username", Claims{PreferredUsername: str("alice")}, "alice"},
 		{"falls back to the sanitized subject", Claims{}, "user"},
 	}
 	for _, tc := range tests {

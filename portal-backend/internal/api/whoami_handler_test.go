@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -93,6 +94,48 @@ func TestWhoami_LocalFallbackUsesHeader(t *testing.T) {
 	}
 	if data["isOperator"] != false {
 		t.Fatalf("expected isOperator false, got %v", data["isOperator"])
+	}
+}
+
+// The central security property of this PR: in local mode, a JWT whose
+// signature is never checked (ProvenanceUnverified) is still accepted so the
+// portal keeps working, but its email/picture claims must never be published
+// — only ProvenanceVerified claims earn that. Counterpart of
+// TestOperatorWhoami_LocalModeForgedTokenIs403 for the user portal, which
+// returns 200 (display-only) instead of 403 (privilege gate) for the same
+// forged input.
+func TestWhoami_ForgedTokenWithholdsEmailAndPicture(t *testing.T) {
+	t.Setenv("OIDC_JWKS_URL", "")
+
+	// Signed with a symmetric key nobody trusts — local mode never checks it.
+	forged := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":            "mallory",
+		"name":           "Mallory Attacker",
+		"email":          "mallory@evil.example",
+		"email_verified": true,
+		"picture":        "https://evil.example/avatar.png",
+		"exp":            time.Now().Add(1 * time.Hour).Unix(),
+	})
+	tokenStr, err := forged.SignedString([]byte("attacker-chosen"))
+	if err != nil {
+		t.Fatalf("failed to build forged token: %v", err)
+	}
+
+	w := callPortalWhoami(t, tokenStr, nil)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for an unsigned/forged token in local mode, got %d (%s)", w.Code, w.Body.String())
+	}
+	data := decodeEnvelope(t, w)["data"]
+	if data["email"] != "" {
+		t.Fatalf("expected email withheld for an unverified token, got %v", data["email"])
+	}
+	if data["picture"] != "" {
+		t.Fatalf("expected picture withheld for an unverified token, got %v", data["picture"])
+	}
+	// displayName is not gated by Provenance, so it still reflects the forged claim.
+	if data["displayName"] != "Mallory Attacker" {
+		t.Fatalf("expected displayName \"Mallory Attacker\", got %v", data["displayName"])
 	}
 }
 

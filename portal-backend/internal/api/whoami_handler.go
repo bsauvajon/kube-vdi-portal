@@ -12,16 +12,26 @@ import (
 // from client-controlled input. The frontends render the header profile menu
 // from it, so it must stay cheap and touch no Kubernetes resource.
 func identityPayload(c *gin.Context, isOperator bool) gin.H {
-	return gin.H{
-		"userId":      c.GetString("userId"),
-		"username":    c.GetString("username"),
-		"displayName": c.GetString("displayName"),
-		"email":       c.GetString("email"),
-		"picture":     c.GetString("picture"),
-		"uid":         c.GetInt64("posixUid"),
-		"gid":         c.GetInt64("posixGid"),
-		"isOperator":  isOperator,
+	payload := gin.H{
+		"userId":        c.GetString("userId"),
+		"username":      c.GetString("username"),
+		"displayName":   c.GetString("displayName"),
+		"email":         c.GetString("email"),
+		"picture":       c.GetString("picture"),
+		"emailVerified": c.GetBool("emailVerified"),
+		"isOperator":    isOperator,
 	}
+	// Only publish uid/gid when the middleware actually set them, so the
+	// contract (`uid?: number` / `gid?: number` in TypeScript) is real: a
+	// caller that never went through a branch populating POSIX claims must
+	// not see a fabricated 0.
+	if v, ok := c.Get("posixUid"); ok {
+		payload["uid"] = v
+	}
+	if v, ok := c.Get("posixGid"); ok {
+		payload["gid"] = v
+	}
+	return payload
 }
 
 // Whoami reports the caller's identity as authenticated by OIDCAuthMiddleware.
