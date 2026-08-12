@@ -8,6 +8,7 @@ export interface OperatorIdentity {
   username: string;
   displayName: string;
   email?: string;
+  emailVerified?: boolean;
   picture?: string;
   uid?: number;
   gid?: number;

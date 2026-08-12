@@ -46,7 +46,12 @@ export default function ConsoleLayout({ identity }: { identity: OperatorIdentity
         </nav>
 
         <div className="user-profile">
-          {/* Avatar/initials + profile dropdown (login, email, nom, uid, gid). */}
+          {/* Name stays visible at a glance — knowing which account is acting
+              matters on a console that approves transfer-cases and edits GPO.
+              The dropdown (email, uid, gid) is still a click away. */}
+          <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+            {identity.displayName || identity.username || identity.userId}
+          </span>
           <UserMenu identity={identity} />
           <button
             id="operator-logout"
