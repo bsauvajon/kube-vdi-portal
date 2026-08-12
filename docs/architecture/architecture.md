@@ -73,6 +73,12 @@ aux dépôts et API autorisés).
    session, qui authentifie ensuite les sous-requêtes WebSocket et assets.
 4. Quand `OIDC_JWKS_URL` est vide ou `VDI_LOCAL_MODE=true`, la vérification de
    signature est contournée ; les tokens `mock-token-<utilisateur>` sont acceptés.
+5. `GET /api/v1/whoami` (portail) et `GET /api/v1/operator/whoami` (console
+   opérateur) servent l'identité **autorisée par le serveur** (login, nom,
+   email, uid/gid, avatar) au menu de profil du bandeau. Les champs proviennent
+   des claims d'un token accepté par `OIDCAuthMiddleware` — jamais d'un
+   en-tête client — et `email`/`picture` ne sont publiés que depuis un token
+   vérifié (JWKS).
 
 ## Pipeline de build d'images
 
