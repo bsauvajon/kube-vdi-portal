@@ -31,7 +31,11 @@ type CreateBatchJobRequest struct {
 	DisplayName     string `json:"displayName"`
 	Command         string `json:"command" binding:"required"`
 	CustomImageName string `json:"customImageName"`
-	CPU             string `json:"cpu"`
+	// ProfileName selects the base VdiProfile to boot when no built custom
+	// image is available (D2/AD-3): the batch VMI reuses the same disk
+	// artifact as the interactive session, never an ad-hoc container image.
+	ProfileName string `json:"profileName"`
+	CPU         string `json:"cpu"`
 	RAM             string `json:"ram"`
 	GPU             string `json:"gpu"`
 	// ResourceTier is optional (Story 7.4): when present the backend resolves
@@ -177,8 +181,10 @@ func CreateVdiBatchJob(c *gin.Context) {
 					uid, gid := security.UserPosixIDs(c)
 					return map[string]interface{}{
 						"user":            userId,
+						"username":        ResolveUsername(c),
 						"displayName":     displayName,
 						"customImageName": req.CustomImageName,
+						"profileName":     req.ProfileName,
 						"command":         req.Command,
 						"resources": map[string]interface{}{
 							"cpu": cpu,
@@ -241,8 +247,10 @@ func CreateVdiBatchJob(c *gin.Context) {
 		store.batchJobs[key] = map[string]interface{}{
 			"id":              req.Name,
 			"user":            userId,
+			"username":        ResolveUsername(c),
 			"displayName":     displayName,
 			"customImageName": req.CustomImageName,
+			"profileName":     req.ProfileName,
 			"command":         req.Command,
 			"resources": map[string]interface{}{
 				"cpu": cpu,

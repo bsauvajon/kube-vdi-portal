@@ -178,8 +178,10 @@ export interface VdiSessionList {
 
 export interface VdiBatchJobSpec {
   user: string;
+  username?: string;
   displayName: string;
   customImageName: string;
+  profileName?: string;
   command: string;
   resources: ResourceAllocation;
   posixUid?: number;
@@ -193,6 +195,7 @@ export interface BatchJobStatus {
   startTime?: string;
   completionTime?: string;
   logSummary?: string;
+  exitCode?: number;
 }
 
 export interface VdiBatchJob {
