@@ -2,10 +2,13 @@ package api
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/proxy"
 	"kube-vdi/backend/internal/security"
 )
@@ -38,6 +41,26 @@ func CrossClusterModeEnabled() bool {
 	return os.Getenv("CROSS_CLUSTER_MODE") == "true"
 }
 
+// metricsMiddleware records vdi_http_requests_total/vdi_http_request_duration_seconds
+// for every request. It uses c.FullPath() (the matched route *template*, e.g.
+// "/api/v1/vdi-sessions/:id"), never the raw request path — the raw path
+// carries unbounded-cardinality session/user IDs that would blow up
+// Prometheus's label cardinality. c.FullPath() is empty until Gin resolves a
+// route, which also covers the true-404 case, so both map to "unmatched".
+func metricsMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		c.Next()
+
+		route := c.FullPath()
+		if route == "" {
+			route = "unmatched"
+		}
+		code := strconv.Itoa(c.Writer.Status())
+		metrics.ObserveHTTPRequest(c.Request.Method, route, code, time.Since(start).Seconds())
+	}
+}
+
 // SetupRouter initializes and configures the Gin routing engine.
 func SetupRouter() *gin.Engine {
 	// Initialize proxy variables to avoid import cycle
@@ -61,6 +84,8 @@ func SetupRouter() *gin.Engine {
 	// allowlists must rebuild the router for the change to take effect.
 	operatorCfg := security.NewOperatorConfigFromEnv()
 	r := gin.Default()
+
+	r.Use(metricsMiddleware())
 
 	// CORS Middleware
 	r.Use(func(c *gin.Context) {
@@ -87,6 +112,20 @@ func SetupRouter() *gin.Engine {
 			"message":   "Kube-VDI API Server is running",
 			"timestamp": time.Now().Format(time.RFC3339),
 		})
+	})
+
+	// Prometheus scrape endpoint. Unauthenticated by design, like /health:
+	// it carries no per-user data (only aggregate KPI counters/histograms),
+	// and OIDC-gating it would require distributing a token to Prometheus
+	// itself. Access is instead bounded at the network layer — see
+	// deploy/production/networkpolicy.yaml's allow-prometheus-scrape rule —
+	// and docs/observability.md documents this posture.
+	//
+	// metrics.Registry is read fresh on every request (not captured once at
+	// SetupRouter time) so that metrics.Reset() in tests — which replaces the
+	// Registry var — is always reflected immediately.
+	r.GET("/metrics", func(c *gin.Context) {
+		promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}).ServeHTTP(c.Writer, c.Request)
 	})
 
 	// VDI Group
