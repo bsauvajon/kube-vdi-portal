@@ -5,12 +5,43 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
+
+	"kube-vdi/backend/internal/metrics"
 )
+
+// imageBuildDurationSampleCount returns how many observations landed in the
+// vdi_image_build_duration_seconds histogram for the given result label -
+// CollectAndCount alone only reports the number of distinct label
+// combinations (always 1 once any observation lands), so this reads the
+// histogram's actual sample count to verify the transition guard in
+// ReconcileBuildJob (internal/controllers/image_controller.go) really
+// observes once, not once per reconcile of an already-terminal job.
+func imageBuildDurationSampleCount(t *testing.T, result string) uint64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather() error = %v", err)
+	}
+	for _, fam := range families {
+		if fam.GetName() != "vdi_image_build_duration_seconds" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "result" && l.GetValue() == result {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
+}
 
 func newTestFakeClientForBuild(scheme *runtime.Scheme, objects ...runtime.Object) *fake.FakeDynamicClient {
 	gvrToListKind := map[schema.GroupVersionResource]string{
@@ -240,6 +271,72 @@ func TestReconcileBuildJob_Failed(t *testing.T) {
 	ciStatus, _, _ := unstructured.NestedString(updatedCI.Object, "status", "status")
 	if ciStatus != "Failed" {
 		t.Errorf("Expected custom image status Failed, got %s", ciStatus)
+	}
+}
+
+func TestReconcileBuildJob_ObservesImageBuildDurationOnlyOnTransition(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+
+	job := newUnstructuredBuildJob("vdi-brice", "build-test", "custom-img", "brice")
+	ci := newUnstructuredCustomImage("vdi-brice", "custom-img", "brice", "golang-dev-standard")
+
+	podName := "kaniko-build-test"
+	pod := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]interface{}{"name": podName, "namespace": "vdi-brice"},
+			"status":     map[string]interface{}{"phase": "Succeeded"},
+		},
+	}
+
+	client := newTestFakeClientForBuild(scheme, job, ci, pod)
+	controller := NewImageController(client, "kaniko-builder")
+
+	ctx := context.Background()
+	if err := controller.ReconcileBuildJob(ctx, "vdi-brice", "build-test"); err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+	if err := controller.ReconcileBuildJob(ctx, "vdi-brice", "build-test"); err != nil {
+		t.Fatalf("second reconcile (already terminal) failed: %v", err)
+	}
+
+	if count := testutil.CollectAndCount(metrics.ImageBuildDuration); count != 1 {
+		t.Errorf("expected 1 series for vdi_image_build_duration_seconds, got %d", count)
+	}
+	if got := imageBuildDurationSampleCount(t, "Completed"); got != 1 {
+		t.Errorf("expected exactly 1 observation for result=Completed after reconciling an already-terminal job twice, got %d", got)
+	}
+}
+
+func TestReconcileBuildJob_ObservesFailedResult(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+
+	job := newUnstructuredBuildJob("vdi-brice", "build-test", "custom-img", "brice")
+	ci := newUnstructuredCustomImage("vdi-brice", "custom-img", "brice", "golang-dev-standard")
+
+	podName := "kaniko-build-test"
+	pod := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]interface{}{"name": podName, "namespace": "vdi-brice"},
+			"status":     map[string]interface{}{"phase": "Failed"},
+		},
+	}
+
+	client := newTestFakeClientForBuild(scheme, job, ci, pod)
+	controller := NewImageController(client, "kaniko-builder")
+
+	ctx := context.Background()
+	if err := controller.ReconcileBuildJob(ctx, "vdi-brice", "build-test"); err != nil {
+		t.Fatalf("ReconcileBuildJob failed: %v", err)
+	}
+
+	if got := imageBuildDurationSampleCount(t, "Failed"); got != 1 {
+		t.Errorf("expected exactly 1 observation for result=Failed, got %d", got)
 	}
 }
 
