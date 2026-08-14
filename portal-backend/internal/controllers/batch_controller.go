@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/pkg/gvr"
 )
 
@@ -26,6 +27,14 @@ var k8sJobGVR = schema.GroupVersionResource{
 	Version:  "v1",
 	Resource: "jobs",
 }
+
+// defaultBatchFallbackImage is the base desktop image a batch job's
+// container falls back to when it has no resolved custom-image builtImage
+// (either no customImageName was set, or the referenced VdiCustomImage
+// hasn't finished building yet). Used both to pick the fallback image and,
+// in ReconcileBatchJob's Job-creation branch, to detect an environment
+// parity gap: a job that asked for a custom image but ran on the base one.
+const defaultBatchFallbackImage = "kasmweb/ubuntu-sharing-desktop:1.14.0"
 
 type BatchController struct {
 	DynamicClient dynamic.Interface
@@ -105,11 +114,15 @@ func (c *BatchController) ReconcileBatchJob(ctx context.Context, namespace, name
 		}
 	}
 	if image == "" {
-		image = "kasmweb/ubuntu-sharing-desktop:1.14.0"
+		image = defaultBatchFallbackImage
 	}
 
 	existingJob, jobErr := c.DynamicClient.Resource(k8sJobGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(jobErr) {
+		if customImageName != "" && image == defaultBatchFallbackImage {
+			metrics.IncEnvParityMismatch("batch_base_image_fallback")
+		}
+
 		wrappedCmd := fmt.Sprintf("mkdir -p /home/ubuntu/jobs/%s && cd /home/ubuntu/jobs/%s && exec %s", name, name, command)
 
 		resourceRequests := map[string]interface{}{
@@ -226,6 +239,11 @@ func (c *BatchController) ReconcileBatchJob(ctx context.Context, namespace, name
 		_ = unstructured.SetNestedField(batchJob.Object, newStatus, "status", "status")
 		if newStatus != status && (newStatus == "Completed" || newStatus == "Failed") {
 			_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "completionTime")
+			if startTimeStr, found, _ := unstructured.NestedString(batchJob.Object, "status", "startTime"); found && startTimeStr != "" {
+				if startTime, parseErr := time.Parse(time.RFC3339, startTimeStr); parseErr == nil {
+					metrics.ObserveBatchJobDuration(newStatus, time.Since(startTime).Seconds())
+				}
+			}
 		}
 		_, err = c.DynamicClient.Resource(BatchJobGVR).Namespace(namespace).UpdateStatus(ctx, batchJob, metav1.UpdateOptions{})
 		if err != nil {

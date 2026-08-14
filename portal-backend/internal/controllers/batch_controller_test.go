@@ -5,12 +5,40 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
+
+	"kube-vdi/backend/internal/metrics"
 )
+
+// batchJobDurationSampleCount mirrors imageBuildDurationSampleCount
+// (image_controller_test.go): reads the actual histogram sample count for a
+// result label, since CollectAndCount alone can't distinguish "observed
+// once" from "observed on every tick".
+func batchJobDurationSampleCount(t *testing.T, result string) uint64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather() error = %v", err)
+	}
+	for _, fam := range families {
+		if fam.GetName() != "vdi_batch_job_duration_seconds" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "result" && l.GetValue() == result {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
+}
 
 func newBatchTestFakeClient(scheme *runtime.Scheme, objects ...runtime.Object) *fake.FakeDynamicClient {
 	gvrToListKind := map[schema.GroupVersionResource]string{
@@ -265,6 +293,92 @@ func TestReconcileBatchJob_RemovesStatusIPWhenNoVmi(t *testing.T) {
 
 	if _, found, _ := unstructured.NestedString(updated.Object, "status", "ip"); found {
 		t.Error("Expected status.ip to be removed when no VMI backs this VdiBatchJob (Job-only path)")
+	}
+}
+
+func TestReconcileBatchJob_ObservesDurationOnCompletion(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "completed-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Add(-10*time.Second).Format(time.RFC3339), "status", "startTime")
+
+	k8sJob := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   map[string]interface{}{"name": "completed-job", "namespace": "vdi-brice"},
+			"status":     map[string]interface{}{"active": int64(0), "succeeded": int64(1), "failed": int64(0)},
+		},
+	}
+
+	client := newBatchTestFakeClient(scheme, batchJob, k8sJob)
+	ctrl := NewBatchController(client)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "completed-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	if got := batchJobDurationSampleCount(t, "Completed"); got != 1 {
+		t.Errorf("expected 1 observation for result=Completed, got %d", got)
+	}
+}
+
+func TestReconcileBatchJob_NoDurationObservationWhenStartTimeMalformed(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "malformed-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, "not-a-date", "status", "startTime")
+
+	k8sJob := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "batch/v1",
+			"kind":       "Job",
+			"metadata":   map[string]interface{}{"name": "malformed-job", "namespace": "vdi-brice"},
+			"status":     map[string]interface{}{"active": int64(0), "succeeded": int64(1), "failed": int64(0)},
+		},
+	}
+
+	client := newBatchTestFakeClient(scheme, batchJob, k8sJob)
+	ctrl := NewBatchController(client)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "malformed-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	if got := batchJobDurationSampleCount(t, "Completed"); got != 0 {
+		t.Errorf("expected no observation when status.startTime is malformed, got %d", got)
+	}
+}
+
+func TestReconcileBatchJob_ParityMismatchOnlyAtCreation(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "fallback-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "missing-custom-image", "spec", "customImageName")
+
+	client := newBatchTestFakeClient(scheme, batchJob)
+	ctrl := NewBatchController(client)
+	ctx := context.Background()
+
+	// customImageName is set but no VdiCustomImage exists to resolve a
+	// builtImage from, so the Job-creation branch falls back to
+	// defaultBatchFallbackImage - a parity gap.
+	if err := ctrl.ReconcileBatchJob(ctx, "vdi-brice", "fallback-job"); err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.EnvParityMismatchTotal.WithLabelValues("batch_base_image_fallback")); got != 1 {
+		t.Fatalf("expected parity mismatch counter=1 after Job creation, got %v", got)
+	}
+
+	// Subsequent ticks only sync status off the already-created k8s Job -
+	// the fallback must not be recounted on every reconcile.
+	if err := ctrl.ReconcileBatchJob(ctx, "vdi-brice", "fallback-job"); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.EnvParityMismatchTotal.WithLabelValues("batch_base_image_fallback")); got != 1 {
+		t.Errorf("expected parity mismatch counter to stay at 1 after a subsequent tick, got %v", got)
 	}
 }
 
