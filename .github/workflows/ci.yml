@@ -55,6 +55,15 @@ jobs:
         run: go test -v -race ./...
         working-directory: portal-backend
 
+      # Chantier 4 / issue #8: dedicated non-regression gate for the KPI SPEC
+      # metric surface (internal/metrics.KPINames) - already covered by the
+      # test run above, but kept as its own explicit step so a metric-name
+      # regression surfaces clearly in CI rather than scrolling by in the
+      # full test log.
+      - name: Verify KPI SPEC metric names contract
+        run: go test -run TestExposedMetricNamesContract -count=1 ./internal/metrics/...
+        working-directory: portal-backend
+
       - name: Build Backend Server
         run: go build -o bin/server cmd/server/main.go
         working-directory: portal-backend
