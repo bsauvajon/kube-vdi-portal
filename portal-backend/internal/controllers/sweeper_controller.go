@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -21,10 +23,27 @@ const (
 	minInactivityTimeout     = 15 * time.Minute
 	maxInactivityTimeout     = 240 * time.Minute
 	daemonGraceWindow        = 10 * time.Minute
+
+	sweeperTickInterval = 60 * time.Second
+	// maxReclaimAccrualDelta caps a single accrual step at 5 ticks' worth of
+	// wall-clock time, so a stalled/paused sweeper (e.g. across a backend
+	// restart) doesn't over-credit idle-reclaimed CPU/GPU-seconds once it
+	// resumes.
+	maxReclaimAccrualDelta = 5 * sweeperTickInterval
+	// idleReclaimWindow bounds how long after an inactivity auto-stop its
+	// freed capacity keeps accruing into vdi_idle_reclaimed_seconds_total -
+	// a session stopped a week ago is not meaningfully "just reclaimed"
+	// capacity anymore.
+	idleReclaimWindow = 24 * time.Hour
 )
 
 type SweepingController struct {
 	DynamicClient dynamic.Interface
+
+	// lastReclaimSample is the wall-clock time of the previous reconcile
+	// tick, used to compute the delta accrued into idle-reclaimed
+	// CPU/GPU-seconds. Zero until the first tick runs.
+	lastReclaimSample time.Time
 }
 
 func NewSweepingController(client dynamic.Interface) *SweepingController {
@@ -32,7 +51,7 @@ func NewSweepingController(client dynamic.Interface) *SweepingController {
 }
 
 func (c *SweepingController) Start(ctx context.Context) {
-	ticker := time.NewTicker(60 * time.Second)
+	ticker := time.NewTicker(sweeperTickInterval)
 	defer ticker.Stop()
 	slog.Info("Starting Sweeping Controller reconciliation loop")
 	c.reconcile(ctx, time.Now())
@@ -61,16 +80,72 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 	}
 
 	runningBatchNS := make(map[string]bool)
+	pendingBatchJobs := 0
 	for _, bj := range batchList.Items {
 		s, _, _ := unstructured.NestedString(bj.Object, "status", "status")
 		if s == "Running" {
 			runningBatchNS[bj.GetNamespace()] = true
 		}
+		if s == "" || s == "Pending" {
+			pendingBatchJobs++
+		}
 	}
 
+	// accrue is false on the very first tick (no prior sample to diff
+	// against) and whenever the clamped delta would be meaningless.
+	delta := now.Sub(c.lastReclaimSample)
+	accrue := !c.lastReclaimSample.IsZero()
+	if delta > maxReclaimAccrualDelta {
+		delta = maxReclaimAccrualDelta
+	}
+	c.lastReclaimSample = now
+
+	activeSessions := 0
 	for i := range list.Items {
 		item := &list.Items[i]
+
+		if status, _, _ := unstructured.NestedString(item.Object, "status", "status"); status == v1alpha1.VdiSessionStatusRunning {
+			activeSessions++
+		}
+		if accrue {
+			accrueIdleReclaim(item, now, delta)
+		}
+
 		c.reconcileOne(ctx, item, runningBatchNS, now)
+	}
+
+	metrics.SetActiveSessions(float64(activeSessions))
+	metrics.SetPendingBatchJobs(float64(pendingBatchJobs))
+}
+
+// accrueIdleReclaim credits delta's worth of CPU/GPU-seconds to the
+// idle-reclaim counter for a session that is currently stopped on the
+// sweeper's own inactivity auto-stop, as long as that stop is still within
+// idleReclaimWindow (lastActiveTime is left untouched by a stop, so it
+// doubles as the "time since this capacity was freed" marker).
+func accrueIdleReclaim(item *unstructured.Unstructured, now time.Time, delta time.Duration) {
+	stopReason, _, _ := unstructured.NestedString(item.Object, "status", "stopReason")
+	if stopReason != "inactivity" {
+		return
+	}
+	lastActiveStr, _, _ := unstructured.NestedString(item.Object, "status", "lastActiveTime")
+	if lastActiveStr == "" {
+		return
+	}
+	lastActive, err := time.Parse(time.RFC3339, lastActiveStr)
+	if err != nil || now.Sub(lastActive) > idleReclaimWindow {
+		return
+	}
+
+	cpu, _, _ := unstructured.NestedString(item.Object, "spec", "resources", "cpu")
+	cores := parseCpuCores(cpu)
+	metrics.AddIdleReclaimedSeconds("cpu", delta.Seconds()*float64(cores))
+
+	gpu, _, _ := unstructured.NestedString(item.Object, "spec", "resources", "gpu")
+	if gpu = strings.TrimSpace(gpu); gpu != "" {
+		if gpuCores, err := strconv.Atoi(gpu); err == nil && gpuCores > 0 {
+			metrics.AddIdleReclaimedSeconds("gpu", delta.Seconds()*float64(gpuCores))
+		}
 	}
 }
 
@@ -198,17 +273,24 @@ func (c *SweepingController) stopSession(ctx context.Context, ns, name string) {
 	}
 	slog.Info("Sweeper: idle session stopped", "session", name)
 
-	// Step 2: clear status warning fields (fresh Get for updated resourceVersion)
+	// Step 2: clear status warning fields and record the auto-stop reason
+	// (fresh Get for updated resourceVersion)
 	fresh, err := c.DynamicClient.Resource(gvr.Session).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return
 	}
 	unstructured.RemoveNestedField(fresh.Object, "status", "inactivityWarningTime")
 	unstructured.RemoveNestedField(fresh.Object, "status", "inactivityDeadline")
+	_ = unstructured.SetNestedField(fresh.Object, "inactivity", "status", "stopReason")
 	_, err = c.DynamicClient.Resource(gvr.Session).Namespace(ns).UpdateStatus(ctx, fresh, metav1.UpdateOptions{})
 	if apierrors.IsMethodNotSupported(err) {
-		_, _ = c.DynamicClient.Resource(gvr.Session).Namespace(ns).Update(ctx, fresh, metav1.UpdateOptions{})
+		_, err = c.DynamicClient.Resource(gvr.Session).Namespace(ns).Update(ctx, fresh, metav1.UpdateOptions{})
 	}
+	if err != nil {
+		slog.Error("Sweeper: failed to record auto-stop status", "session", name, "error", err)
+		return
+	}
+	metrics.IncSessionAutoStop("inactivity")
 }
 
 func effectiveInactivityTimeout(minutes int64) time.Duration {
@@ -297,6 +379,7 @@ func ReconcileMockSweeperData(
 				if spec != nil {
 					spec["running"] = false
 				}
+				status["stopReason"] = "inactivity"
 			}
 			continue
 		}
@@ -311,6 +394,7 @@ func ReconcileMockSweeperData(
 				}
 				delete(status, "inactivityWarningTime")
 				delete(status, "inactivityDeadline")
+				status["stopReason"] = "inactivity"
 				continue
 			}
 		}

@@ -1,10 +1,18 @@
 package controllers
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
+	"kube-vdi/backend/pkg/gvr"
 )
 
 func makeSession(ns, name string, statusFields map[string]interface{}, specFields map[string]interface{}, meta map[string]interface{}) map[string]interface{} {
@@ -268,6 +276,152 @@ func TestSweepingController_MalformedLastActiveTimeWarns(t *testing.T) {
 		status := sessions["vdi-test/session-1"]["status"].(map[string]interface{})
 		if _, ok := status["inactivityWarningTime"]; ok {
 			t.Error("expected no warning: session within 10-minute grace window despite malformed lastActiveTime")
+		}
+	})
+}
+
+func TestSweeper_StopSession_SetsStopReasonAndIncrementsAutoStop(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, true, "spec", "running")
+
+	client := newTestFakeClient(scheme, sess)
+	ctrl := NewSweepingController(client)
+
+	ctrl.stopSession(context.Background(), "vdi-brice", "session-test")
+
+	updated, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(context.Background(), "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to get session after stop: %v", err)
+	}
+	if running, _, _ := unstructured.NestedBool(updated.Object, "spec", "running"); running {
+		t.Error("expected spec.running=false after stopSession")
+	}
+	if reason, _, _ := unstructured.NestedString(updated.Object, "status", "stopReason"); reason != "inactivity" {
+		t.Errorf("expected status.stopReason=\"inactivity\", got %q", reason)
+	}
+	if got := testutil.ToFloat64(metrics.SessionAutoStopTotal.WithLabelValues("inactivity")); got != 1 {
+		t.Errorf("expected vdi_session_auto_stop_total{reason=inactivity}=1, got %v", got)
+	}
+}
+
+func TestSweeper_ReconcileAccruesIdleReclaimOverTicks(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	now := time.Now()
+
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, false, "spec", "running")
+	_ = unstructured.SetNestedField(sess.Object, "4", "spec", "resources", "cpu")
+	_ = unstructured.SetNestedField(sess.Object, "inactivity", "status", "stopReason")
+	_ = unstructured.SetNestedField(sess.Object, now.Format(time.RFC3339), "status", "lastActiveTime")
+
+	client := newTestFakeClient(scheme, sess)
+	ctrl := NewSweepingController(client)
+	ctx := context.Background()
+
+	// First tick only establishes the baseline sample - no prior delta to accrue.
+	ctrl.reconcile(ctx, now)
+	if got := testutil.ToFloat64(metrics.IdleReclaimedSecondsTotal.WithLabelValues("cpu")); got != 0 {
+		t.Fatalf("expected 0 accrual on the first tick, got %v", got)
+	}
+
+	for i := 0; i < 3; i++ {
+		now = now.Add(sweeperTickInterval)
+		ctrl.reconcile(ctx, now)
+	}
+
+	want := 3 * sweeperTickInterval.Seconds() * 4 // 3 ticks * 60s * 4 cores
+	if got := testutil.ToFloat64(metrics.IdleReclaimedSecondsTotal.WithLabelValues("cpu")); got != want {
+		t.Errorf("expected cpu accrual = %v, got %v", want, got)
+	}
+}
+
+func TestSweeper_ReconcileSkipsAccrualBeyond24hReclaimWindow(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	now := time.Now()
+
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, false, "spec", "running")
+	_ = unstructured.SetNestedField(sess.Object, "4", "spec", "resources", "cpu")
+	_ = unstructured.SetNestedField(sess.Object, "inactivity", "status", "stopReason")
+	_ = unstructured.SetNestedField(sess.Object, now.Add(-25*time.Hour).Format(time.RFC3339), "status", "lastActiveTime")
+
+	client := newTestFakeClient(scheme, sess)
+	ctrl := NewSweepingController(client)
+	ctx := context.Background()
+
+	ctrl.reconcile(ctx, now)
+	now = now.Add(sweeperTickInterval)
+	ctrl.reconcile(ctx, now)
+
+	if got := testutil.ToFloat64(metrics.IdleReclaimedSecondsTotal.WithLabelValues("cpu")); got != 0 {
+		t.Errorf("expected no accrual for a session stopped more than 24h ago, got %v", got)
+	}
+}
+
+func TestSweeper_ReconcileSetsActiveSessionsAndPendingBatchJobsGauges(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	now := time.Now()
+
+	running := newUnstructuredSession("vdi-brice", "running-session", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(running.Object, true, "spec", "running")
+	_ = unstructured.SetNestedField(running.Object, v1alpha1.VdiSessionStatusRunning, "status", "status")
+
+	stopped := newUnstructuredSession("vdi-brice", "stopped-session", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(stopped.Object, false, "spec", "running")
+
+	pendingJob := newUnstructuredBatchJob("vdi-brice", "pending-job", "brice", "echo hi")
+	runningJob := newUnstructuredBatchJob("vdi-brice", "running-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(runningJob.Object, "Running", "status", "status")
+
+	client := newTestFakeClient(scheme, running, stopped, pendingJob, runningJob)
+	ctrl := NewSweepingController(client)
+
+	ctrl.reconcile(context.Background(), now)
+
+	if got := testutil.ToFloat64(metrics.ActiveSessions); got != 1 {
+		t.Errorf("expected vdi_active_sessions=1, got %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.PendingBatchJobs); got != 1 {
+		t.Errorf("expected vdi_pending_batch_jobs=1, got %v", got)
+	}
+}
+
+func TestReconcileMockSweeperData_SetsStopReasonOnAutoStop(t *testing.T) {
+	now := time.Now()
+
+	t.Run("deadline elapsed", func(t *testing.T) {
+		pastDeadline := now.Add(-1 * time.Minute).Format(time.RFC3339)
+		sessions := map[string]map[string]interface{}{
+			"vdi-test/session-1": makeSession("vdi-test", "session-1", map[string]interface{}{
+				"lastActiveTime":        now.Add(-121 * time.Minute).Format(time.RFC3339),
+				"inactivityWarningTime": now.Add(-31 * time.Minute).Format(time.RFC3339),
+				"inactivityDeadline":    pastDeadline,
+			}, nil, nil),
+		}
+		ReconcileMockSweeperData(sessions, map[string]map[string]interface{}{}, now)
+		status := sessions["vdi-test/session-1"]["status"].(map[string]interface{})
+		if status["stopReason"] != "inactivity" {
+			t.Errorf("expected status.stopReason=\"inactivity\", got %v", status["stopReason"])
+		}
+	})
+
+	t.Run("short timeout direct stop", func(t *testing.T) {
+		sessions := map[string]map[string]interface{}{
+			"vdi-test/session-1": makeSession("vdi-test", "session-1", map[string]interface{}{
+				"lastActiveTime": now.Add(-31 * time.Minute).Format(time.RFC3339),
+			}, map[string]interface{}{
+				"inactivityTimeoutMinutes": int64(30),
+			}, nil),
+		}
+		ReconcileMockSweeperData(sessions, map[string]map[string]interface{}{}, now)
+		status := sessions["vdi-test/session-1"]["status"].(map[string]interface{})
+		if status["stopReason"] != "inactivity" {
+			t.Errorf("expected status.stopReason=\"inactivity\", got %v", status["stopReason"])
 		}
 	})
 }
