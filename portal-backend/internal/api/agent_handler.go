@@ -80,6 +80,23 @@ type KasmConfig struct {
 	Resolution  string `json:"resolution"`
 }
 
+// isBatchJob reports whether namespace/name identifies a VdiBatchJob rather
+// than a VdiSession. Headless batch VMIs run the same kube-vdi-agent binary
+// and heartbeat leg as desktop sessions (AD-2), but have no VdiSession to
+// poll: without this check, resolveClipboardPolicy/resolveKasmConfig's
+// session Get 404s on every one of the agent's 30s polls for the job's
+// entire runtime.
+func isBatchJob(ctx context.Context, namespace, name string) bool {
+	if DynamicClient != nil {
+		_, err := DynamicClient.Resource(controllers.BatchJobGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+		return err == nil
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	_, ok := store.batchJobs[namespace+"/"+name]
+	return ok
+}
+
 // resolveKasmConfig resolves the desired KasmVNC config (Story 9.3, AC3) for
 // the session, mirroring resolveClipboardPolicy's dual-mode shape. UID/GID
 // default to 1000 when unset, matching session_controller.go's own default
@@ -88,6 +105,13 @@ func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig,
 	if DynamicClient != nil {
 		session, err := DynamicClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
+			if apierrors.IsNotFound(err) && isBatchJob(ctx, namespace, name) {
+				// Headless batch VMIs have no KasmVNC to configure and never
+				// wire ApplyKasmConfig (cmd/kube-vdi-agent/main.go) - this
+				// default is never actually applied on the guest, it just
+				// keeps the heartbeat from failing.
+				return KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultKasmResolution}, nil
+			}
 			return KasmConfig{}, err
 		}
 		uid, foundUID, _ := unstructured.NestedInt64(session.Object, "spec", "posixUid")
@@ -103,9 +127,12 @@ func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig,
 	}
 
 	store.mu.RLock()
-	defer store.mu.RUnlock()
 	sess, ok := store.sessions[namespace+"/"+name]
+	store.mu.RUnlock()
 	if !ok {
+		if isBatchJob(ctx, namespace, name) {
+			return KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultKasmResolution}, nil
+		}
 		return KasmConfig{}, errAgentSecretNotFound
 	}
 	uid := int64(1000)
@@ -134,17 +161,27 @@ func resolveClipboardPolicy(ctx context.Context, namespace, name string) (bool, 
 	if DynamicClient != nil {
 		session, err := DynamicClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
-			return false, "", err
+			if !apierrors.IsNotFound(err) || !isBatchJob(ctx, namespace, name) {
+				return false, "", err
+			}
+			// Headless batch VMIs have no VdiSession and thus no
+			// profile-specific override to look up - ResolveEffectivePolicy
+			// below still resolves the global default with an empty
+			// profileName.
+		} else {
+			profileName, _, _ = unstructured.NestedString(session.Object, "spec", "profileName")
 		}
-		profileName, _, _ = unstructured.NestedString(session.Object, "spec", "profileName")
 	} else {
 		store.mu.RLock()
 		sess, ok := store.sessions[namespace+"/"+name]
 		store.mu.RUnlock()
 		if !ok {
-			return false, "", errAgentSecretNotFound
+			if !isBatchJob(ctx, namespace, name) {
+				return false, "", errAgentSecretNotFound
+			}
+		} else {
+			profileName, _ = sess["profileName"].(string)
 		}
-		profileName, _ = sess["profileName"].(string)
 	}
 
 	policy, hash, err := ResolveEffectivePolicy(ctx, profileName)
