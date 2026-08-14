@@ -293,6 +293,66 @@ func TestCreateVdiBatchJob_InvalidCustomImageName(t *testing.T) {
 	}
 }
 
+func TestCreateVdiBatchJob_UnknownProfileNameRejected(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	body := map[string]string{
+		"name":        "valid-job",
+		"command":     "python train.py",
+		"profileName": "does-not-exist",
+	}
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest("POST", "/api/v1/batch-jobs", bytes.NewBuffer(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "brice")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("Expected 404 for unknown profileName, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	errObj, _ := resp["error"].(map[string]interface{})
+	if errObj["code"] != "PROFILE_NOT_FOUND" {
+		t.Errorf("Expected error code PROFILE_NOT_FOUND, got %v", errObj["code"])
+	}
+
+	store.mu.RLock()
+	_, exists := store.batchJobs[HashUserNamespace("brice")+"/valid-job"]
+	store.mu.RUnlock()
+	if exists {
+		t.Errorf("Expected no VdiBatchJob to be created when profileName does not resolve")
+	}
+}
+
+func TestCreateVdiBatchJob_KnownProfileNameAccepted(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	store.mu.Lock()
+	store.profiles["gpu-training"] = map[string]interface{}{"image": "kasmweb/cuda:1.14.0"}
+	store.mu.Unlock()
+
+	body := map[string]string{
+		"name":        "valid-job",
+		"command":     "python train.py",
+		"profileName": "gpu-training",
+	}
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest("POST", "/api/v1/batch-jobs", bytes.NewBuffer(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "brice")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201 for a known profileName, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
 func TestStreamBatchJobLogs_NoUserId(t *testing.T) {
 	ClearMockStore()
 	r := SetupRouter()

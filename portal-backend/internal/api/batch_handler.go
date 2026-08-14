@@ -168,6 +168,24 @@ func CreateVdiBatchJob(c *gin.Context) {
 			}
 		}
 
+		if req.ProfileName != "" {
+			_, err := DynamicClient.Resource(ProfileGVR).Get(ctx, req.ProfileName, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
+						"code":    "PROFILE_NOT_FOUND",
+						"message": fmt.Sprintf("Le profil '%s' n'existe pas.", req.ProfileName),
+					}})
+				} else {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{
+						"code":    "KUBERNETES_API_ERROR",
+						"message": "Erreur lors de la vérification du profil.",
+					}})
+				}
+				return
+			}
+		}
+
 		vdiBatchJob := &unstructured.Unstructured{
 			Object: map[string]interface{}{
 				"apiVersion": "vdi.corp.internal/v1alpha1",
@@ -228,6 +246,19 @@ func CreateVdiBatchJob(c *gin.Context) {
 				c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
 					"code":    "IMAGE_NOT_FOUND",
 					"message": fmt.Sprintf("L'image ou le profil '%s' n'existe pas.", req.CustomImageName),
+				}})
+				return
+			}
+		}
+
+		if req.ProfileName != "" {
+			store.mu.RLock()
+			_, profileExists := store.profiles[req.ProfileName]
+			store.mu.RUnlock()
+			if !profileExists {
+				c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
+					"code":    "PROFILE_NOT_FOUND",
+					"message": fmt.Sprintf("Le profil '%s' n'existe pas.", req.ProfileName),
 				}})
 				return
 			}
