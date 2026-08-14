@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/client-go/dynamic/fake"
 	sigyaml "sigs.k8s.io/yaml"
 
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -1203,6 +1205,117 @@ func TestReconcileSession_ImagePullFallbackTriggered(t *testing.T) {
 	}
 	if bootImage := vmiBootImage(t, vmi); bootImage != "kasmweb/ubuntu-sharing-desktop:1.14.0" {
 		t.Errorf("Expected replacement VMI to boot from base image, got %v", bootImage)
+	}
+}
+
+func TestReconcileSession_FallbackTransitionIncrementsParityOnce(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, "custom-py310-torch", "spec", "customImageName")
+
+	profile := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata": map[string]interface{}{
+				"name": "golang-dev-standard",
+			},
+			"spec": map[string]interface{}{
+				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"displayName": "Base Go & Docker Dev Tools",
+				"description": "Ubuntu VDI with Go 1.22 compiler",
+				"defaultResources": map[string]interface{}{
+					"cpu": "4",
+					"ram": "16Gi",
+				},
+			},
+		},
+	}
+
+	customImg := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiCustomImage",
+			"metadata": map[string]interface{}{
+				"name":      "custom-py310-torch",
+				"namespace": "vdi-brice",
+			},
+			"status": map[string]interface{}{
+				"status":     "Built",
+				"builtImage": "registry.local/vdi/brice:custom-py310-torch-20260621",
+			},
+		},
+	}
+
+	brokenVmi := stuckVmiFixture("vdi-brice", "session-test", "registry.local/vdi/brice:custom-py310-torch-20260621", nil)
+
+	client := newTestFakeClient(scheme, sess, profile, customImg, brokenVmi)
+	nfsDir := t.TempDir()
+	controller := NewSessionController(client, nfsDir, "192.168.122.24")
+	ctx := context.Background()
+
+	// Tick 1: false → true transition on imagePullFallbackActive - counted once.
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession (tick 1) failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.EnvParityMismatchTotal.WithLabelValues("session_image_pull_fallback")); got != 1 {
+		t.Fatalf("expected parity mismatch counter=1 after fallback triggers, got %v", got)
+	}
+
+	// Tick 2: fallback stays active - must not recount every reconcile.
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession (tick 2) failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.EnvParityMismatchTotal.WithLabelValues("session_image_pull_fallback")); got != 1 {
+		t.Errorf("expected parity mismatch counter to remain 1 on tick 2, got %v", got)
+	}
+}
+
+func TestReconcileSession_StopClearsBootLatencyAndStopReason(t *testing.T) {
+	scheme := runtime.NewScheme()
+
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, false, "spec", "running")
+	_ = unstructured.SetNestedField(sess.Object, time.Now().Format(time.RFC3339), "status", "firstAgentHeartbeatTime")
+	_ = unstructured.SetNestedField(sess.Object, "inactivity", "status", "stopReason")
+
+	profile := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata": map[string]interface{}{
+				"name": "golang-dev-standard",
+			},
+			"spec": map[string]interface{}{
+				"image": "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"defaultResources": map[string]interface{}{
+					"cpu": "4",
+					"ram": "16Gi",
+				},
+			},
+		},
+	}
+
+	client := newTestFakeClient(scheme, sess, profile)
+	nfsDir := t.TempDir()
+	controller := NewSessionController(client, nfsDir, "192.168.122.24")
+	ctx := context.Background()
+
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession failed: %v", err)
+	}
+
+	updated, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get updated session: %v", err)
+	}
+	if _, found, _ := unstructured.NestedString(updated.Object, "status", "firstAgentHeartbeatTime"); found {
+		t.Error("expected status.firstAgentHeartbeatTime to be removed after stop")
+	}
+	if _, found, _ := unstructured.NestedString(updated.Object, "status", "stopReason"); found {
+		t.Error("expected status.stopReason to be removed after stop")
 	}
 }
 

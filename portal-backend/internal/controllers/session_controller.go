@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	sigyaml "sigs.k8s.io/yaml"
 
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
@@ -340,6 +341,10 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 
 	// Resolve target image
 	fallbackActive, _, _ := unstructured.NestedBool(session.Object, "status", "imagePullFallbackActive")
+	// Snapshot before any re-arm/trigger logic below mutates fallbackActive,
+	// so the parity metric only fires on the false->true transition, not on
+	// every reconcile of an already-fallen-back session.
+	previousFallbackActive := fallbackActive
 	targetImage := baseImage
 	customImageBuilding := false
 	customImageName, _, _ := unstructured.NestedString(session.Object, "spec", "customImageName")
@@ -717,6 +722,10 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		return fmt.Errorf("failed to set VdiSession status: %w", err)
 	}
 
+	if !previousFallbackActive && fallbackActive {
+		metrics.IncEnvParityMismatch("session_image_pull_fallback")
+	}
+
 	if err = unstructured.SetNestedField(session.Object, fallbackActive, "status", "imagePullFallbackActive"); err != nil {
 		return fmt.Errorf("failed to set imagePullFallbackActive in VdiSession status: %w", err)
 	}
@@ -742,10 +751,17 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		} else {
 			unstructured.RemoveNestedField(session.Object, "status", "ip") // Finding 14
 		}
+		// Restart: drop the previous auto-stop reason so it doesn't linger
+		// against a session that's running again.
+		unstructured.RemoveNestedField(session.Object, "status", "stopReason")
 	} else {
 		// Conserve vncToken as per Option 1 to avoid mismatch on next start
 		unstructured.RemoveNestedField(session.Object, "status", "vncPort")
 		unstructured.RemoveNestedField(session.Object, "status", "ip")
+		// Stop: drop the boot-latency marker and stop reason so the next
+		// start is remeasured from a clean state (KPI boot latency).
+		unstructured.RemoveNestedField(session.Object, "status", "firstAgentHeartbeatTime")
+		unstructured.RemoveNestedField(session.Object, "status", "stopReason")
 	}
 
 	if annotationsChanged {
