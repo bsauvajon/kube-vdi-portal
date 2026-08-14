@@ -466,6 +466,76 @@ func TestReconcileBatchJob_SyncsPhaseFailed(t *testing.T) {
 	}
 }
 
+func TestBatchStatusFromVMI_UnknownPhaseIsNonTerminal(t *testing.T) {
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "flaky-job"), "Unknown")
+	status := batchStatusFromVMI(vmi, nil)
+	if status == "Failed" || status == "Completed" {
+		t.Fatalf("expected phase Unknown to map to a non-terminal status, got %q", status)
+	}
+}
+
+// TestReconcileBatchJob_UnknownPhaseDoesNotTripAntiDoubleExecutionGuard
+// pins the fix for the reviewed bug: KubeVirt's "Unknown" phase is transient
+// (a node losing contact with virt-handler, a migration in flight) and must
+// not be treated as a verdict on the job. Mapping it to "Failed" would set
+// completionTime and permanently trip reconcileBatchJobAt's
+// anti-double-execution guard (status.startTime set + VMI gone => never
+// recreate) even though the VMI is still very much alive and could return to
+// "Running" on the next tick.
+func TestReconcileBatchJob_UnknownPhaseDoesNotTripAntiDoubleExecutionGuard(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "flaky-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
+
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "flaky-job"), "Unknown")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "flaky-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "flaky-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+
+	newStatus, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if newStatus == "Failed" || newStatus == "Completed" {
+		t.Errorf("Expected a transient VMI phase 'Unknown' to leave the job non-terminal, got status '%s'", newStatus)
+	}
+	if _, found, _ := unstructured.NestedString(updated.Object, "status", "completionTime"); found {
+		t.Errorf("Expected status.completionTime to remain unset while phase is 'Unknown'")
+	}
+
+	// A subsequent tick where the VMI has recovered to "Running" must still
+	// be able to proceed normally - this would be impossible if the first
+	// tick had already marked the job terminal.
+	live, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "flaky-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to fetch VMI: %v", err)
+	}
+	_ = unstructured.SetNestedField(live.Object, "Running", "status", "phase")
+	if _, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("failed to update VMI phase: %v", err)
+	}
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "flaky-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed on recovery tick: %v", err)
+	}
+	recovered, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "flaky-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after recovery reconcile: %v", err)
+	}
+	recoveredStatus, _, _ := unstructured.NestedString(recovered.Object, "status", "status")
+	if recoveredStatus != "Running" {
+		t.Errorf("Expected status 'Running' once the VMI recovered, got '%s'", recoveredStatus)
+	}
+}
+
 func TestReconcileBatchJob_ExitCodeSentinelOverridesSucceeded(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")

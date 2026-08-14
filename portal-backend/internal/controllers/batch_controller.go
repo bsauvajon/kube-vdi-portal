@@ -367,17 +367,25 @@ func (c *BatchController) syncBatchJobStatus(ctx context.Context, namespace, nam
 // exit-code sentinel (D6) is what decides Completed vs Failed; when it is
 // unreadable (no NFS mount on the backend, guest killed before the write) the
 // phase alone is trusted.
+//
+// "Unknown" is transient in KubeVirt (virt-handler losing contact with a
+// node, a live migration in flight) and not a verdict on the workload
+// itself: mapping it straight to "Failed" would set completionTime, trip the
+// anti-double-execution guard, and start the TTL reap clock on a job that
+// may go back to "Running" a moment later. It is treated as non-terminal
+// here - same as the not-yet-scheduled phases - so the next reconcile tick
+// simply re-checks it.
 func batchStatusFromVMI(vmi *unstructured.Unstructured, exitCode *int64) string {
 	phase, _, _ := unstructured.NestedString(vmi.Object, "status", "phase")
 	switch phase {
-	case "Running":
+	case "Running", "Unknown":
 		return "Running"
 	case "Succeeded":
 		if exitCode != nil && *exitCode != 0 {
 			return "Failed"
 		}
 		return "Completed"
-	case "Failed", "Unknown":
+	case "Failed":
 		return "Failed"
 	default: // "", Pending, Scheduling, Scheduled
 		return "Pending"
