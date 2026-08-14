@@ -153,22 +153,29 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 // process's real exit code), then powers off: a bare VMI has no restartPolicy
 // field to set (D3), so shutting the guest down is what moves the VMI to
 // phase Succeeded.
+//
+// EXITCODEFILE is purged before the command runs: JOBDIR lives on the user's
+// NFS home, keyed by job name, and a job deleted then recreated under the
+// same name would otherwise inherit the previous run's sentinel and have its
+// outcome misread before the new command ever writes its own exit status.
 func batchEntrypoint(jobDir, logPath, exitCodeFile string) string {
 	return fmt.Sprintf(`#!/bin/sh
 set -u
 JOBDIR='%s'
 LOG='%s'
+EXITCODEFILE="$JOBDIR/%s"
 mkdir -p "$JOBDIR" "$(dirname "$LOG")"
+rm -f "$EXITCODEFILE"
 : > "$LOG"
 cd "$JOBDIR" || exit 1
 %s >>"$LOG" 2>&1
 rc=$?
-printf '%%s' "$rc" > "$JOBDIR/%s"
+printf '%%s' "$rc" > "$EXITCODEFILE"
 echo "[kube-vdi] job terminé, code de sortie $rc" >> "$LOG"
 sync
 systemctl poweroff
 exit "$rc"
-`, jobDir, logPath, batchCommandPath, exitCodeFile)
+`, jobDir, logPath, exitCodeFile, batchCommandPath)
 }
 
 // batchSystemdUnit runs the entrypoint under the job's own uid/gid (there is
