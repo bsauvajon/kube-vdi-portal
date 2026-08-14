@@ -185,6 +185,13 @@ type SessionStatus struct {
 	InactivityDeadline      string `json:"inactivityDeadline,omitempty"`
 	AppliedPolicyHash       string `json:"appliedPolicyHash,omitempty"`
 	PolicySyncedAt          string `json:"policySyncedAt,omitempty"`
+	// FirstAgentHeartbeatTime is the RFC3339 timestamp of the current boot's
+	// first successful guest-agent heartbeat (Chantier 4, KPI boot latency).
+	// Cleared on every stop so the next start measures a fresh boot.
+	FirstAgentHeartbeatTime string `json:"firstAgentHeartbeatTime,omitempty"`
+	// StopReason records why the session was last stopped automatically (e.g.
+	// "inactivity"). Set only by the sweeper; absent for a manual stop.
+	StopReason string `json:"stopReason,omitempty"`
 }
 
 type VdiSession struct {
