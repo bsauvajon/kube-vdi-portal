@@ -292,6 +292,13 @@ func ensureCloudInitSecretFor(ctx context.Context, client dynamic.Interface, nam
 // uid:gid) if absent, copying skelPath when provided. Shared by the session
 // and batch controllers: a batch job can be the very first thing a user
 // submits, before any VdiSession ever existed.
+//
+// skelPath is plumbed all the way from SessionController.SkelPath /
+// BatchController.SkelPath, but neither cmd/server/main.go's
+// NewSessionController nor NewBatchController call site ever sets it today -
+// in production this parameter is always "" and the skeleton-copy step below
+// never runs. It exists for callers (tests, a future config flag) that do
+// set it explicitly.
 func EnsureUserHomeDir(nfsMountPath, username string, uid, gid int, skelPath string) error {
 	if _, ok := security.SanitizeUsername(username); !ok {
 		return fmt.Errorf("invalid userID: not a filesystem-safe username")
