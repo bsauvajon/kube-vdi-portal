@@ -396,6 +396,12 @@ func TestStreamBatchJobLogs_TunnelRelayWhenStatusIPSet(t *testing.T) {
 	_, restoreClient := newBatchJobFakeClient(batchJob)
 	defer restoreClient()
 
+	// DialBatchLog only goes through the DIAL_REQ tunnel in cross-cluster
+	// mode; same-cluster (the default) dials the VMI directly, which this
+	// test's fake tunnel agent - not a real VMI - can't answer.
+	proxy.SetCrossClusterMode(true)
+	defer proxy.SetCrossClusterMode(false)
+
 	tunnelSrv := newFakeTunnelAgentServer(t)
 	agent := dialFakeTunnelAgent(t, tunnelSrv)
 	time.Sleep(250 * time.Millisecond) // let HandleTunnelConnect adopt the connection
@@ -427,7 +433,7 @@ func TestStreamBatchJobLogs_TunnelRelayWhenStatusIPSet(t *testing.T) {
 	}
 }
 
-func TestStreamBatchJobLogs_FallsBackToPodLogWhenNoStatusIP(t *testing.T) {
+func TestStreamBatchJobLogs_WaitsForVmiWhenNoStatusIP(t *testing.T) {
 	ClearMockStore()
 	namespace := HashUserNamespace("brice")
 	batchJob := &unstructured.Unstructured{Object: map[string]interface{}{
@@ -450,13 +456,13 @@ func TestStreamBatchJobLogs_FallsBackToPodLogWhenNoStatusIP(t *testing.T) {
 		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	// AC4: no status.ip means the Job/Pod-log path is taken, unchanged. This
-	// process has no Clientset wired, so that path's own existing guard fires.
+	// AD-1: there is no Pod-log fallback any more - status.ip empty just
+	// means the headless VMI hasn't reported an interface address yet.
 	if strings.Contains(body, "hello from batch job") {
-		t.Errorf("Expected Pod-log fallback, not a tunnel relay:\n%s", body)
+		t.Errorf("Expected a wait message, not a tunnel relay:\n%s", body)
 	}
-	if !strings.Contains(body, "Standard Kubernetes client is not initialized") {
-		t.Errorf("Expected Pod-log path's Clientset guard message, got:\n%s", body)
+	if !strings.Contains(body, "En attente du démarrage de la VM") {
+		t.Errorf("Expected the VM-startup wait message, got:\n%s", body)
 	}
 }
 
