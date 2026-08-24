@@ -112,18 +112,21 @@ de divergence, jamais sur un état stable :
   statut réussie, pour ne pas recompler une transition dont l'écriture a
   échoué (elle serait redétectée au tick suivant).
 - `reason="batch_base_image_fallback"` : un job batch demande une image
-  personnalisée (`spec.customImageName` non vide) mais démarre sur l'image
-  de base par défaut faute de `builtImage` résolu — compté une seule fois,
-  après la **création réussie** du `batch/v1 Job` sous-jacent (jamais avant :
-  un `Create` qui échoue durablement — quota, webhook — ne doit pas faire
-  grimper le compteur de 12/min pour un job jamais démarré), et jamais sur
-  les ticks de synchronisation de statut suivants.
+  personnalisée (`spec.customImageName` non vide) mais l'image bootable
+  résolue provient d'un `VdiProfile` — le `VdiCustomImage` référencé n'a
+  jamais atteint `Built`, ou a été supprimé entre-temps (`resolveBatchImage`,
+  `batch_controller.go`). Il n'y a plus de repli ad-hoc sur l'image de base
+  par défaut (D2) : le job attente (`errImageStillBuilding`) ou boote l'image
+  du profil. Compté une seule fois, au moment de la création effective du
+  `VirtualMachineInstance` sous-jacent (branche « VMI absent » de
+  `reconcileBatchJobAt`), jamais sur les ticks de synchronisation de statut
+  suivants.
 
 Le **dénominateur** du ratio de parité (le « 100 % » du KPI) est exposé par
 `vdi_session_starts_total` (transitions de session vers `Running`) et
-`vdi_batch_job_starts_total` (créations de Job) — voir le PromQL du tableau.
-Sans ces dénominateurs, un ratio mismatch/volume n'est pas calculable depuis
-`/metrics` seul.
+`vdi_batch_job_starts_total` (VMIs batch headless créés) — voir le PromQL du
+tableau. Sans ces dénominateurs, un ratio mismatch/volume n'est pas calculable
+depuis `/metrics` seul.
 
 ## Mode mock (sans cluster Kubernetes)
 
