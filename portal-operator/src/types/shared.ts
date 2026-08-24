@@ -159,6 +159,8 @@ export interface SessionStatus {
   inactivityDeadline?: string;
   appliedPolicyHash?: string;
   policySyncedAt?: string;
+  firstAgentHeartbeatTime?: string;
+  stopReason?: string;
 }
 
 export interface VdiSession {

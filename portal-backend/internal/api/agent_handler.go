@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"kube-vdi/backend/internal/controllers"
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -145,6 +147,66 @@ func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig,
 	}
 	vncToken, _ := sess["vncToken"].(string)
 	return KasmConfig{PosixUID: uid, PosixGID: gid, VncPassword: vncToken, Resolution: defaultKasmResolution}, nil
+}
+
+// recordFirstAgentHeartbeat is a best-effort observation of the KPI SPEC
+// boot-latency signal (Chantier 4): the elapsed time between the VMI's
+// creation and the guest agent's first successful heartbeat. It must never
+// fail the heartbeat itself, so every error here is swallowed.
+//
+// The guard on status.firstAgentHeartbeatTime being unset ensures the metric
+// is observed exactly once per boot - session_controller.go's ReconcileSession
+// clears the field on every stop, so the next start gets a fresh guard.
+//
+// In mock mode (DynamicClient == nil) there is no VMI object to read a
+// creation timestamp from, so the field is written without an observation.
+func recordFirstAgentHeartbeat(ctx context.Context, namespace, name string) {
+	now := time.Now().UTC()
+
+	if DynamicClient == nil {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		sess, ok := store.sessions[namespace+"/"+name]
+		if !ok {
+			return
+		}
+		status, _ := sess["status"].(map[string]interface{})
+		if status == nil {
+			status = map[string]interface{}{}
+			sess["status"] = status
+		}
+		if existing, _ := status["firstAgentHeartbeatTime"].(string); existing != "" {
+			return
+		}
+		status["firstAgentHeartbeatTime"] = now.Format(time.RFC3339)
+		return
+	}
+
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		session, err := DynamicClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		existing, _, _ := unstructured.NestedString(session.Object, "status", "firstAgentHeartbeatTime")
+		if existing != "" {
+			return nil
+		}
+
+		if vmi, vmiErr := DynamicClient.Resource(gvr.Vmi).Namespace(namespace).Get(ctx, name, metav1.GetOptions{}); vmiErr == nil {
+			if created := vmi.GetCreationTimestamp(); !created.IsZero() {
+				metrics.ObserveSessionBootLatency(now.Sub(created.Time).Seconds())
+			}
+		}
+
+		if err := unstructured.SetNestedField(session.Object, now.Format(time.RFC3339), "status", "firstAgentHeartbeatTime"); err != nil {
+			return err
+		}
+		_, err = DynamicClient.Resource(gvr.Session).Namespace(namespace).UpdateStatus(ctx, session, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		slog.Warn("Failed to record first agent heartbeat (boot latency KPI)", "namespace", namespace, "name", name, "error", err)
+	}
 }
 
 type agentError struct{ msg string }
@@ -290,6 +352,8 @@ func HandleAgentHeartbeat(c *gin.Context) {
 		unauthorizedAgent(c)
 		return
 	}
+
+	recordFirstAgentHeartbeat(ctx, namespace, name)
 
 	clipboardEnabled, policyHash, err := resolveClipboardPolicy(ctx, namespace, name)
 	if err != nil {

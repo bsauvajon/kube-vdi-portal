@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -104,7 +105,7 @@ func (c *BatchController) reconcileBatchJobAt(ctx context.Context, namespace, na
 
 	spec := readBatchJobSpec(batchJob)
 
-	image, err := c.resolveBatchImage(ctx, namespace, spec)
+	image, parityGap, err := c.resolveBatchImage(ctx, namespace, spec)
 	if err != nil {
 		if errors.Is(err, errImageStillBuilding) {
 			return nil
@@ -127,6 +128,13 @@ func (c *BatchController) reconcileBatchJobAt(ctx context.Context, namespace, na
 			// node. Never recreate it: the job would silently re-execute.
 			return c.markTerminal(ctx, namespace, batchJob,
 				"Failed", "L'unité d'exécution du job a disparu avant sa complétion.", now)
+		}
+		// KPI SPEC (D4): the parity gap is observed exactly once, on the
+		// transition that actually creates the VMI - never on the
+		// status-sync ticks that follow (the VMI exists then, so this
+		// branch is not reached again).
+		if parityGap {
+			metrics.IncEnvParityMismatch("batch_base_image_fallback")
 		}
 		return c.createBatchVmi(ctx, namespace, name, batchJob, spec, image, now)
 	}
@@ -205,20 +213,26 @@ func readBatchJobSpec(batchJob *unstructured.Unstructured) batchJobSpec {
 // disk artifact as the interactive session - the custom image's builtImage
 // when it is built, the VdiProfile base image otherwise. There is no ad-hoc
 // container image fallback any more (D2).
-func (c *BatchController) resolveBatchImage(ctx context.Context, namespace string, spec batchJobSpec) (string, error) {
-	if spec.CustomImageName != "" {
+//
+// The second return value reports the KPI-SPEC parity gap (D4): it is true
+// when the job asked for a custom image (spec.CustomImageName != "") but
+// the resolved bootable image comes from a VdiProfile - either the
+// VdiCustomImage never reached Built, or it was deleted mid-flight.
+func (c *BatchController) resolveBatchImage(ctx context.Context, namespace string, spec batchJobSpec) (string, bool, error) {
+	customRequested := spec.CustomImageName != ""
+	if customRequested {
 		ci, err := c.DynamicClient.Resource(CustomImageGVR).Namespace(namespace).Get(ctx, spec.CustomImageName, metav1.GetOptions{})
 		if err == nil {
 			built, _, _ := unstructured.NestedString(ci.Object, "status", "builtImage")
 			st, _, _ := unstructured.NestedString(ci.Object, "status", "status")
 			if built != "" && st == "Built" {
-				return built, nil
+				return built, false, nil
 			}
 			if st == "Building" || st == "Pending" {
-				return "", errImageStillBuilding
+				return "", false, errImageStillBuilding
 			}
 		} else if !apierrors.IsNotFound(err) {
-			return "", err
+			return "", false, err
 		}
 		// NotFound: batch_handler already accepts a VdiProfile name in
 		// customImageName (see CreateVdiBatchJob) - fall through to the
@@ -234,13 +248,13 @@ func (c *BatchController) resolveBatchImage(ctx context.Context, namespace strin
 	}
 	profile, err := c.DynamicClient.Resource(ProfileGVR).Get(ctx, profileName, metav1.GetOptions{})
 	if err != nil {
-		return "", fmt.Errorf("aucune image bootable résolue : profil %q introuvable", profileName)
+		return "", false, fmt.Errorf("aucune image bootable résolue : profil %q introuvable", profileName)
 	}
 	img, found, _ := unstructured.NestedString(profile.Object, "spec", "image")
 	if !found || img == "" || img == "n/a" {
-		return "", fmt.Errorf("le profil %q ne déclare pas d'image bootable", profileName)
+		return "", false, fmt.Errorf("le profil %q ne déclare pas d'image bootable", profileName)
 	}
-	return img, nil
+	return img, customRequested, nil
 }
 
 // createBatchVmi creates the headless VMI backing a Pending VdiBatchJob and
@@ -348,6 +362,14 @@ func (c *BatchController) syncBatchJobStatus(ctx context.Context, namespace, nam
 		}
 		if newStatus == "Completed" || newStatus == "Failed" {
 			_ = unstructured.SetNestedField(batchJob.Object, now.Format(time.RFC3339), "status", "completionTime")
+			// KPI SPEC (D4): observe the job duration off status.startTime
+			// on the transition into a terminal status only - skipped when
+			// startTime is absent or fails RFC3339 parsing.
+			if startTimeStr, found, _ := unstructured.NestedString(batchJob.Object, "status", "startTime"); found && startTimeStr != "" {
+				if startTime, parseErr := time.Parse(time.RFC3339, startTimeStr); parseErr == nil {
+					metrics.ObserveBatchJobDuration(newStatus, now.Sub(startTime).Seconds())
+				}
+			}
 			if exitCode != nil {
 				_ = unstructured.SetNestedField(batchJob.Object, *exitCode, "status", "exitCode")
 			}

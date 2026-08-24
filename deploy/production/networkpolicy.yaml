@@ -110,6 +110,31 @@ spec:
         - protocol: TCP
           port: 6901
 ---
+# Chantier 4 / docs/observability.md: lets an external Prometheus (running in
+# the monitoring namespace) scrape GET /metrics. /metrics carries no OIDC
+# auth (same posture as /health, see backend-service.yaml's prometheus.io/*
+# annotations) - reachability is what's restricted here, to the monitoring
+# namespace only, on the same port as the rest of the API.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-scrape
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-backend
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

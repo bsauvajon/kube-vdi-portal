@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -16,8 +17,34 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
 
+	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/pkg/gvr"
 )
+
+// batchJobDurationSampleCount mirrors imageBuildDurationSampleCount
+// (image_controller_test.go): reads the actual histogram sample count for a
+// result label, since CollectAndCount alone can't distinguish "observed
+// once" from "observed on every tick".
+func batchJobDurationSampleCount(t *testing.T, result string) uint64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather() error = %v", err)
+	}
+	for _, fam := range families {
+		if fam.GetName() != "vdi_batch_job_duration_seconds" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "result" && l.GetValue() == result {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
+}
 
 func newBatchTestFakeClient(scheme *runtime.Scheme, objects ...runtime.Object) *fake.FakeDynamicClient {
 	gvrToListKind := map[schema.GroupVersionResource]string{
@@ -696,6 +723,85 @@ func TestReconcileBatchJob_DeletesVMIAfterTTL(t *testing.T) {
 	_, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "old-job", metav1.GetOptions{})
 	if !apierrors.IsNotFound(err) {
 		t.Errorf("Expected the VMI to be deleted after the TTL elapses, got err=%v", err)
+	}
+}
+
+func TestReconcileBatchJob_ObservesDurationOnCompletion(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "completed-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Add(-10*time.Second).Format(time.RFC3339), "status", "startTime")
+
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "completed-job"), "Succeeded")
+	profile := newUnstructuredProfile("default", "registry.local/base:v2")
+
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "completed-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	if got := batchJobDurationSampleCount(t, "Completed"); got != 1 {
+		t.Errorf("expected 1 observation for result=Completed, got %d", got)
+	}
+}
+
+func TestReconcileBatchJob_NoDurationObservationWhenStartTimeMalformed(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "malformed-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, "not-a-date", "status", "startTime")
+
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "malformed-job"), "Succeeded")
+	profile := newUnstructuredProfile("default", "registry.local/base:v2")
+
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "malformed-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	if got := batchJobDurationSampleCount(t, "Completed"); got != 0 {
+		t.Errorf("expected no observation when status.startTime is malformed, got %d", got)
+	}
+}
+
+func TestReconcileBatchJob_ParityMismatchOnlyAtCreation(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "fallback-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "missing-custom-image", "spec", "customImageName")
+	// The VdiBatchJob spec fixes profileName="default" (see
+	// newUnstructuredBatchJob); the referenced VdiCustomImage exists but
+	// has no Built status, so resolveBatchImage falls back to the default
+	// VdiProfile - a parity gap.
+	customImage := newUnstructuredCustomImage("vdi-brice", "missing-custom-image", "brice", "default")
+	profile := newUnstructuredProfile("default", "registry.local/base:v2")
+	client := newBatchTestFakeClient(scheme, batchJob, customImage, profile)
+	ctrl := newTestBatchController(client, t)
+	ctx := context.Background()
+
+	// customImageName is set but no builtImage is resolved (the VdiCustomImage
+	// never reached Built), so resolveBatchImage falls back to a VdiProfile -
+	// a parity gap, observed at VMI creation.
+	if err := ctrl.ReconcileBatchJob(ctx, "vdi-brice", "fallback-job"); err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.EnvParityMismatchTotal.WithLabelValues("batch_base_image_fallback")); got != 1 {
+		t.Fatalf("expected parity mismatch counter=1 after VMI creation, got %v", got)
+	}
+
+	// Subsequent ticks only sync status off the already-created VMI - the
+	// fallback must not be recounted on every reconcile.
+	if err := ctrl.ReconcileBatchJob(ctx, "vdi-brice", "fallback-job"); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.EnvParityMismatchTotal.WithLabelValues("batch_base_image_fallback")); got != 1 {
+		t.Errorf("expected parity mismatch counter to stay at 1 after a subsequent tick, got %v", got)
 	}
 }
 

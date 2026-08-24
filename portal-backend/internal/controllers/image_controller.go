@@ -18,6 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+
+	"kube-vdi/backend/internal/metrics"
 )
 
 var CustomImageGVR = schema.GroupVersionResource{
@@ -323,6 +325,13 @@ func (c *ImageController) ReconcileBuildJob(ctx context.Context, namespace, name
 	if err != nil {
 		return fmt.Errorf("failed to get VdiBuildJob: %w", err)
 	}
+
+	// Snapshot the status seen at the start of this reconcile, before any
+	// of the writes below mutate it - lets the terminal-transition branches
+	// below observe a build duration exactly once, on the tick where the
+	// job actually becomes Completed/Failed, not on every subsequent
+	// reconcile of an already-terminal job.
+	previousStatus, _, _ := unstructured.NestedString(buildJob.Object, "status", "status")
 
 	// Read spec parameters
 	customImageName, _, _ := unstructured.NestedString(buildJob.Object, "spec", "customImageName")
@@ -685,7 +694,11 @@ func (c *ImageController) ReconcileBuildJob(ctx context.Context, namespace, name
 	switch phase {
 	case "Succeeded":
 		slog.Info("Disk build pipeline succeeded", "namespace", namespace, "job", name)
-		elapsed := time.Since(buildJob.GetCreationTimestamp().Time).Round(time.Second).String()
+		buildDuration := time.Since(buildJob.GetCreationTimestamp().Time)
+		elapsed := buildDuration.Round(time.Second).String()
+		if previousStatus != "Completed" {
+			metrics.ObserveImageBuildDuration("Completed", buildDuration.Seconds())
+		}
 		err = c.updateStatus(ctx, namespace, name, "Completed", 100, "Build completed successfully", elapsed)
 		if err != nil {
 			return err
@@ -697,6 +710,9 @@ func (c *ImageController) ReconcileBuildJob(ctx context.Context, namespace, name
 	case "Failed":
 		stage := failedBuildStage(existingPod)
 		slog.Warn("Disk build pipeline failed", "namespace", namespace, "job", name, "stage", stage)
+		if previousStatus != "Failed" {
+			metrics.ObserveImageBuildDuration("Failed", time.Since(buildJob.GetCreationTimestamp().Time).Seconds())
+		}
 		err = c.updateStatus(ctx, namespace, name, "Failed", 100, fmt.Sprintf("Build failed during %s", stage), "")
 		if err != nil {
 			return err
@@ -816,6 +832,15 @@ func (c *ImageController) Start(ctx context.Context) {
 				slog.Error("Failed to list VdiBuildJobs for reconciliation", "error", err)
 				continue
 			}
+
+			inProgress := 0
+			for _, item := range list.Items {
+				status, _, _ := unstructured.NestedString(item.Object, "status", "status")
+				if status != "Completed" && status != "Failed" {
+					inProgress++
+				}
+			}
+			metrics.SetBuildsInProgress(float64(inProgress))
 
 			for _, item := range list.Items {
 				err = c.ReconcileBuildJob(ctx, item.GetNamespace(), item.GetName())
