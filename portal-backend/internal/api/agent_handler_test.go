@@ -1154,3 +1154,48 @@ func TestHandleAgentHeartbeat_MockMode_OrphanedSecretStillErrors(t *testing.T) {
 		t.Fatalf("Expected 500 when neither a session nor a batch job record exists, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+// TestRecordFirstAgentHeartbeat_MockMode_WritesFlatMarkerWithoutClobberingStatus
+// covers the mock-mode path of recordFirstAgentHeartbeat (Chantier 4 review):
+// the mock store is a flat map per session - status is a plain string, never
+// a nested map - so the boot-latency marker must live as its own top-level
+// key. Clobbering sess["status"] with a map breaks the session status in
+// mock mode (VNC → 503 SESSION_NOT_RUNNING).
+func TestRecordFirstAgentHeartbeat_MockMode_WritesFlatMarkerWithoutClobberingStatus(t *testing.T) {
+	ClearMockStore()
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"status":      "Running", // flat string, as the mock store models it
+		"profileName": "golang-dev-standard",
+	}
+	store.mu.Unlock()
+
+	recordFirstAgentHeartbeat(context.Background(), namespace, sessionName)
+
+	store.mu.RLock()
+	sess := store.sessions[namespace+"/"+sessionName]
+	// The flat status string must survive untouched.
+	if status, _ := sess["status"].(string); status != "Running" {
+		store.mu.RUnlock()
+		t.Fatalf("mock session status clobbered: got %#v, want the flat string %q", sess["status"], "Running")
+	}
+	first, _ := sess["firstAgentHeartbeatTime"].(string)
+	if first == "" {
+		store.mu.RUnlock()
+		t.Fatal("expected status.firstAgentHeartbeatTime to be written in mock mode")
+	}
+	store.mu.RUnlock()
+
+	// Second call must be a no-op (idempotence guard). Called without any
+	// lock held: recordFirstAgentHeartbeat takes store.mu.Lock() itself.
+	recordFirstAgentHeartbeat(context.Background(), namespace, sessionName)
+
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if again, _ := store.sessions[namespace+"/"+sessionName]["firstAgentHeartbeatTime"].(string); again != first {
+		t.Errorf("firstAgentHeartbeatTime changed on second call: %q -> %q", first, again)
+	}
+}

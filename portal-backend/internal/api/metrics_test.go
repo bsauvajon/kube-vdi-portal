@@ -34,7 +34,7 @@ func TestMetricsEndpoint_ExposesKPIMetricNames(t *testing.T) {
 	// emits nothing, same caveat as internal/metrics's own contract test.
 	req, _ := http.NewRequest("GET", "/api/v1/health", nil)
 	r.ServeHTTP(httptest.NewRecorder(), req)
-	metrics.ObserveSessionBootLatency(5)
+	metrics.ObserveSessionBootLatency("golang-dev-standard", 5)
 	metrics.ObserveImageBuildDuration("Completed", 60)
 	metrics.ObserveBatchJobDuration("Completed", 60)
 	metrics.AddIdleReclaimedSeconds("cpu", 60)

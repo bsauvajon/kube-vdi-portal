@@ -56,11 +56,15 @@ jobs:
         working-directory: portal-backend
 
       # Chantier 4 / issue #8: dedicated non-regression gate for the KPI SPEC
-      # metric surface (internal/metrics.KPINames) - already covered by the
-      # test run above, but kept as its own explicit step so a metric-name
+      # metric surface (internal/metrics.KPINames) - also covered by the test
+      # run above, but kept as its own explicit step so a metric-name
       # regression surfaces clearly in CI rather than scrolling by in the
-      # full test log.
+      # full test log. if: always() keeps this gate running even when the
+      # main test run fails - otherwise the dedicated step (strictly a subset
+      # of `go test -race ./...`) would be skipped exactly when a regression
+      # is most likely.
       - name: Verify KPI SPEC metric names contract
+        if: always()
         run: go test -run TestExposedMetricNamesContract -count=1 ./internal/metrics/...
         working-directory: portal-backend
 

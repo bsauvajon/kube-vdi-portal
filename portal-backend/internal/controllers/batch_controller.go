@@ -355,6 +355,12 @@ func (c *BatchController) syncBatchJobStatus(ctx context.Context, namespace, nam
 	ipChanged := syncBatchJobIP(ctx, c.DynamicClient, batchJob, namespace, name)
 
 	changed := ipChanged || newStatus != previousStatus
+	// KPI SPEC (D4): capture the terminal result + duration off
+	// status.startTime on the transition into a terminal status only
+	// (skipped when startTime is absent or fails RFC3339 parsing), and
+	// observe it once the status write below has succeeded.
+	var terminalResult string
+	var terminalDuration float64
 	if newStatus != previousStatus {
 		_ = unstructured.SetNestedField(batchJob.Object, newStatus, "status", "status")
 		if uid := string(vmi.GetUID()); uid != "" {
@@ -362,12 +368,10 @@ func (c *BatchController) syncBatchJobStatus(ctx context.Context, namespace, nam
 		}
 		if newStatus == "Completed" || newStatus == "Failed" {
 			_ = unstructured.SetNestedField(batchJob.Object, now.Format(time.RFC3339), "status", "completionTime")
-			// KPI SPEC (D4): observe the job duration off status.startTime
-			// on the transition into a terminal status only - skipped when
-			// startTime is absent or fails RFC3339 parsing.
 			if startTimeStr, found, _ := unstructured.NestedString(batchJob.Object, "status", "startTime"); found && startTimeStr != "" {
 				if startTime, parseErr := time.Parse(time.RFC3339, startTimeStr); parseErr == nil {
-					metrics.ObserveBatchJobDuration(newStatus, now.Sub(startTime).Seconds())
+					terminalResult = newStatus
+					terminalDuration = now.Sub(startTime).Seconds()
 				}
 			}
 			if exitCode != nil {
@@ -381,7 +385,19 @@ func (c *BatchController) syncBatchJobStatus(ctx context.Context, namespace, nam
 	if !changed {
 		return nil
 	}
-	return updateBatchStatus(ctx, c.DynamicClient, namespace, batchJob)
+	if err := updateBatchStatus(ctx, c.DynamicClient, namespace, batchJob); err != nil {
+		return err
+	}
+	// Observe only after the terminal status is durably persisted: a failed
+	// write re-runs this branch next tick and would double-count the same
+	// transition. Note: the two production replicas run this controller
+	// without leader election, so a transition can be observed by both in
+	// the same tick - full dedup needs leader election (tracked as a
+	// follow-up, see docs/observability.md).
+	if terminalResult != "" {
+		metrics.ObserveBatchJobDuration(terminalResult, terminalDuration)
+	}
+	return nil
 }
 
 // batchStatusFromVMI maps a VMI phase to a VdiBatchJob status. A "Succeeded"

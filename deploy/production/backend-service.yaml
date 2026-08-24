@@ -7,7 +7,13 @@ metadata:
     app.kubernetes.io/part-of: kube-vdi
   annotations:
     # Chantier 4 / docs/observability.md: scrape hints for an
-    # annotation-based Prometheus (kubernetes_sd_configs role: service).
+    # annotation-based Prometheus (kubernetes_sd_configs role: endpoints).
+    # Use role: endpoints, NOT role: service: a role: service scrape hits
+    # the ClusterIP, which round-robins across the 2 backend replicas, so
+    # consecutive scrapes land on alternating replicas and the exposed
+    # counters appear non-monotonic (rate() computed over them is wrong).
+    # With role: endpoints the same annotations are read by the standard
+    # job and every replica pod is scraped individually.
     # /metrics is unauthenticated (same posture as /health) - reachability is
     # what's actually restricted, via the allow-prometheus-scrape
     # NetworkPolicy in networkpolicy.yaml.

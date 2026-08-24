@@ -164,48 +164,64 @@ func recordFirstAgentHeartbeat(ctx context.Context, namespace, name string) {
 	now := time.Now().UTC()
 
 	if DynamicClient == nil {
+		// The mock store is a flat map per session - status is a plain
+		// string value, never a nested map - so the marker lives as its
+		// own top-level key, mirroring recordAppliedPolicyHash below.
 		store.mu.Lock()
 		defer store.mu.Unlock()
 		sess, ok := store.sessions[namespace+"/"+name]
 		if !ok {
 			return
 		}
-		status, _ := sess["status"].(map[string]interface{})
-		if status == nil {
-			status = map[string]interface{}{}
-			sess["status"] = status
-		}
-		if existing, _ := status["firstAgentHeartbeatTime"].(string); existing != "" {
+		if existing, _ := sess["firstAgentHeartbeatTime"].(string); existing != "" {
 			return
 		}
-		status["firstAgentHeartbeatTime"] = now.Format(time.RFC3339)
+		sess["firstAgentHeartbeatTime"] = now.Format(time.RFC3339)
 		return
 	}
 
+	// wroteField distinguishes "this call recorded the boot" from "the boot
+	// was already recorded (by a previous call or the other replica)":
+	// RetryOnConflict re-runs the closure on a stale resourceVersion, and
+	// observing inside it would multiply samples per conflict.
+	wroteField := false
+	var profile string
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		session, err := DynamicClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
+		profile, _, _ = unstructured.NestedString(session.Object, "spec", "profileName")
 		existing, _, _ := unstructured.NestedString(session.Object, "status", "firstAgentHeartbeatTime")
 		if existing != "" {
 			return nil
 		}
-
-		if vmi, vmiErr := DynamicClient.Resource(gvr.Vmi).Namespace(namespace).Get(ctx, name, metav1.GetOptions{}); vmiErr == nil {
-			if created := vmi.GetCreationTimestamp(); !created.IsZero() {
-				metrics.ObserveSessionBootLatency(now.Sub(created.Time).Seconds())
-			}
-		}
-
 		if err := unstructured.SetNestedField(session.Object, now.Format(time.RFC3339), "status", "firstAgentHeartbeatTime"); err != nil {
 			return err
 		}
 		_, err = DynamicClient.Resource(gvr.Session).Namespace(namespace).UpdateStatus(ctx, session, metav1.UpdateOptions{})
+		if err == nil {
+			wroteField = true
+		}
 		return err
 	})
 	if err != nil {
 		slog.Warn("Failed to record first agent heartbeat (boot latency KPI)", "namespace", namespace, "name", name, "error", err)
+		return
+	}
+	if !wroteField {
+		// Already recorded - a duplicate write would have conflicted, and
+		// re-observing here would double-count the same boot.
+		return
+	}
+
+	// Observe only after the status write succeeded. The VMI's creation
+	// timestamp is read in a fresh Get: it is outside the retried closure,
+	// so a conflict retry can never re-observe the latency.
+	if vmi, vmiErr := DynamicClient.Resource(gvr.Vmi).Namespace(namespace).Get(ctx, name, metav1.GetOptions{}); vmiErr == nil {
+		if created := vmi.GetCreationTimestamp(); !created.IsZero() {
+			metrics.ObserveSessionBootLatency(profile, now.Sub(created.Time).Seconds())
+		}
 	}
 }
 

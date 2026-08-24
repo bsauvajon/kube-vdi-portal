@@ -115,6 +115,19 @@ spec:
 # auth (same posture as /health, see backend-service.yaml's prometheus.io/*
 # annotations) - reachability is what's restricted here, to the monitoring
 # namespace only, on the same port as the rest of the API.
+#
+# LIMITATION (L4): a NetworkPolicy filters by pod/namespace/port, not by
+# path - this rule therefore opens the whole backend API surface to the
+# monitoring namespace, including the unauthenticated
+# /internal/agent/binary download route, not just /metrics. The monitoring
+# namespace is a trusted-infra trust boundary; do not place untrusted
+# workloads there. A path-scoped alternative (dedicated metrics listener on
+# a separate port) is a possible follow-up.
+#
+# The "monitoring" namespace name is hardcoded: keep it in sync with the
+# actual Prometheus deployment, and add an "absent scrape" alert in
+# Prometheus (up{job="portal-backend"} == 0) so a misconfigured namespace
+# selector fails loudly instead of silently dropping the KPI series.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

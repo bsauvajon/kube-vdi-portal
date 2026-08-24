@@ -611,6 +611,11 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 
 	vncPort := 6901
 
+	// Snapshot the persisted status before recomputing it below, so the
+	// start-transition signal (vdi_session_starts_total) can be observed
+	// exactly once per boot, after the status write succeeds.
+	previousStatus, _, _ := unstructured.NestedString(session.Object, "status", "status")
+
 	// Sync status back to VdiSession
 	statusStr := v1alpha1.VdiSessionStatusStopped
 	if running {
@@ -634,10 +639,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	err = unstructured.SetNestedField(session.Object, statusStr, "status", "status")
 	if err != nil {
 		return fmt.Errorf("failed to set VdiSession status: %w", err)
-	}
-
-	if !previousFallbackActive && fallbackActive {
-		metrics.IncEnvParityMismatch("session_image_pull_fallback")
 	}
 
 	if err = unstructured.SetNestedField(session.Object, fallbackActive, "status", "imagePullFallbackActive"); err != nil {
@@ -666,16 +667,22 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 			unstructured.RemoveNestedField(session.Object, "status", "ip") // Finding 14
 		}
 		// Restart: drop the previous auto-stop reason so it doesn't linger
-		// against a session that's running again.
+		// against a session that's running again. The sweeper's own
+		// stopReason marker (set when it auto-stops the session) must
+		// instead survive the whole stopped period so its accrual loop
+		// (vdi_idle_reclaimed_seconds_total) can keep crediting freed
+		// capacity - see sweeper_controller.go's accrueIdleReclaim.
 		unstructured.RemoveNestedField(session.Object, "status", "stopReason")
 	} else {
 		// Conserve vncToken as per Option 1 to avoid mismatch on next start
 		unstructured.RemoveNestedField(session.Object, "status", "vncPort")
 		unstructured.RemoveNestedField(session.Object, "status", "ip")
-		// Stop: drop the boot-latency marker and stop reason so the next
-		// start is remeasured from a clean state (KPI boot latency).
+		// Stop: drop only the boot-latency marker so the next start is
+		// remeasured from a clean state (KPI boot latency). status.stopReason
+		// is deliberately kept: the sweeper sets it on its inactivity
+		// auto-stop, and clearing it here (≤ 5 s later) would cancel the
+		// marker before the accrual loop ever reads it.
 		unstructured.RemoveNestedField(session.Object, "status", "firstAgentHeartbeatTime")
-		unstructured.RemoveNestedField(session.Object, "status", "stopReason")
 	}
 
 	if annotationsChanged {
@@ -688,6 +695,16 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	_, err = c.DynamicClient.Resource(gvr.Session).Namespace(namespace).UpdateStatus(ctx, session, metav1.UpdateOptions{})
 	if err != nil {
 		return fmt.Errorf("failed to update VdiSession status: %w", err)
+	}
+
+	// Observe the parity and start signals only after the status write above
+	// succeeded: on a failed write the next reconcile re-runs the transition,
+	// and incrementing before the write would recount it on every 5s tick.
+	if !previousFallbackActive && fallbackActive {
+		metrics.IncEnvParityMismatch("session_image_pull_fallback")
+	}
+	if statusStr == v1alpha1.VdiSessionStatusRunning && previousStatus != v1alpha1.VdiSessionStatusRunning {
+		metrics.IncSessionStarts()
 	}
 
 	return nil

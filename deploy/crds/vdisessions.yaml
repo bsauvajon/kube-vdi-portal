@@ -84,6 +84,14 @@ spec:
                   type: string
                 policySyncedAt:
                   type: string
+                # Chantier 4 (KPI boot latency + idle reclaim): these two
+                # fields back the metric guards - firstAgentHeartbeatTime
+                # makes the boot-latency observation idempotent, stopReason
+                # ("inactivity") drives the idle-reclaim accrual window. If
+                # the backend is deployed BEFORE these CRDs are applied, the
+                # API server prunes both fields from status and the guards
+                # fail open (boot latency observed on every heartbeat).
+                # Always apply deploy/crds/ BEFORE the backend rollout.
                 firstAgentHeartbeatTime:
                   type: string
                 stopReason:

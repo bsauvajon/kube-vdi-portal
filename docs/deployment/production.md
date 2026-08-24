@@ -148,6 +148,40 @@ qui rend `deploy/production/` avec `kustomize` puis valide le schéma de la sort
 avec `kubeconform`. Voir la section « Required status checks » du README pour la
 configuration de protection de branche qui rend ce check bloquant.
 
+## Observabilité NFS (contre-signal SPEC)
+
+Le contre-signal SPEC « saturation NFS ≤ 80 % de la capacité réseau sous
+pic » n'est pas mesuré par le backend applicatif (décision D4 de l'issue #8,
+voir `docs/observability.md`) : il se mesure au niveau infrastructure, sur le
+nœud qui porte le serveur NFS, via `node_exporter` (collecte `node_network_*`
+de l'interface NFS et `node_filesystem_*` du stockage) agrégé par
+`kube-prometheus`.
+
+Règle d'alerte recommandée (PromQL, seuil 80 % du débit réseau NFS) :
+
+```yaml
+# PrometheusRule (kube-prometheus), exemple : interface eth0 côté serveur NFS
+groups:
+  - name: nfs-saturation
+    rules:
+      - alert: NFSBandwidthSaturationHigh
+        expr: >
+          rate(node_network_receive_bytes_total{job="node-exporter", instance=~".*nfs.*"}[5m])
+          / (node_network_speed_bytes{job="node-exporter", instance=~".*nfs.*"} * 1000)
+          > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Saturation NFS > 80 % ({{ $value | humanizePercentage }})"
+```
+
+> [!NOTE]
+> Ajustez le sélecteur `instance` à votre topologie réelle (nœud NFS dédié,
+> interface, capacité nominale). En l'absence d'un `node_exporter` déployé,
+> le seuil n'est pas évalué : ajoutez aussi une alerte
+> `up{job="node-exporter"} == 0` pour ne pas perdre ce signal silencieusement.
+
 ## Prérequis KubeVirt
 
 KubeVirt est une infrastructure à portée cluster (DaemonSet privilégié

@@ -91,8 +91,10 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 		}
 	}
 
-	// accrue is false on the very first tick (no prior sample to diff
-	// against) and whenever the clamped delta would be meaningless.
+	// accrue is false on the very first tick only: there is no prior sample
+	// to diff against. The delta itself is clamped to maxReclaimAccrualDelta
+	// so a stalled sweeper (e.g. across a backend restart) doesn't
+	// over-credit the recovered capacity once it resumes.
 	delta := now.Sub(c.lastReclaimSample)
 	accrue := !c.lastReclaimSample.IsZero()
 	if delta > maxReclaimAccrualDelta {
@@ -101,11 +103,20 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 	c.lastReclaimSample = now
 
 	activeSessions := 0
+	provisionedCPU := 0.0
+	provisionedGPU := 0.0
 	for i := range list.Items {
 		item := &list.Items[i]
 
 		if status, _, _ := unstructured.NestedString(item.Object, "status", "status"); status == v1alpha1.VdiSessionStatusRunning {
 			activeSessions++
+			cpuStr, _, _ := unstructured.NestedString(item.Object, "spec", "resources", "cpu")
+			provisionedCPU += float64(parseCpuCores(cpuStr))
+			if gpuStr, _, _ := unstructured.NestedString(item.Object, "spec", "resources", "gpu"); gpuStr != "" {
+				if gpuCores, err := strconv.Atoi(strings.TrimSpace(gpuStr)); err == nil && gpuCores > 0 {
+					provisionedGPU += float64(gpuCores)
+				}
+			}
 		}
 		if accrue {
 			accrueIdleReclaim(item, now, delta)
@@ -114,8 +125,24 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 		c.reconcileOne(ctx, item, runningBatchNS, now)
 	}
 
+	// Queued/running batch jobs also hold provisioned capacity.
+	for _, bj := range batchList.Items {
+		s, _, _ := unstructured.NestedString(bj.Object, "status", "status")
+		if s == "" || s == "Pending" || s == "Running" {
+			cpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "cpu")
+			provisionedCPU += float64(parseCpuCores(cpuStr))
+			if gpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "gpu"); gpuStr != "" {
+				if gpuCores, err := strconv.Atoi(strings.TrimSpace(gpuStr)); err == nil && gpuCores > 0 {
+					provisionedGPU += float64(gpuCores)
+				}
+			}
+		}
+	}
+
 	metrics.SetActiveSessions(float64(activeSessions))
 	metrics.SetPendingBatchJobs(float64(pendingBatchJobs))
+	metrics.SetProvisionedCPUCores(provisionedCPU)
+	metrics.SetProvisionedGPUCores(provisionedGPU)
 }
 
 // accrueIdleReclaim credits delta's worth of CPU/GPU-seconds to the
@@ -273,6 +300,11 @@ func (c *SweepingController) stopSession(ctx context.Context, ns, name string) {
 	}
 	slog.Info("Sweeper: idle session stopped", "session", name)
 
+	// The auto-stop itself is now durable (spec.running=false persisted), so
+	// count it here: a failure below to record status.stopReason must not
+	// lose the auto-stop signal for a session that really was stopped.
+	metrics.IncSessionAutoStop("inactivity")
+
 	// Step 2: clear status warning fields and record the auto-stop reason
 	// (fresh Get for updated resourceVersion)
 	fresh, err := c.DynamicClient.Resource(gvr.Session).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
@@ -290,7 +322,6 @@ func (c *SweepingController) stopSession(ctx context.Context, ns, name string) {
 		slog.Error("Sweeper: failed to record auto-stop status", "session", name, "error", err)
 		return
 	}
-	metrics.IncSessionAutoStop("inactivity")
 }
 
 func effectiveInactivityTimeout(minutes int64) time.Duration {

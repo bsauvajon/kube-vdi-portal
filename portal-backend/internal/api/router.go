@@ -1,12 +1,15 @@
 package api
 
 import (
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/proxy"
@@ -41,24 +44,78 @@ func CrossClusterModeEnabled() bool {
 	return os.Getenv("CROSS_CLUSTER_MODE") == "true"
 }
 
+// metricsSkipKey marks routes whose response is not an HTTP request in the
+// usual sense: hijacked WebSocket (VNC) and SSE (build/batch job logs)
+// handlers only return when the connection closes, so their durations are
+// minutes-to-hours long and would saturate the histogram's DefBuckets (max
+// 10s) - see the review of the Chantier 4 PR.
+const metricsSkipKey = "metrics.skip"
+
+// skipMetrics flags a route so metricsMiddleware does not record it.
+func skipMetrics() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Set(metricsSkipKey, true)
+		c.Next()
+	}
+}
+
 // metricsMiddleware records vdi_http_requests_total/vdi_http_request_duration_seconds
 // for every request. It uses c.FullPath() (the matched route *template*, e.g.
 // "/api/v1/vdi-sessions/:id"), never the raw request path — the raw path
 // carries unbounded-cardinality session/user IDs that would blow up
 // Prometheus's label cardinality. c.FullPath() is empty until Gin resolves a
 // route, which also covers the true-404 case, so both map to "unmatched".
+//
+// The post-Next() block runs in a defer so a handler panic - recovered by
+// gin.Recovery(), which is registered AFTER this middleware and therefore
+// sets the 500 status before this defer reads it - still gets counted.
+// Without the defer, the block after c.Next() never runs on a panic and the
+// request vanishes from vdi_http_requests_total.
 func metricsMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()
 
-		route := c.FullPath()
-		if route == "" {
-			route = "unmatched"
-		}
-		code := strconv.Itoa(c.Writer.Status())
-		metrics.ObserveHTTPRequest(c.Request.Method, route, code, time.Since(start).Seconds())
+		defer func() {
+			route := c.FullPath()
+			if route == "" {
+				route = "unmatched"
+			}
+			// Self-scrape exclusion: the middleware would otherwise count
+			// every /metrics scrape in vdi_http_requests_total, inflating it
+			// by one series every scrape interval.
+			if route == "/metrics" {
+				return
+			}
+			// Hijacked/streaming routes (see skipMetrics) are excluded.
+			if c.GetBool(metricsSkipKey) {
+				return
+			}
+			code := strconv.Itoa(c.Writer.Status())
+			metrics.ObserveHTTPRequest(c.Request.Method, route, code, time.Since(start).Seconds())
+		}()
 	}
+}
+
+// metricsHandlerCache memoizes the promhttp handler: HandlerFor rebuilds the
+// (small) handler chain on every call, and a scrape every 15s does not need
+// a fresh allocation each time. The registry pointer is versioned so that
+// metrics.Reset() in tests - which replaces the Registry var - is always
+// reflected by the next request.
+var metricsHandlerCache struct {
+	sync.Mutex
+	registry *prometheus.Registry
+	handler  http.Handler
+}
+
+func metricsHandler() http.Handler {
+	metricsHandlerCache.Lock()
+	defer metricsHandlerCache.Unlock()
+	if metricsHandlerCache.handler == nil || metricsHandlerCache.registry != metrics.Registry {
+		metricsHandlerCache.registry = metrics.Registry
+		metricsHandlerCache.handler = promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{})
+	}
+	return metricsHandlerCache.handler
 }
 
 // SetupRouter initializes and configures the Gin routing engine.
@@ -83,9 +140,15 @@ func SetupRouter() *gin.Engine {
 	// Snapshotted here, like allowedOrigins: tests that change the operator
 	// allowlists must rebuild the router for the change to take effect.
 	operatorCfg := security.NewOperatorConfigFromEnv()
-	r := gin.Default()
-
+	// gin.New() + explicit middleware order instead of gin.Default():
+	// metricsMiddleware must run OUTSIDE gin.Recovery so that on a handler
+	// panic Recovery sets the 500 status BEFORE the middleware's deferred
+	// post-Next() block reads it - otherwise panicked requests would be
+	// counted as 200 (or not at all).
+	r := gin.New()
 	r.Use(metricsMiddleware())
+	r.Use(gin.Logger())
+	r.Use(gin.Recovery())
 
 	// CORS Middleware
 	r.Use(func(c *gin.Context) {
@@ -121,11 +184,10 @@ func SetupRouter() *gin.Engine {
 	// deploy/production/networkpolicy.yaml's allow-prometheus-scrape rule —
 	// and docs/observability.md documents this posture.
 	//
-	// metrics.Registry is read fresh on every request (not captured once at
-	// SetupRouter time) so that metrics.Reset() in tests — which replaces the
-	// Registry var — is always reflected immediately.
+	// The handler is memoized (metricsHandler) and rebuilt only when
+	// metrics.Reset() swaps the Registry in tests.
 	r.GET("/metrics", func(c *gin.Context) {
-		promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{}).ServeHTTP(c.Writer, c.Request)
+		metricsHandler().ServeHTTP(c.Writer, c.Request)
 	})
 
 	// VDI Group
@@ -159,9 +221,12 @@ func SetupRouter() *gin.Engine {
 			v1.GET("/internal/tunnel/connect", proxy.HandleTunnelConnect)
 		}
 
-		// Stream-authenticated routes (uses dedicated StreamAuthMiddleware)
-		v1.GET("/custom-images/:id/logs", TokenVerifier.StreamAuthMiddleware(), StreamBuildLogs)
-		v1.GET("/batch-jobs/:id/logs", TokenVerifier.StreamAuthMiddleware(), StreamBatchJobLogs)
+		// Stream-authenticated routes (uses dedicated StreamAuthMiddleware).
+		// Both log streams are SSE: the handler returns only when the client
+		// disconnects, so they are excluded from HTTP duration metrics
+		// (skipMetrics) to keep the histogram's DefBuckets meaningful.
+		v1.GET("/custom-images/:id/logs", skipMetrics(), TokenVerifier.StreamAuthMiddleware(), StreamBuildLogs)
+		v1.GET("/batch-jobs/:id/logs", skipMetrics(), TokenVerifier.StreamAuthMiddleware(), StreamBatchJobLogs)
 
 		// OIDC-protected user routes
 		secured := v1.Group("")
@@ -184,8 +249,8 @@ func SetupRouter() *gin.Engine {
 			secured.GET("/custom-images", GetCustomImages)
 			secured.DELETE("/custom-images/:id", DeleteCustomImage)
 			secured.POST("/custom-images/:id/log-token", GenerateBuildLogToken)
-			secured.GET("/vdi-sessions/:id/vnc", proxy.HijackVncConnection)
-			secured.GET("/vdi-sessions/:id/vnc/*any", proxy.HijackVncConnection)
+			secured.GET("/vdi-sessions/:id/vnc", skipMetrics(), proxy.HijackVncConnection)
+			secured.GET("/vdi-sessions/:id/vnc/*any", skipMetrics(), proxy.HijackVncConnection)
 			secured.GET("/nfs-quota", GetNfsQuota)
 			secured.POST("/user-secrets", CreateUserSecret)
 			secured.GET("/user-secrets", GetUserSecrets)

@@ -1273,7 +1273,7 @@ func TestReconcileSession_FallbackTransitionIncrementsParityOnce(t *testing.T) {
 	}
 }
 
-func TestReconcileSession_StopClearsBootLatencyAndStopReason(t *testing.T) {
+func TestReconcileSession_StopClearsBootLatencyButKeepsStopReason(t *testing.T) {
 	scheme := runtime.NewScheme()
 
 	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
@@ -1314,8 +1314,77 @@ func TestReconcileSession_StopClearsBootLatencyAndStopReason(t *testing.T) {
 	if _, found, _ := unstructured.NestedString(updated.Object, "status", "firstAgentHeartbeatTime"); found {
 		t.Error("expected status.firstAgentHeartbeatTime to be removed after stop")
 	}
-	if _, found, _ := unstructured.NestedString(updated.Object, "status", "stopReason"); found {
-		t.Error("expected status.stopReason to be removed after stop")
+	// stopReason must SURVIVE the stop: the sweeper sets it on its
+	// inactivity auto-stop, and the session controller clearing it ≤ 5 s
+	// later would cancel the marker before the accrual loop
+	// (vdi_idle_reclaimed_seconds_total) ever reads it. It is only purged
+	// on the next start.
+	reason, found, _ := unstructured.NestedString(updated.Object, "status", "stopReason")
+	if !found || reason != "inactivity" {
+		t.Errorf("expected status.stopReason=\"inactivity\" to survive the stop, got found=%v reason=%q", found, reason)
+	}
+}
+
+// TestReconcileSession_SweeperStopReasonSurvivesReconcile is the integration
+// test sweeper → session controller (Chantier 4 review): after
+// SweepingController.stopSession sets spec.running=false and
+// status.stopReason="inactivity", ReconcileSession must not clear the marker
+// while the session stays stopped - otherwise vdi_idle_reclaimed_seconds_total
+// never accrues (accrueIdleReclaim reads status.stopReason).
+func TestReconcileSession_SweeperStopReasonSurvivesReconcile(t *testing.T) {
+	scheme := runtime.NewScheme()
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, true, "spec", "running")
+
+	profile := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata": map[string]interface{}{
+				"name": "golang-dev-standard",
+			},
+			"spec": map[string]interface{}{
+				"image": "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"defaultResources": map[string]interface{}{
+					"cpu": "4",
+					"ram": "16Gi",
+				},
+			},
+		},
+	}
+
+	client := newTestFakeClient(scheme, sess, profile)
+	ctx := context.Background()
+
+	// Phase 1: the sweeper auto-stops the idle session.
+	sweeper := NewSweepingController(client)
+	sweeper.stopSession(ctx, "vdi-brice", "session-test")
+
+	afterStop, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get session after sweeper stop: %v", err)
+	}
+	if reason, _, _ := unstructured.NestedString(afterStop.Object, "status", "stopReason"); reason != "inactivity" {
+		t.Fatalf("sweeper did not record stopReason=\"inactivity\" (got %q) - test setup broken", reason)
+	}
+
+	// Phase 2: the session controller reconciles the now-stopped session.
+	nfsDir := t.TempDir()
+	controller := NewSessionController(client, nfsDir, "192.168.122.24")
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession failed: %v", err)
+	}
+
+	updated, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get session after reconcile: %v", err)
+	}
+	reason, found, _ := unstructured.NestedString(updated.Object, "status", "stopReason")
+	if !found || reason != "inactivity" {
+		t.Errorf("expected status.stopReason=\"inactivity\" to survive ReconcileSession, got found=%v reason=%q", found, reason)
+	}
+	if _, found, _ := unstructured.NestedString(updated.Object, "status", "firstAgentHeartbeatTime"); found {
+		t.Error("expected status.firstAgentHeartbeatTime to be removed on stop (clean re-measure next start)")
 	}
 }
 

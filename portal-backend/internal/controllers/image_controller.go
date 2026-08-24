@@ -696,12 +696,17 @@ func (c *ImageController) ReconcileBuildJob(ctx context.Context, namespace, name
 		slog.Info("Disk build pipeline succeeded", "namespace", namespace, "job", name)
 		buildDuration := time.Since(buildJob.GetCreationTimestamp().Time)
 		elapsed := buildDuration.Round(time.Second).String()
-		if previousStatus != "Completed" {
-			metrics.ObserveImageBuildDuration("Completed", buildDuration.Seconds())
-		}
 		err = c.updateStatus(ctx, namespace, name, "Completed", 100, "Build completed successfully", elapsed)
 		if err != nil {
 			return err
+		}
+		// Observe only after the terminal status write succeeded: a failed
+		// write re-runs this branch next tick and would double-count. (The
+		// two production replicas run this controller without leader
+		// election, so both can observe the same transition in one tick -
+		// see the note in batch_controller.go's ReconcileBatchJob.)
+		if previousStatus != "Completed" {
+			metrics.ObserveImageBuildDuration("Completed", buildDuration.Seconds())
 		}
 		// builtImage is now a containerDisk artifact ref (qcow2/raw packaged via
 		// FROM scratch + COPY, AD-3), not an OCI app image; CustomImageStatus.
@@ -710,12 +715,12 @@ func (c *ImageController) ReconcileBuildJob(ctx context.Context, namespace, name
 	case "Failed":
 		stage := failedBuildStage(existingPod)
 		slog.Warn("Disk build pipeline failed", "namespace", namespace, "job", name, "stage", stage)
-		if previousStatus != "Failed" {
-			metrics.ObserveImageBuildDuration("Failed", time.Since(buildJob.GetCreationTimestamp().Time).Seconds())
-		}
 		err = c.updateStatus(ctx, namespace, name, "Failed", 100, fmt.Sprintf("Build failed during %s", stage), "")
 		if err != nil {
 			return err
+		}
+		if previousStatus != "Failed" {
+			metrics.ObserveImageBuildDuration("Failed", time.Since(buildJob.GetCreationTimestamp().Time).Seconds())
 		}
 		return c.updateCustomImageStatus(ctx, namespace, customImageName, customImage, "Failed", "", "")
 	case "Running":
