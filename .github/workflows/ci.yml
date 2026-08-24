@@ -68,6 +68,19 @@ jobs:
         run: go build -o bin/server cmd/server/main.go
         working-directory: portal-backend
 
+      # AD-1: the batch execution unit is a headless VirtualMachineInstance,
+      # never a batch/v1 Job. This grep is the only automated guard on that
+      # SPEC constraint.
+      - name: Assert the batch controller creates no batch/v1 Job
+        run: |
+          if grep -nE '"batch/v1"|Resource:[[:space:]]*"jobs"' \
+              internal/controllers/batch_controller.go; then
+            echo "::error::batch_controller.go creates a batch/v1 Job (AD-1 violation)."
+            exit 1
+          fi
+          echo "OK: no batch/v1 reference in batch_controller.go"
+        working-directory: portal-backend
+
   frontend-lint-build:
     name: Frontend Lint & Build
     runs-on: ubuntu-latest

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
 
+	"kube-vdi/backend/internal/controllers"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -23,8 +24,9 @@ import (
 func newAgentFakeClient(objects ...runtime.Object) (*fake.FakeDynamicClient, func()) {
 	scheme := runtime.NewScheme()
 	gvrToListKind := map[schema.GroupVersionResource]string{
-		gvr.Session: "VdiSessionList",
-		ProfileGVR:  "VdiProfileList",
+		gvr.Session:             "VdiSessionList",
+		ProfileGVR:              "VdiProfileList",
+		controllers.BatchJobGVR: "VdiBatchJobList",
 		schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}: "SecretList",
 	}
 	client := fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objects...)
@@ -84,6 +86,22 @@ func agentProfileObject(name string, clipboardEnabled *bool) *unstructured.Unstr
 				"name": name,
 			},
 			"spec": spec,
+		},
+	}
+}
+
+func agentBatchJobObject(namespace, name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiBatchJob",
+			"metadata": map[string]interface{}{
+				"name":      name,
+				"namespace": namespace,
+			},
+			"spec": map[string]interface{}{
+				"command": "echo hi",
+			},
 		},
 	}
 }
@@ -996,5 +1014,143 @@ func TestHandleAgentHeartbeat_LiveMode_MissingProfileDefaultsEnabled(t *testing.
 	data := resp["data"].(map[string]interface{})
 	if data["clipboardEnabled"] != true {
 		t.Errorf("clipboardEnabled = %v, want true (default when profile not found)", data["clipboardEnabled"])
+	}
+}
+
+// --- HandleAgentHeartbeat: headless batch VMIs (no VdiSession to poll) ---
+
+func TestHandleAgentHeartbeat_LiveMode_BatchJobDefaultsInsteadOf500(t *testing.T) {
+	namespace := "vdi-live123"
+	jobName := "train-job"
+
+	_, restore := newAgentFakeClient(
+		agentBatchJobObject(namespace, jobName),
+		agentSecretObject(namespace, jobName, "batch-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, jobName, "batch-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for a headless batch VMI's heartbeat, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true (default policy, no VdiSession to override it)", data["clipboardEnabled"])
+	}
+	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
+		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["resolution"] != defaultKasmResolution {
+		t.Errorf("expected resolution %q, got %v", defaultKasmResolution, data["resolution"])
+	}
+	if w.Header().Get("X-Agent-Token") == "" {
+		t.Errorf("expected rotated token in X-Agent-Token response header")
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_BatchJobDefaultsInsteadOf500(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	jobName := "train-job"
+
+	store.mu.Lock()
+	store.batchJobs[namespace+"/"+jobName] = map[string]interface{}{
+		"id":      jobName,
+		"command": "echo hi",
+	}
+	store.agentSecrets[namespace+"/"+jobName] = "batch-secret-value"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, jobName, "batch-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for a headless batch VMI's heartbeat, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true (default policy, no session record to override it)", data["clipboardEnabled"])
+	}
+	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
+		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["resolution"] != defaultKasmResolution {
+		t.Errorf("expected resolution %q, got %v", defaultKasmResolution, data["resolution"])
+	}
+}
+
+// A secret can outlive its VdiSession/VdiBatchJob owner (e.g. mid-deletion
+// race). Neither record existing must still surface as a failure rather than
+// silently defaulting - isBatchJob is only meant to rescue the batch case.
+func TestHandleAgentHeartbeat_LiveMode_OrphanedSecretStillErrors(t *testing.T) {
+	namespace := "vdi-live123"
+	name := "orphaned"
+
+	_, restore := newAgentFakeClient(
+		agentSecretObject(namespace, name, "orphan-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, name, "orphan-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("Expected 500 when neither a VdiSession nor a VdiBatchJob exists, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_OrphanedSecretStillErrors(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	name := "orphaned"
+	store.mu.Lock()
+	store.agentSecrets[namespace+"/"+name] = "orphan-secret-value"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, name, "orphan-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("Expected 500 when neither a session nor a batch job record exists, got %d: %s", w.Code, w.Body.String())
 	}
 }

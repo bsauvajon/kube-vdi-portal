@@ -212,22 +212,34 @@ type VdiSessionList struct {
 // ==========================================
 
 type VdiBatchJobSpec struct {
-	User            string             `json:"user"`
+	User string `json:"user"`
+	// Username is the sanitized, filesystem-safe name (Claims.Username()) used
+	// for the NFS home export path. spec.user is the opaque OIDC sub claim and
+	// is never usable as a path segment - same split as VdiSessionSpec.
+	Username        string             `json:"username,omitempty"`
 	DisplayName     string             `json:"displayName"`
 	CustomImageName string             `json:"customImageName"`
-	Command         string             `json:"command"`
-	Resources       ResourceAllocation `json:"resources"`
-	PosixUID        *int64             `json:"posixUid,omitempty"`
-	PosixGID        *int64             `json:"posixGid,omitempty"`
+	// ProfileName selects the base VdiProfile whose spec.image boots when no
+	// custom image is set (AD-3: the batch VMI boots the same disk artifact as
+	// the interactive session).
+	ProfileName string             `json:"profileName,omitempty"`
+	Command     string             `json:"command"`
+	Resources   ResourceAllocation `json:"resources"`
+	PosixUID    *int64             `json:"posixUid,omitempty"`
+	PosixGID    *int64             `json:"posixGid,omitempty"`
 }
 
 type BatchJobStatus struct {
 	Status         string `json:"status"` // "Pending" | "Running" | "Completed" | "Failed"
-	ExecutionID    string `json:"executionId,omitempty"`
+	ExecutionID    string `json:"executionId,omitempty"` // VMI UID
 	IP             string `json:"ip,omitempty"`
 	StartTime      string `json:"startTime,omitempty"`
 	CompletionTime string `json:"completionTime,omitempty"`
 	LogSummary     string `json:"logSummary,omitempty"`
+	// ExitCode is the batch command's exit status, read back from the guest's
+	// sentinel file in the NFS home (the guest is the only party that knows it;
+	// a VMI phase only reports whether the domain shut down cleanly).
+	ExitCode *int64 `json:"exitCode,omitempty"`
 }
 
 type VdiBatchJob struct {
