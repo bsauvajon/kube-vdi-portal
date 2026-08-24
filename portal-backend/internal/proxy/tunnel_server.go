@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -267,6 +269,21 @@ func DialSession(sessionId, targetIP string, targetPort int64) (io.ReadWriteClos
 		unregisterStream(sessionId)
 		return nil, errors.New("tunnel: timed out waiting for DIAL_RESP")
 	}
+}
+
+// DialBatchLog reaches a headless batch VMI's passive log listener
+// (internal/agent/logstream) the same way the VNC path reaches KasmVNC
+// (websocket_hijack.go): straight through the pod network in same-cluster
+// mode, through the DIAL_REQ tunnel when the workload cluster is remote.
+// Without this, dialing unconditionally through DialSession fails with
+// ErrNoAgentConnected in the common same-cluster deployment (no
+// kube-vdi-workload-agent ever connects), which would make batch job logs
+// unreachable in k3d/k3s local dev.
+func DialBatchLog(sessionId, targetIP string, targetPort int64) (io.ReadWriteCloser, error) {
+	if getCrossClusterMode() {
+		return DialSession(sessionId, targetIP, targetPort)
+	}
+	return net.DialTimeout("tcp", net.JoinHostPort(targetIP, strconv.FormatInt(targetPort, 10)), dialResponseTimeout)
 }
 
 // HandleTunnelToken issues a fresh short-lived credential for the

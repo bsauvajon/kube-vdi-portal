@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -398,7 +397,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 			gpu = gVal
 		}
 	}
-	cpuCores := parseCpuCores(cpu)
 
 	// Determine running state
 	running := true
@@ -563,108 +561,24 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 
 		// Start: create VMI if it doesn't exist
 		if vmiGetErr != nil && apierrors.IsNotFound(vmiGetErr) {
-			limits := map[string]interface{}{
-				"cpu":    cpu,
-				"memory": ram,
-			}
-			requests := map[string]interface{}{
-				"cpu":    cpu,
-				"memory": ram,
-			}
-			var gpus []interface{}
-			if gpu != "" {
-				limits["nvidia.com/gpu"] = gpu
-				requests["nvidia.com/gpu"] = gpu
-				gpus = []interface{}{
-					map[string]interface{}{
-						"name":       "gpu1",
-						"deviceName": "nvidia.com/gpu",
-					},
-				}
-			}
-
-			devices := map[string]interface{}{
-				"disks": []interface{}{
-					map[string]interface{}{
-						"name": "containerdisk",
-						"disk": map[string]interface{}{"bus": "virtio"},
-					},
-					map[string]interface{}{
-						"name": "cloudinitdisk",
-						"disk": map[string]interface{}{"bus": "virtio"},
-					},
+			vmi := buildVMI(vmiOptions{
+				Name: name, Namespace: namespace, Image: targetImage,
+				CPU: cpu, RAM: ram, GPU: gpu,
+				Labels: map[string]string{
+					"vdi.corp.internal/session": name,
+					// userObj (sub) is an opaque, provider-specific
+					// identifier - a Keycloak UUID with dashes is fine, but
+					// Dex's base64 blob can contain '+'/'/'/'=' and would
+					// fail Kubernetes label-value syntax. username is
+					// already sanitized to a safe subset.
+					"vdi.corp.internal/user": username,
 				},
-			}
-			if gpu != "" {
-				devices["gpus"] = gpus
-			}
-
-			vmi := &unstructured.Unstructured{
-				Object: map[string]interface{}{
-					"apiVersion": "kubevirt.io/v1",
-					"kind":       "VirtualMachineInstance",
-					"metadata": map[string]interface{}{
-						"name":      name,
-						"namespace": namespace,
-						"labels": map[string]interface{}{
-							"vdi.corp.internal/session": name,
-							// userObj (sub) is an opaque, provider-specific
-							// identifier - a Keycloak UUID with dashes is fine,
-							// but Dex's base64 blob can contain '+'/'/'/'='
-							// and would fail Kubernetes label-value syntax.
-							// username is already sanitized to a safe subset.
-							"vdi.corp.internal/user": username,
-						},
-						"annotations": map[string]interface{}{
-							"vdi.corp.internal/attempted-custom-image": customImageName,
-						},
-						"ownerReferences": []interface{}{
-							map[string]interface{}{
-								"apiVersion":         ownerRef.APIVersion,
-								"kind":               ownerRef.Kind,
-								"name":               ownerRef.Name,
-								"uid":                string(ownerRef.UID),
-								"controller":         *ownerRef.Controller,
-								"blockOwnerDeletion": *ownerRef.BlockOwnerDeletion,
-							},
-						},
-					},
-					"spec": map[string]interface{}{
-						"domain": map[string]interface{}{
-							"cpu": map[string]interface{}{
-								"cores": int64(cpuCores),
-							},
-							"resources": map[string]interface{}{
-								"requests": requests,
-								"limits":   limits,
-							},
-							"devices": devices,
-						},
-						"volumes": []interface{}{
-							map[string]interface{}{
-								"name": "containerdisk",
-								"containerDisk": map[string]interface{}{
-									"image": targetImage,
-								},
-							},
-							map[string]interface{}{
-								"name": "cloudinitdisk",
-								"cloudInitNoCloud": map[string]interface{}{
-									// "secretRef" is the wire name of KubeVirt's
-									// UserDataSecretRef field - the Go field name
-									// is not the JSON key, and an unknown key here
-									// is silently pruned, leaving the webhook to
-									// reject the volume for having no userdata
-									// source at all.
-									"secretRef": map[string]interface{}{
-										"name": cloudInitSecretName,
-									},
-								},
-							},
-						},
-					},
+				Annotations: map[string]string{
+					"vdi.corp.internal/attempted-custom-image": customImageName,
 				},
-			}
+				OwnerRef:            ownerRef,
+				CloudInitSecretName: cloudInitSecretName,
+			})
 			_, err = c.DynamicClient.Resource(gvr.Vmi).Namespace(namespace).Create(ctx, vmi, metav1.CreateOptions{})
 			if err != nil {
 				return fmt.Errorf("failed to create VirtualMachineInstance %s/%s: %w", namespace, name, err)
@@ -797,67 +711,7 @@ const AgentCredentialSecretSuffix = "-agent-credential"
 // existing "generate once, when empty" vncToken pattern). The value is
 // stable across reconciles once created.
 func (c *SessionController) ensureAgentCredentialSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
-	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
-	secretName := name + AgentCredentialSecretSuffix
-
-	existing, err := c.DynamicClient.Resource(secretGVR).Namespace(namespace).Get(ctx, secretName, metav1.GetOptions{})
-	if err == nil {
-		val := SecretValue(*existing)
-		if val != "" {
-			return val, nil
-		}
-		// Empty existing secret: delete it to force recreation in the next block.
-		_ = c.DynamicClient.Resource(secretGVR).Namespace(namespace).Delete(ctx, secretName, metav1.DeleteOptions{})
-	}
-	if err != nil && !apierrors.IsNotFound(err) {
-		return "", fmt.Errorf("failed to get agent credential secret %s/%s: %w", namespace, secretName, err)
-	}
-
-	value, genErr := generateRandomToken()
-	if genErr != nil {
-		return "", fmt.Errorf("failed to generate agent credential: %w", genErr)
-	}
-
-	secretObj := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "Secret",
-			"metadata": map[string]interface{}{
-				"name":      secretName,
-				"namespace": namespace,
-				"labels": map[string]interface{}{
-					"vdi.corp.internal/secret-type": "agent-credential",
-				},
-				"ownerReferences": []interface{}{
-					map[string]interface{}{
-						"apiVersion":         ownerRef.APIVersion,
-						"kind":               ownerRef.Kind,
-						"name":               ownerRef.Name,
-						"uid":                string(ownerRef.UID),
-						"controller":         true,
-						"blockOwnerDeletion": true,
-					},
-				},
-			},
-			"stringData": map[string]interface{}{
-				"value": value,
-			},
-			"type": "Opaque",
-		},
-	}
-
-	if _, err := c.DynamicClient.Resource(secretGVR).Namespace(namespace).Create(ctx, secretObj, metav1.CreateOptions{}); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			existing, getErr := c.DynamicClient.Resource(secretGVR).Namespace(namespace).Get(ctx, secretName, metav1.GetOptions{})
-			if getErr != nil {
-				return "", fmt.Errorf("failed to get agent credential secret after create race: %w", getErr)
-			}
-			return SecretValue(*existing), nil
-		}
-		return "", fmt.Errorf("failed to create agent credential secret %s/%s: %w", namespace, secretName, err)
-	}
-
-	return value, nil
+	return ensureAgentCredentialSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef)
 }
 
 // CloudInitSecretSuffix names the per-VM Secret carrying the cloud-init
@@ -884,63 +738,7 @@ const cloudInitSecretKey = "userdata"
 // starts - so the new content takes effect on the next start, which matches the
 // stop/start lifecycle the portal exposes.
 func (c *SessionController) ensureCloudInitSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference, userData string) (string, error) {
-	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
-	secretName := name + CloudInitSecretSuffix
-
-	secretObj := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "Secret",
-			"metadata": map[string]interface{}{
-				"name":      secretName,
-				"namespace": namespace,
-				"labels": map[string]interface{}{
-					"vdi.corp.internal/secret-type": "cloud-init",
-					"vdi.corp.internal/session":     name,
-				},
-				"ownerReferences": []interface{}{
-					map[string]interface{}{
-						"apiVersion":         ownerRef.APIVersion,
-						"kind":               ownerRef.Kind,
-						"name":               ownerRef.Name,
-						"uid":                string(ownerRef.UID),
-						"controller":         true,
-						"blockOwnerDeletion": true,
-					},
-				},
-			},
-			"stringData": map[string]interface{}{
-				cloudInitSecretKey: userData,
-			},
-			"type": "Opaque",
-		},
-	}
-
-	existing, err := c.DynamicClient.Resource(secretGVR).Namespace(namespace).Get(ctx, secretName, metav1.GetOptions{})
-	if err == nil {
-		if cloudInitSecretUserData(*existing) == userData {
-			return secretName, nil
-		}
-		secretObj.SetResourceVersion(existing.GetResourceVersion())
-		if _, err := c.DynamicClient.Resource(secretGVR).Namespace(namespace).Update(ctx, secretObj, metav1.UpdateOptions{}); err != nil {
-			return "", fmt.Errorf("failed to update cloud-init secret %s/%s: %w", namespace, secretName, err)
-		}
-		return secretName, nil
-	}
-	if !apierrors.IsNotFound(err) {
-		return "", fmt.Errorf("failed to get cloud-init secret %s/%s: %w", namespace, secretName, err)
-	}
-
-	if _, err := c.DynamicClient.Resource(secretGVR).Namespace(namespace).Create(ctx, secretObj, metav1.CreateOptions{}); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			// Lost a create race with another reconcile - the winner wrote the
-			// same rendered userData, so the existing object is already correct.
-			return secretName, nil
-		}
-		return "", fmt.Errorf("failed to create cloud-init secret %s/%s: %w", namespace, secretName, err)
-	}
-
-	return secretName, nil
+	return ensureCloudInitSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef, userData)
 }
 
 // cloudInitSecretUserData reads the userData back out of a cloud-init Secret.
@@ -1136,49 +934,7 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 }
 
 func (c *SessionController) initUserHomeDir(userID string, uid, gid int, skelPath string) error {
-	if _, ok := security.SanitizeUsername(userID); !ok {
-		return fmt.Errorf("invalid userID: not a filesystem-safe username")
-	}
-
-	userHome := filepath.Join(c.NfsMountPath, "users", userID)
-
-	// Check if it exists
-	if _, err := os.Stat(userHome); err == nil {
-		return nil // already exists
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("failed to check user home directory: %w", err)
-	}
-
-	// Create directory with 0750 permissions
-	if err := os.MkdirAll(userHome, 0750); err != nil {
-		return fmt.Errorf("failed to create user home directory: %w", err)
-	}
-
-	var success bool
-	defer func() {
-		if !success {
-			_ = os.RemoveAll(userHome)
-		}
-	}()
-
-	// Copy templates from skelPath if it exists
-	if skelPath != "" {
-		if _, err := os.Stat(skelPath); err == nil {
-			if err := copyDir(skelPath, userHome); err != nil {
-				return fmt.Errorf("failed to copy skeleton files: %w", err)
-			}
-		}
-	}
-
-	// NFS enforces standard uid/gid-based permissions server-side, so the
-	// export is simply owned by the user's real uid/gid - no virtiofsd
-	// group-write workaround needed.
-	if err := chownRecursive(userHome, uid, gid); err != nil {
-		return fmt.Errorf("failed to chown user home directory: %w", err)
-	}
-
-	success = true
-	return nil
+	return EnsureUserHomeDir(c.NfsMountPath, userID, uid, gid, skelPath)
 }
 
 func (c *SessionController) Start(ctx context.Context) {
@@ -1208,65 +964,3 @@ func (c *SessionController) Start(ctx context.Context) {
 	}
 }
 
-func copyDir(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0750)
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			linkTarget, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-			return os.Symlink(linkTarget, target)
-		}
-		return copyFile(p, target)
-	})
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	stat, err := in.Stat()
-	if err != nil {
-		return err
-	}
-
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, stat.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	defer out.Close()
-
-	_, err = io.Copy(out, in)
-	return err
-}
-
-func chownRecursive(path string, uid, gid int) error {
-	isRoot := os.Getuid() == 0
-
-	return filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !isRoot {
-			return nil
-		}
-		return os.Lchown(p, uid, gid) // Finding 13
-	})
-}

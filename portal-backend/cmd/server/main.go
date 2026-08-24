@@ -72,7 +72,7 @@ func main() {
 		go imgCtrl.Start(ctx)
 		log.Println("Image Controller started.")
 
-		batchCtrl := controllers.NewBatchController(api.DynamicClient)
+		batchCtrl := controllers.NewBatchController(api.DynamicClient, nfsPath, nfsServerAddr)
 		go batchCtrl.Start(ctx)
 		log.Println("Batch Controller started.")
 

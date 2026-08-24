@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -31,7 +30,11 @@ type CreateBatchJobRequest struct {
 	DisplayName     string `json:"displayName"`
 	Command         string `json:"command" binding:"required"`
 	CustomImageName string `json:"customImageName"`
-	CPU             string `json:"cpu"`
+	// ProfileName selects the base VdiProfile to boot when no built custom
+	// image is available (D2/AD-3): the batch VMI reuses the same disk
+	// artifact as the interactive session, never an ad-hoc container image.
+	ProfileName string `json:"profileName"`
+	CPU         string `json:"cpu"`
 	RAM             string `json:"ram"`
 	GPU             string `json:"gpu"`
 	// ResourceTier is optional (Story 7.4): when present the backend resolves
@@ -165,6 +168,24 @@ func CreateVdiBatchJob(c *gin.Context) {
 			}
 		}
 
+		if req.ProfileName != "" {
+			_, err := DynamicClient.Resource(ProfileGVR).Get(ctx, req.ProfileName, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
+						"code":    "PROFILE_NOT_FOUND",
+						"message": fmt.Sprintf("Le profil '%s' n'existe pas.", req.ProfileName),
+					}})
+				} else {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{
+						"code":    "KUBERNETES_API_ERROR",
+						"message": "Erreur lors de la vérification du profil.",
+					}})
+				}
+				return
+			}
+		}
+
 		vdiBatchJob := &unstructured.Unstructured{
 			Object: map[string]interface{}{
 				"apiVersion": "vdi.corp.internal/v1alpha1",
@@ -177,8 +198,10 @@ func CreateVdiBatchJob(c *gin.Context) {
 					uid, gid := security.UserPosixIDs(c)
 					return map[string]interface{}{
 						"user":            userId,
+						"username":        ResolveUsername(c),
 						"displayName":     displayName,
 						"customImageName": req.CustomImageName,
+						"profileName":     req.ProfileName,
 						"command":         req.Command,
 						"resources": map[string]interface{}{
 							"cpu": cpu,
@@ -228,6 +251,19 @@ func CreateVdiBatchJob(c *gin.Context) {
 			}
 		}
 
+		if req.ProfileName != "" {
+			store.mu.RLock()
+			_, profileExists := store.profiles[req.ProfileName]
+			store.mu.RUnlock()
+			if !profileExists {
+				c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
+					"code":    "PROFILE_NOT_FOUND",
+					"message": fmt.Sprintf("Le profil '%s' n'existe pas.", req.ProfileName),
+				}})
+				return
+			}
+		}
+
 		store.mu.Lock()
 		key := namespace + "/" + req.Name
 		if _, exists := store.batchJobs[key]; exists {
@@ -241,8 +277,10 @@ func CreateVdiBatchJob(c *gin.Context) {
 		store.batchJobs[key] = map[string]interface{}{
 			"id":              req.Name,
 			"user":            userId,
+			"username":        ResolveUsername(c),
 			"displayName":     displayName,
 			"customImageName": req.CustomImageName,
+			"profileName":     req.ProfileName,
 			"command":         req.Command,
 			"resources": map[string]interface{}{
 				"cpu": cpu,
@@ -367,101 +405,23 @@ func StreamBatchJobLogs(c *gin.Context) {
 		c.SSEvent("status", gin.H{"status": jobStatus})
 		c.Writer.Flush()
 
-		// Story 9.2 (AC2, AC4): once batch_controller.go writes status.ip (a
-		// VMI backs this job), relay logs through the DIAL_REQ tunnel instead
-		// of tailing a Pod's logs (which has no equivalent for a VMI). Until
-		// Story 4.1 flips batch jobs to VMIs, status.ip stays empty and this
-		// falls through to the existing Pod-log path unchanged.
-		if ip, found, _ := unstructured.NestedString(obj.Object, "status", "ip"); found && ip != "" {
-			streamBatchJobLogsViaTunnel(c, ctx, id, ip)
-			return
-		}
-
-		if Clientset == nil {
-			c.SSEvent("error", "Standard Kubernetes client is not initialized")
-			return
-		}
-
-		pods, err := Clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
-			LabelSelector: "batch.kubernetes.io/job-name=" + id,
-		})
-		if err != nil || len(pods.Items) == 0 {
+		// AC2/AC4: the batch execution unit is a headless VMI (AD-1), never a
+		// Pod - there is no pod-log fallback any more. status.ip is written
+		// by batch_controller.go once the VMI has an interface address; until
+		// then there is nothing to dial yet.
+		ip, found, _ := unstructured.NestedString(obj.Object, "status", "ip")
+		if !found || ip == "" {
 			if jobStatus == "Completed" || jobStatus == "Failed" {
-				c.SSEvent("log", "[INFO] Aucun pod actif (job terminé ou nettoyé).")
+				c.SSEvent("log", "[INFO] Aucune unité d'exécution active (job terminé ou nettoyé).")
 			} else {
-				c.SSEvent("log", "[INFO] En attente du démarrage du pod...")
+				c.SSEvent("log", "[INFO] En attente du démarrage de la VM...")
 			}
 			c.Writer.Flush()
 			time.Sleep(2 * time.Second)
 			return
 		}
 
-		// Prefer a Running or Pending pod; fall back to the last pod in the list.
-		podName := pods.Items[len(pods.Items)-1].Name
-		for i := range pods.Items {
-			phase := pods.Items[i].Status.Phase
-			if phase == corev1.PodRunning || phase == corev1.PodPending {
-				podName = pods.Items[i].Name
-				break
-			}
-		}
-
-		follow := jobStatus == "Running" || jobStatus == "Pending"
-
-		// Single attempt; SSE clients auto-reconnect if the container isn't ready yet.
-		req := Clientset.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{
-			Container: "batch-worker",
-			Follow:    follow,
-		})
-		stream, err := req.Stream(ctx)
-		if err != nil {
-			c.SSEvent("log", "[INFO] En attente du démarrage du conteneur...")
-			c.Writer.Flush()
-			time.Sleep(2 * time.Second)
-			return
-		}
-		defer stream.Close()
-
-		linesChan := make(chan string, 64)
-		errChan := make(chan error, 1)
-		doneChan := make(chan struct{})
-		defer close(doneChan)
-
-		go func() {
-			reader := bufio.NewReader(stream)
-			for {
-				line, err := reader.ReadString('\n')
-				if line != "" {
-					select {
-					case <-doneChan:
-						return
-					case linesChan <- line:
-					}
-				}
-				if err != nil {
-					select {
-					case <-doneChan:
-					case errChan <- err:
-					}
-					return
-				}
-			}
-		}()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case err := <-errChan:
-				if err != io.EOF {
-					slog.Error("Error reading batch log stream", "error", err)
-				}
-				return
-			case line := <-linesChan:
-				c.SSEvent("log", line)
-				c.Writer.Flush()
-			}
-		}
+		streamBatchJobLogsViaTunnel(c, ctx, id, ip)
 	} else {
 		store.mu.RLock()
 		job, exists := store.batchJobs[namespace+"/"+id]
@@ -493,14 +453,13 @@ func StreamBatchJobLogs(c *gin.Context) {
 }
 
 // streamBatchJobLogsViaTunnel implements AC2: it dials the batch VMI's
-// passive log listener (internal/agent/logstream, Story 9.2 Task 3) through
-// the DIAL_REQ tunnel — mirroring the VNC proxy's DialSession usage
-// (websocket_hijack.go:358) — and re-emits each line as the exact same
-// "log" SSE event the Pod-log path above produces, so the frontend console
-// widget sees no difference between the two internal feeds.
+// passive log listener (internal/agent/logstream) via DialBatchLog — same-
+// cluster direct dial or DIAL_REQ tunnel, mirroring the VNC proxy's own
+// same-cluster/cross-cluster split (websocket_hijack.go) — and re-emits each
+// line as a "log" SSE event.
 func streamBatchJobLogsViaTunnel(c *gin.Context, ctx context.Context, jobID, ip string) {
 	tunnelSessionID := newBatchLogTunnelSessionID(jobID)
-	stream, err := proxy.DialSession(tunnelSessionID, ip, int64(logstream.DefaultPort))
+	stream, err := proxy.DialBatchLog(tunnelSessionID, ip, int64(logstream.DefaultPort))
 	if err != nil {
 		c.SSEvent("error", "Failed to connect to batch log stream")
 		c.Writer.Flush()

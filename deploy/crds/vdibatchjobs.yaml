@@ -23,12 +23,22 @@ spec:
               properties:
                 user:
                   type: string
+                username:
+                  type: string
                 displayName:
                   type: string
                 customImageName:
                   type: string
+                profileName:
+                  type: string
                 command:
                   type: string
+                posixUid:
+                  type: integer
+                  format: int64
+                posixGid:
+                  type: integer
+                  format: int64
                 resources:
                   type: object
                   required:
@@ -56,6 +66,9 @@ spec:
                   type: string
                 logSummary:
                   type: string
+                exitCode:
+                  type: integer
+                  format: int64
       subresources:
         status: {}
   scope: Namespaced

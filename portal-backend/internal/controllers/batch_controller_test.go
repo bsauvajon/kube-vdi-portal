@@ -2,24 +2,56 @@ package controllers
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
+
+	"kube-vdi/backend/pkg/gvr"
 )
 
 func newBatchTestFakeClient(scheme *runtime.Scheme, objects ...runtime.Object) *fake.FakeDynamicClient {
 	gvrToListKind := map[schema.GroupVersionResource]string{
-		{Group: "vdi.corp.internal", Version: "v1alpha1", Resource: "vdibatchjobs"}:   "VdiBatchJobList",
-		{Group: "vdi.corp.internal", Version: "v1alpha1", Resource: "vdicustomimages"}: "VdiCustomImageList",
-		{Group: "batch", Version: "v1", Resource: "jobs"}:                              "JobList",
-		{Group: "kubevirt.io", Version: "v1", Resource: "virtualmachineinstances"}:     "VirtualMachineInstanceList",
+		BatchJobGVR:        "VdiBatchJobList",
+		CustomImageGVR:     "VdiCustomImageList",
+		ProfileGVR:         "VdiProfileList",
+		WorkloadClusterGVR: "VdiWorkloadClusterList",
+		gvr.Vmi:            "VirtualMachineInstanceList",
+		{Group: "", Version: "v1", Resource: "secrets"}: "SecretList",
 	}
 	return fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objects...)
+}
+
+func newTestBatchController(client dynamic.Interface, t *testing.T) *BatchController {
+	return &BatchController{DynamicClient: client, NfsMountPath: t.TempDir(), NfsServerAddr: "10.0.0.10"}
+}
+
+func newUnstructuredVmi(namespace, name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "kubevirt.io/v1",
+			"kind":       "VirtualMachineInstance",
+			"metadata": map[string]interface{}{
+				"name":      name,
+				"namespace": namespace,
+			},
+			"status": map[string]interface{}{},
+		},
+	}
+}
+
+func withPhase(vmi *unstructured.Unstructured, phase string) *unstructured.Unstructured {
+	_ = unstructured.SetNestedField(vmi.Object, phase, "status", "phase")
+	return vmi
 }
 
 func newUnstructuredVmiWithIP(namespace, name, ip string) *unstructured.Unstructured {
@@ -40,6 +72,38 @@ func newUnstructuredVmiWithIP(namespace, name, ip string) *unstructured.Unstruct
 	}
 }
 
+func newUnstructuredProfile(name, image string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata": map[string]interface{}{
+				"name": name,
+			},
+			"spec": map[string]interface{}{
+				"image": image,
+			},
+		},
+	}
+}
+
+func newUnstructuredBuiltCustomImage(namespace, name, builtImage, status string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiCustomImage",
+			"metadata": map[string]interface{}{
+				"name":      name,
+				"namespace": namespace,
+			},
+			"status": map[string]interface{}{
+				"builtImage": builtImage,
+				"status":     status,
+			},
+		},
+	}
+}
+
 func newUnstructuredBatchJob(namespace, name, user, command string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -52,8 +116,10 @@ func newUnstructuredBatchJob(namespace, name, user, command string) *unstructure
 			},
 			"spec": map[string]interface{}{
 				"user":            user,
+				"username":        user,
 				"displayName":     name,
 				"customImageName": "",
+				"profileName":     "default",
 				"command":         command,
 				"resources": map[string]interface{}{
 					"cpu": "4",
@@ -68,10 +134,22 @@ func newUnstructuredBatchJob(namespace, name, user, command string) *unstructure
 	}
 }
 
+func batchCloudInitUserData(t *testing.T, client dynamic.Interface, namespace, jobName string) string {
+	t.Helper()
+	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	secret, err := client.Resource(secretGVR).Namespace(namespace).Get(context.Background(), jobName+"-cloudinit", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("expected cloud-init secret %s-cloudinit to exist: %v", jobName, err)
+	}
+	sd, _, _ := unstructured.NestedMap(secret.Object, "stringData")
+	userData, _ := sd["userdata"].(string)
+	return userData
+}
+
 func TestReconcileBatchJob_NotFound(t *testing.T) {
 	scheme := runtime.NewScheme()
 	client := newBatchTestFakeClient(scheme)
-	ctrl := NewBatchController(client)
+	ctrl := newTestBatchController(client, t)
 
 	err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "nonexistent-job")
 	if err == nil {
@@ -79,67 +157,241 @@ func TestReconcileBatchJob_NotFound(t *testing.T) {
 	}
 }
 
-func TestReconcileBatchJob_CreatesK8sJob(t *testing.T) {
+func TestReconcileBatchJob_CreatesHeadlessVMI(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	client := newBatchTestFakeClient(scheme, batchJob)
-	ctrl := NewBatchController(client)
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
 
-	err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job")
-	if err != nil {
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
 		t.Fatalf("ReconcileBatchJob failed: %v", err)
 	}
 
-	// Verify K8s Job was created
-	k8sJobGVRLocal := schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
-	job, err := client.Resource(k8sJobGVRLocal).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
 	if err != nil {
-		t.Fatalf("Expected K8s Job to be created, got error: %v", err)
+		t.Fatalf("Expected VMI to be created, got error: %v", err)
+	}
+	if vmi.GetAPIVersion() != "kubevirt.io/v1" {
+		t.Errorf("Expected apiVersion kubevirt.io/v1, got %s", vmi.GetAPIVersion())
 	}
 
-	// Verify command wrapping
-	containers, _, _ := unstructured.NestedSlice(job.Object, "spec", "template", "spec", "containers")
-	if len(containers) == 0 {
-		t.Fatal("Expected at least one container in K8s Job")
+	owners := vmi.GetOwnerReferences()
+	if len(owners) != 1 {
+		t.Fatalf("Expected exactly one ownerReference, got %d", len(owners))
 	}
-	container := containers[0].(map[string]interface{})
-	if container["name"] != "batch-worker" {
-		t.Errorf("Expected container name 'batch-worker', got %v", container["name"])
-	}
-
-	cmdSlice, _, _ := unstructured.NestedStringSlice(job.Object, "spec", "template", "spec", "containers")
-	_ = cmdSlice
-
-	// Verify home volume references the shared "user-home" PVC (JuiceFS-backed,
-	// isolated via the PV's subdir mount option — no per-job subPath).
-	volumes, _, _ := unstructured.NestedSlice(job.Object, "spec", "template", "spec", "volumes")
-	if len(volumes) == 0 {
-		t.Fatal("Expected home volume definition in K8s Job")
-	}
-	vol := volumes[0].(map[string]interface{})
-	if vol["name"] != "home" {
-		t.Errorf("Expected volume name 'home', got %v", vol["name"])
-	}
-	pvc, _, _ := unstructured.NestedString(vol, "persistentVolumeClaim", "claimName")
-	if pvc != "user-home" {
-		t.Errorf("Expected claimName 'user-home', got %v", pvc)
+	if owners[0].Kind != "VdiBatchJob" || owners[0].Controller == nil || !*owners[0].Controller ||
+		owners[0].BlockOwnerDeletion == nil || !*owners[0].BlockOwnerDeletion {
+		t.Errorf("Expected ownerReference to VdiBatchJob with controller:true/blockOwnerDeletion:true, got %+v", owners[0])
 	}
 
-	volumeMounts, _, _ := unstructured.NestedSlice(container, "volumeMounts")
-	if len(volumeMounts) == 0 {
-		t.Fatal("Expected volume mount on batch-worker container")
-	}
-	mount := volumeMounts[0].(map[string]interface{})
-	if _, hasSubPath := mount["subPath"]; hasSubPath {
-		t.Errorf("Expected no subPath on the home volume mount, got %v", mount["subPath"])
+	priorityClass, _, _ := unstructured.NestedString(vmi.Object, "spec", "priorityClassName")
+	if priorityClass == "" {
+		t.Error("Expected non-empty spec.priorityClassName")
 	}
 
-	securityContext, _, _ := unstructured.NestedMap(container, "securityContext")
-	if runAsUser, _, _ := unstructured.NestedInt64(securityContext, "runAsUser"); runAsUser != 1000 {
-		t.Errorf("Expected runAsUser 1000, got %v", runAsUser)
+	cores, _, _ := unstructured.NestedInt64(vmi.Object, "spec", "domain", "cpu", "cores")
+	if cores != 4 {
+		t.Errorf("Expected spec.domain.cpu.cores == 4, got %d", cores)
 	}
-	if runAsGroup, _, _ := unstructured.NestedInt64(securityContext, "runAsGroup"); runAsGroup != 1000 {
-		t.Errorf("Expected runAsGroup 1000, got %v", runAsGroup)
+
+	volumes, _, _ := unstructured.NestedSlice(vmi.Object, "spec", "volumes")
+	if len(volumes) != 2 {
+		t.Fatalf("Expected 2 volumes, got %d", len(volumes))
+	}
+	containerDiskImage, _, _ := unstructured.NestedString(volumes[0].(map[string]interface{}), "containerDisk", "image")
+	if containerDiskImage != "kasmweb/ubuntu-sharing-desktop:1.14.0" {
+		t.Errorf("Expected containerDisk.image to be the profile image, got %q", containerDiskImage)
+	}
+	cloudInitSecretName, _, _ := unstructured.NestedString(volumes[1].(map[string]interface{}), "cloudInitNoCloud", "secretRef", "name")
+	if cloudInitSecretName != "train-job-cloudinit" {
+		t.Errorf("Expected cloudinit secretRef name 'train-job-cloudinit', got %q", cloudInitSecretName)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+	status, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if status != "Pending" {
+		t.Errorf("Expected status 'Pending', got %q", status)
+	}
+	startTime, _, _ := unstructured.NestedString(updated.Object, "status", "startTime")
+	if startTime == "" {
+		t.Error("Expected status.startTime to be set")
+	}
+}
+
+func TestReconcileBatchJob_CreatesNoK8sJob(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	k8sJobGVR := schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
+	_, err := client.Resource(k8sJobGVR).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("Expected no batch/v1 Job to exist (AD-1), got err=%v", err)
+	}
+}
+
+func TestReconcileBatchJob_UsesBuiltImage(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "custom-img", "spec", "customImageName")
+	customImage := newUnstructuredBuiltCustomImage("vdi-brice", "custom-img", "registry.local/custom:v1", "Built")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, customImage, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Expected VMI to be created: %v", err)
+	}
+	volumes, _, _ := unstructured.NestedSlice(vmi.Object, "spec", "volumes")
+	containerDiskImage, _, _ := unstructured.NestedString(volumes[0].(map[string]interface{}), "containerDisk", "image")
+	if containerDiskImage != "registry.local/custom:v1" {
+		t.Errorf("Expected the built custom image, got %q", containerDiskImage)
+	}
+}
+
+func TestReconcileBatchJob_FallsBackToProfileImage(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	profile := newUnstructuredProfile("default", "registry.local/base:v2")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Expected VMI to be created: %v", err)
+	}
+	volumes, _, _ := unstructured.NestedSlice(vmi.Object, "spec", "volumes")
+	containerDiskImage, _, _ := unstructured.NestedString(volumes[0].(map[string]interface{}), "containerDisk", "image")
+	if containerDiskImage != "registry.local/base:v2" {
+		t.Errorf("Expected the profile base image, got %q", containerDiskImage)
+	}
+	if strings.Contains(containerDiskImage, "kasmweb/") {
+		t.Errorf("D2: no hardcoded kasmweb/ fallback expected, got %q", containerDiskImage)
+	}
+}
+
+func TestReconcileBatchJob_FailsWithoutResolvableImage(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "does-not-exist", "spec", "profileName")
+	client := newBatchTestFakeClient(scheme, batchJob) // no VdiProfile registered at all
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob should not return an error on unresolvable image, got: %v", err)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob: %v", err)
+	}
+	status, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if status != "Failed" {
+		t.Errorf("Expected status 'Failed', got %q", status)
+	}
+	logSummary, _, _ := unstructured.NestedString(updated.Object, "status", "logSummary")
+	if logSummary == "" {
+		t.Error("Expected a non-empty logSummary")
+	}
+
+	_, err = client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("Expected no VMI to be created, got err=%v", err)
+	}
+}
+
+func TestReconcileBatchJob_CloudInitIsHeadless(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
+
+	for _, want := range []string{
+		`VDI_BATCH_MODE="true"`,
+		"VDI_BATCH_LOG_PATH",
+		"AGENT_SECRET=",
+		"python train.py",
+		"jobs/train-job",
+		"nfs4",
+	} {
+		if !strings.Contains(userData, want) {
+			t.Errorf("expected cloud-init userData to contain %q, got:\n%s", want, userData)
+		}
+	}
+	for _, unwanted := range []string{"VDI_VNC_TOKEN", "XAUTHORITY"} {
+		if strings.Contains(userData, unwanted) {
+			t.Errorf("did not expect desktop-only marker %q in headless userData", unwanted)
+		}
+	}
+}
+
+func TestReconcileBatchJob_CommandIsNotShellInterpolated(t *testing.T) {
+	scheme := runtime.NewScheme()
+	command := "echo 'a'; rm -rf /"
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", command)
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
+
+	if !strings.Contains(userData, command) {
+		t.Errorf("Expected command to appear verbatim in userData, got:\n%s", userData)
+	}
+	for _, unwanted := range []string{"sh -c", "bash -c"} {
+		if strings.Contains(userData, unwanted) {
+			t.Errorf("D5: command must not be shell-interpolated via %q, got:\n%s", unwanted, userData)
+		}
+	}
+}
+
+func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, int64(1500), "spec", "posixUid")
+	_ = unstructured.SetNestedField(batchJob.Object, int64(1600), "spec", "posixGid")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
+
+	if !strings.Contains(userData, "User=1500") || !strings.Contains(userData, "Group=1600") {
+		t.Errorf("Expected the job's systemd unit to run under uid 1500 / gid 1600, got:\n%s", userData)
 	}
 }
 
@@ -148,18 +400,15 @@ func TestReconcileBatchJob_SkipsCompleted(t *testing.T) {
 	batchJob := newUnstructuredBatchJob("vdi-brice", "done-job", "brice", "echo done")
 	_ = unstructured.SetNestedField(batchJob.Object, "Completed", "status", "status")
 	client := newBatchTestFakeClient(scheme, batchJob)
-	ctrl := NewBatchController(client)
+	ctrl := newTestBatchController(client, t)
 
-	err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "done-job")
-	if err != nil {
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "done-job"); err != nil {
 		t.Fatalf("Expected no-op for Completed job, got error: %v", err)
 	}
 
-	// No K8s Job should have been created
-	k8sJobGVRLocal := schema.GroupVersionResource{Group: "batch", Version: "v1", Resource: "jobs"}
-	_, err = client.Resource(k8sJobGVRLocal).Namespace("vdi-brice").Get(context.Background(), "done-job", metav1.GetOptions{})
-	if err == nil {
-		t.Error("K8s Job should NOT have been created for a Completed VdiBatchJob")
+	_, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "done-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Error("VMI should NOT have been created for a Completed VdiBatchJob")
 	}
 }
 
@@ -167,28 +416,15 @@ func TestReconcileBatchJob_SyncsRunningToCompleted(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "running-job", "brice", "python train.py")
 	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
-	k8sJob := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "batch/v1",
-			"kind":       "Job",
-			"metadata": map[string]interface{}{
-				"name":      "running-job",
-				"namespace": "vdi-brice",
-			},
-			"status": map[string]interface{}{
-				"active":    int64(0),
-				"succeeded": int64(1),
-				"failed":    int64(0),
-			},
-		},
-	}
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "running-job"), "Succeeded")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
 
-	client := newBatchTestFakeClient(scheme, batchJob, k8sJob)
-	ctrl := NewBatchController(client)
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
 
-	err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "running-job")
-	if err != nil {
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "running-job"); err != nil {
 		t.Fatalf("ReconcileBatchJob failed: %v", err)
 	}
 
@@ -199,7 +435,142 @@ func TestReconcileBatchJob_SyncsRunningToCompleted(t *testing.T) {
 
 	newStatus, _, _ := unstructured.NestedString(updated.Object, "status", "status")
 	if newStatus != "Completed" {
-		t.Errorf("Expected VdiBatchJob status 'Completed' after K8s Job succeeded, got '%s'", newStatus)
+		t.Errorf("Expected VdiBatchJob status 'Completed' after VMI Succeeded, got '%s'", newStatus)
+	}
+}
+
+func TestReconcileBatchJob_SyncsPhaseFailed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "failing-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
+
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "failing-job"), "Failed")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "failing-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "failing-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+
+	newStatus, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if newStatus != "Failed" {
+		t.Errorf("Expected VdiBatchJob status 'Failed' after VMI Failed phase, got '%s'", newStatus)
+	}
+}
+
+func TestBatchStatusFromVMI_UnknownPhaseIsNonTerminal(t *testing.T) {
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "flaky-job"), "Unknown")
+	status := batchStatusFromVMI(vmi, nil)
+	if status == "Failed" || status == "Completed" {
+		t.Fatalf("expected phase Unknown to map to a non-terminal status, got %q", status)
+	}
+}
+
+// TestReconcileBatchJob_UnknownPhaseDoesNotTripAntiDoubleExecutionGuard
+// pins the fix for the reviewed bug: KubeVirt's "Unknown" phase is transient
+// (a node losing contact with virt-handler, a migration in flight) and must
+// not be treated as a verdict on the job. Mapping it to "Failed" would set
+// completionTime and permanently trip reconcileBatchJobAt's
+// anti-double-execution guard (status.startTime set + VMI gone => never
+// recreate) even though the VMI is still very much alive and could return to
+// "Running" on the next tick.
+func TestReconcileBatchJob_UnknownPhaseDoesNotTripAntiDoubleExecutionGuard(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "flaky-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
+
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "flaky-job"), "Unknown")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "flaky-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "flaky-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+
+	newStatus, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if newStatus == "Failed" || newStatus == "Completed" {
+		t.Errorf("Expected a transient VMI phase 'Unknown' to leave the job non-terminal, got status '%s'", newStatus)
+	}
+	if _, found, _ := unstructured.NestedString(updated.Object, "status", "completionTime"); found {
+		t.Errorf("Expected status.completionTime to remain unset while phase is 'Unknown'")
+	}
+
+	// A subsequent tick where the VMI has recovered to "Running" must still
+	// be able to proceed normally - this would be impossible if the first
+	// tick had already marked the job terminal.
+	live, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "flaky-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("failed to fetch VMI: %v", err)
+	}
+	_ = unstructured.SetNestedField(live.Object, "Running", "status", "phase")
+	if _, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("failed to update VMI phase: %v", err)
+	}
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "flaky-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed on recovery tick: %v", err)
+	}
+	recovered, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "flaky-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after recovery reconcile: %v", err)
+	}
+	recoveredStatus, _, _ := unstructured.NestedString(recovered.Object, "status", "status")
+	if recoveredStatus != "Running" {
+		t.Errorf("Expected status 'Running' once the VMI recovered, got '%s'", recoveredStatus)
+	}
+}
+
+func TestReconcileBatchJob_ExitCodeSentinelOverridesSucceeded(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
+
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "train-job"), "Succeeded")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
+
+	sentinelDir := filepath.Join(ctrl.NfsMountPath, "users", "brice", "jobs", "train-job")
+	if err := os.MkdirAll(sentinelDir, 0750); err != nil {
+		t.Fatalf("failed to create sentinel dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sentinelDir, ".kube-vdi-exit-code"), []byte("3"), 0644); err != nil {
+		t.Fatalf("failed to write sentinel: %v", err)
+	}
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+	newStatus, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if newStatus != "Failed" {
+		t.Errorf("Expected VdiBatchJob status 'Failed' due to nonzero exit code, got '%s'", newStatus)
+	}
+	exitCode, found, _ := unstructured.NestedInt64(updated.Object, "status", "exitCode")
+	if !found || exitCode != 3 {
+		t.Errorf("Expected status.exitCode == 3, got found=%v value=%v", found, exitCode)
 	}
 }
 
@@ -207,19 +578,13 @@ func TestReconcileBatchJob_WritesStatusIPWhenVmiPresent(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "vmi-job", "brice", "python train.py")
 	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
-	k8sJob := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "batch/v1",
-			"kind":       "Job",
-			"metadata":   map[string]interface{}{"name": "vmi-job", "namespace": "vdi-brice"},
-			"status":     map[string]interface{}{"active": int64(1), "succeeded": int64(0), "failed": int64(0)},
-		},
-	}
-	vmi := newUnstructuredVmiWithIP("vdi-brice", "vmi-job", "10.42.0.7")
+	vmi := withPhase(newUnstructuredVmiWithIP("vdi-brice", "vmi-job", "10.42.0.7"), "Running")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
 
-	client := newBatchTestFakeClient(scheme, batchJob, k8sJob, vmi)
-	ctrl := NewBatchController(client)
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
 
 	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "vmi-job"); err != nil {
 		t.Fatalf("ReconcileBatchJob failed: %v", err)
@@ -236,23 +601,18 @@ func TestReconcileBatchJob_WritesStatusIPWhenVmiPresent(t *testing.T) {
 	}
 }
 
-func TestReconcileBatchJob_RemovesStatusIPWhenNoVmi(t *testing.T) {
+func TestReconcileBatchJob_RemovesStatusIPWhenVmiHasNoIP(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "job-job", "brice", "echo hi")
 	_ = unstructured.SetNestedField(batchJob.Object, "Running", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 	_ = unstructured.SetNestedField(batchJob.Object, "10.42.0.9", "status", "ip") // stale IP from a prior VMI
 
-	k8sJob := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "batch/v1",
-			"kind":       "Job",
-			"metadata":   map[string]interface{}{"name": "job-job", "namespace": "vdi-brice"},
-			"status":     map[string]interface{}{"active": int64(1), "succeeded": int64(0), "failed": int64(0)},
-		},
-	}
+	vmi := withPhase(newUnstructuredVmi("vdi-brice", "job-job"), "Scheduled") // no interfaces yet
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
 
-	client := newBatchTestFakeClient(scheme, batchJob, k8sJob)
-	ctrl := NewBatchController(client)
+	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
+	ctrl := newTestBatchController(client, t)
 
 	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "job-job"); err != nil {
 		t.Fatalf("ReconcileBatchJob failed: %v", err)
@@ -264,7 +624,78 @@ func TestReconcileBatchJob_RemovesStatusIPWhenNoVmi(t *testing.T) {
 	}
 
 	if _, found, _ := unstructured.NestedString(updated.Object, "status", "ip"); found {
-		t.Error("Expected status.ip to be removed when no VMI backs this VdiBatchJob (Job-only path)")
+		t.Error("Expected status.ip to be removed when the VMI has no interfaces")
+	}
+}
+
+func TestReconcileBatchJob_DoesNotRecreateDisappearedVMI(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "vanished-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "Pending", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+
+	// No VMI object registered - it "disappeared" after startTime was set.
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "vanished-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "vanished-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+	status, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if status != "Failed" {
+		t.Errorf("Expected status 'Failed' for a job whose VMI disappeared, got %q", status)
+	}
+
+	_, err = client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "vanished-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Error("Expected no VMI to have been (re-)created (anti-double-execution)")
+	}
+}
+
+func TestReconcileBatchJob_KeepsVMIBeforeTTL(t *testing.T) {
+	scheme := runtime.NewScheme()
+	completion := time.Now().Add(-2 * time.Hour)
+	batchJob := newUnstructuredBatchJob("vdi-brice", "old-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "Completed", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, completion.Format(time.RFC3339), "status", "completionTime")
+
+	vmi := newUnstructuredVmi("vdi-brice", "old-job")
+	client := newBatchTestFakeClient(scheme, batchJob, vmi)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.reconcileBatchJobAt(context.Background(), "vdi-brice", "old-job", completion.Add(59*time.Minute)); err != nil {
+		t.Fatalf("reconcileBatchJobAt failed: %v", err)
+	}
+
+	if _, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "old-job", metav1.GetOptions{}); err != nil {
+		t.Errorf("Expected the VMI to still exist before the TTL elapses, got err=%v", err)
+	}
+}
+
+func TestReconcileBatchJob_DeletesVMIAfterTTL(t *testing.T) {
+	scheme := runtime.NewScheme()
+	completion := time.Now().Add(-2 * time.Hour)
+	batchJob := newUnstructuredBatchJob("vdi-brice", "old-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(batchJob.Object, "Completed", "status", "status")
+	_ = unstructured.SetNestedField(batchJob.Object, completion.Format(time.RFC3339), "status", "completionTime")
+
+	vmi := newUnstructuredVmi("vdi-brice", "old-job")
+	client := newBatchTestFakeClient(scheme, batchJob, vmi)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.reconcileBatchJobAt(context.Background(), "vdi-brice", "old-job", completion.Add(61*time.Minute)); err != nil {
+		t.Fatalf("reconcileBatchJobAt failed: %v", err)
+	}
+
+	_, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "old-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("Expected the VMI to be deleted after the TTL elapses, got err=%v", err)
 	}
 }
 
