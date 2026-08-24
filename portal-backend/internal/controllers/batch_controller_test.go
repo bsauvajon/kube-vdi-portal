@@ -249,6 +249,37 @@ func TestReconcileBatchJob_CreatesHeadlessVMI(t *testing.T) {
 	}
 }
 
+// TestReconcileBatchJob_IncBatchJobStartsOnce guards the batch-side
+// denominator of the environment-parity ratio (D4): vdi_batch_job_starts_total
+// is incremented exactly once, on the transition that actually creates the
+// headless VMI - never on the status-sync ticks that follow, and never when
+// the create is not reached (unresolvable image, already-completed job).
+func TestReconcileBatchJob_IncBatchJobStartsOnce(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+	ctx := context.Background()
+
+	if err := ctrl.ReconcileBatchJob(ctx, "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("first reconcile failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.BatchJobStartsTotal); got != 1 {
+		t.Fatalf("expected vdi_batch_job_starts_total = 1 after VMI creation, got %v", got)
+	}
+
+	// The VMI now exists: subsequent ticks only sync status, the denom
+	// must not grow on every reconcile.
+	if err := ctrl.ReconcileBatchJob(ctx, "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("second reconcile failed: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.BatchJobStartsTotal); got != 1 {
+		t.Errorf("expected vdi_batch_job_starts_total to stay at 1 after a subsequent tick, got %v", got)
+	}
+}
+
 func TestReconcileBatchJob_CreatesNoK8sJob(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")

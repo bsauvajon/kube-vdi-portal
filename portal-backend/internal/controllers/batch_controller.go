@@ -319,6 +319,14 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 		}
 	}
 
+	// KPI SPEC (D4): the environment is only really started once its
+	// execution unit (the VMI) exists - the batch-side denominator of the
+	// environment-parity ratio. A create that durably fails (quota,
+	// webhook admission) must not inflate this counter on every 5s tick
+	// for a job that never ran: the increment happens only on the single
+	// transition that created the VMI, never on the status-sync ticks.
+	metrics.IncBatchJobStarts()
+
 	_ = unstructured.SetNestedField(batchJob.Object, "Pending", "status", "status")
 	_ = unstructured.SetNestedField(batchJob.Object, now.Format(time.RFC3339), "status", "startTime")
 	return updateBatchStatus(ctx, c.DynamicClient, namespace, batchJob)

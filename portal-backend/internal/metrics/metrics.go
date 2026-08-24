@@ -160,7 +160,7 @@ func register() {
 
 	BatchJobStartsTotal = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "vdi_batch_job_starts_total",
-		Help: "Total number of VdiBatchJobs whose underlying batch/v1 Job was created.",
+		Help: "Total number of VdiBatchJobs whose underlying headless VirtualMachineInstance was created.",
 	})
 
 	// Denominator for the idle-reclaim ratio: the CPU/GPU cores currently
@@ -279,8 +279,9 @@ func IncEnvParityMismatch(reason string) {
 // the session-side denominator of the environment-parity ratio.
 func IncSessionStarts() { SessionStartsTotal.Inc() }
 
-// IncBatchJobStarts records one VdiBatchJob whose underlying Job was created
-// - the batch-side denominator of the environment-parity ratio.
+// IncBatchJobStarts records one VdiBatchJob whose underlying headless
+// VirtualMachineInstance was created - the batch-side denominator of the
+// environment-parity ratio.
 func IncBatchJobStarts() { BatchJobStartsTotal.Inc() }
 
 // SetProvisionedCPUCores overwrites the portal-provisioned CPU core count.
