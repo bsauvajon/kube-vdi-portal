@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"kube-vdi/backend/internal/metrics"
+	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -299,6 +300,12 @@ func (c *SweepingController) stopSession(ctx context.Context, ns, name string) {
 		return
 	}
 	slog.Info("Sweeper: idle session stopped", "session", name)
+
+	// CAP-25: an inactivity auto-stop must revoke any live git credential
+	// grant the same way the HTTP stop/restart/delete handlers do
+	// (internal/api/session_handler.go) - otherwise a session restarted
+	// within the grant's 15-minute TTL would silently re-deliver it.
+	security.GitCredentials.RevokeSession(ns, name)
 
 	// The auto-stop itself is now durable (spec.running=false persisted), so
 	// count it here: a failure below to record status.stopReason must not

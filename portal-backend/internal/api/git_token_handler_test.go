@@ -339,3 +339,121 @@ func TestIntrospectGitCredential_ValidAndInvalidTokens(t *testing.T) {
 		t.Errorf("unknown and revoked tokens must return the same generic error code")
 	}
 }
+
+// TestGitToken_RevokedOnStop covers the plan's "POST /stop révoque" case
+// (CAP-25, Chantier 1 step 3): a session stopped within the grant's TTL must
+// not go on handing the credential to a restarted VM's heartbeat.
+func TestGitToken_RevokedOnStop(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+	seedGitTokenTestSessions(t)
+
+	namespace := HashUserNamespace("brice")
+
+	postReq, _ := http.NewRequest("POST", "/api/v1/vdi-sessions/git-token-running/git-token", nil)
+	postReq.Header.Set("Authorization", "Bearer mock-token-brice")
+	postW := httptest.NewRecorder()
+	r.ServeHTTP(postW, postReq)
+	if postW.Code != http.StatusCreated {
+		t.Fatalf("setup POST failed: %d %s", postW.Code, postW.Body.String())
+	}
+	if _, ok := security.GitCredentials.Deliver(namespace, "git-token-running"); !ok {
+		t.Fatalf("expected a live grant before stopping the session")
+	}
+
+	stopReq, _ := http.NewRequest("POST", "/api/v1/vdi-sessions/git-token-running/stop", nil)
+	stopReq.Header.Set("X-User-Id", "brice")
+	stopW := httptest.NewRecorder()
+	r.ServeHTTP(stopW, stopReq)
+	if stopW.Code != http.StatusOK {
+		t.Fatalf("stop failed: %d %s", stopW.Code, stopW.Body.String())
+	}
+
+	if _, ok := security.GitCredentials.Deliver(namespace, "git-token-running"); ok {
+		t.Fatalf("expected the grant to be revoked after stopping the session")
+	}
+}
+
+// TestGitToken_RevokedOnDelete covers the plan's "DELETE /vdi-sessions/:id
+// révoque" case, isolated from the stop path: a grant can only exist on a
+// stopped session here because DeleteVdiSession itself requires
+// spec.running=false, so this seeds the grant directly rather than via the
+// stop endpoint (which already revokes on its own).
+func TestGitToken_RevokedOnDelete(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+
+	namespace := HashUserNamespace("brice")
+	store.mu.Lock()
+	store.sessions[namespace+"/git-token-to-delete"] = map[string]interface{}{
+		"id":     "git-token-to-delete",
+		"user":   "brice",
+		"status": v1alpha1.VdiSessionStatusStopped,
+	}
+	store.mu.Unlock()
+
+	if _, err := security.GitCredentials.Issue("brice", namespace, "git-token-to-delete", "vdi-brice"); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	if _, ok := security.GitCredentials.Deliver(namespace, "git-token-to-delete"); !ok {
+		t.Fatalf("expected a live grant before deleting the session")
+	}
+
+	delReq, _ := http.NewRequest("DELETE", "/api/v1/vdi-sessions/git-token-to-delete", nil)
+	delReq.Header.Set("X-User-Id", "brice")
+	delW := httptest.NewRecorder()
+	r.ServeHTTP(delW, delReq)
+	if delW.Code != http.StatusOK {
+		t.Fatalf("delete failed: %d %s", delW.Code, delW.Body.String())
+	}
+
+	if _, ok := security.GitCredentials.Deliver(namespace, "git-token-to-delete"); ok {
+		t.Fatalf("expected the grant to be revoked after deleting the session")
+	}
+}
+
+// TestGitToken_StartDoesNotResurrectRevokedGrant covers the plan's "POST
+// /start ne ressuscite pas" case: restarting a session after an
+// inactivity/manual stop must not bring back the credential the stop
+// revoked - a fresh POST git-token is required.
+func TestGitToken_StartDoesNotResurrectRevokedGrant(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+	seedGitTokenTestSessions(t)
+
+	namespace := HashUserNamespace("brice")
+
+	postReq, _ := http.NewRequest("POST", "/api/v1/vdi-sessions/git-token-running/git-token", nil)
+	postReq.Header.Set("Authorization", "Bearer mock-token-brice")
+	postW := httptest.NewRecorder()
+	r.ServeHTTP(postW, postReq)
+	if postW.Code != http.StatusCreated {
+		t.Fatalf("setup POST failed: %d %s", postW.Code, postW.Body.String())
+	}
+
+	stopReq, _ := http.NewRequest("POST", "/api/v1/vdi-sessions/git-token-running/stop", nil)
+	stopReq.Header.Set("X-User-Id", "brice")
+	stopW := httptest.NewRecorder()
+	r.ServeHTTP(stopW, stopReq)
+	if stopW.Code != http.StatusOK {
+		t.Fatalf("stop failed: %d %s", stopW.Code, stopW.Body.String())
+	}
+
+	startReq, _ := http.NewRequest("POST", "/api/v1/vdi-sessions/git-token-running/start", nil)
+	startReq.Header.Set("X-User-Id", "brice")
+	startW := httptest.NewRecorder()
+	r.ServeHTTP(startW, startReq)
+	if startW.Code != http.StatusOK {
+		t.Fatalf("start failed: %d %s", startW.Code, startW.Body.String())
+	}
+
+	if _, ok := security.GitCredentials.Deliver(namespace, "git-token-running"); ok {
+		t.Fatalf("expected Start to not resurrect the grant that Stop revoked")
+	}
+}

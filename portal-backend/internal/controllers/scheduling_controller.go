@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
+	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -281,6 +282,11 @@ func (c *SchedulingController) reconcilePreemption(ctx context.Context, now time
 			continue
 		}
 		slog.Info("Session stopped by preemption controller", "session", item.GetName())
+
+		// CAP-25: same as the sweeper's inactivity auto-stop - a preemption
+		// stop is another spec.running=false transition outside the HTTP
+		// handlers, so it must revoke any live git credential grant too.
+		security.GitCredentials.RevokeSession(ns, item.GetName())
 
 		// Clear status fields — re-read to get updated resourceVersion after spec update
 		fresh, readErr := c.DynamicClient.Resource(gvr.Session).Namespace(ns).Get(ctx, item.GetName(), metav1.GetOptions{})
