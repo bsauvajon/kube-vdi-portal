@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ import (
 
 	"kube-vdi/backend/internal/agent/activity"
 	"kube-vdi/backend/internal/agent/clipboard"
+	"kube-vdi/backend/internal/agent/gitcred"
 	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/kasmconfig"
 	"kube-vdi/backend/internal/agent/logstream"
@@ -56,6 +58,16 @@ type Config struct {
 }
 
 func main() {
+	// CAP-25: git invokes this same binary as its credential helper
+	// (git-credential-vdi, a 3-line wrapper dropped by cloud-init - see
+	// session_controller.go's buildCloudInitUserData), never the heartbeat
+	// loop below. This dispatch must run before loadConfig/signal setup:
+	// git expects a short-lived process that answers on stdout and exits,
+	// not a long-running daemon.
+	if len(os.Args) > 1 && os.Args[1] == "git-credential" {
+		os.Exit(runGitCredentialHelper(os.Args[2:], os.Stdin, os.Stdout))
+	}
+
 	cfg, err := loadConfig()
 	if err != nil {
 		slog.Error("failed to load configuration", "error", err)
@@ -66,6 +78,24 @@ func main() {
 	defer stop()
 
 	run(ctx, cfg)
+}
+
+// runGitCredentialHelper implements git's credential-helper protocol
+// (git-credential(1)) via internal/agent/gitcred: "get" prints
+// username=/password= from the cached tmpfs credential, "erase" deletes it,
+// "store" is a no-op. A missing verb is a silent success (exit 0, no
+// output) - git invokes helpers speculatively and a nonzero exit here would
+// abort the git operation entirely, not just fall through to the next
+// configured helper.
+func runGitCredentialHelper(args []string, in io.Reader, out io.Writer) int {
+	if len(args) < 1 {
+		return 0
+	}
+	if err := gitcred.Helper(args[0], gitcred.DefaultDir, in, out); err != nil {
+		slog.Error("git-credential helper failed", "verb", args[0], "error", err)
+		return 1
+	}
+	return 0
 }
 
 // run starts every leg of the agent and blocks until ctx is cancelled.
@@ -224,6 +254,25 @@ func loadConfig() (Config, error) {
 				Enabled:  enabled,
 				PosixUID: uid,
 				PosixGID: gid,
+			})
+		}
+		// CAP-25: only a desktop VMI has a git-credential-vdi helper for the
+		// interactive user to invoke - a headless batch VMI never wires this
+		// (VDI_BATCH_MODE branch below never touches ApplyGitAccess).
+		// PosixUID/PosixGID are bootstrapKasmConfig's defaults (1000/1000,
+		// same as every other identity default in this file) rather than the
+		// per-heartbeat KasmConfig's uid/gid: ApplyGitAccess only receives
+		// heartbeat.GitAccess, which carries no posix identity of its own.
+		cfg.Heartbeat.ApplyGitAccess = func(ga heartbeat.GitAccess) error {
+			return gitcred.Apply(gitcred.Config{
+				Dir:           gitcred.DefaultDir,
+				PosixUID:      bootstrapKasmConfig.PosixUID,
+				PosixGID:      bootstrapKasmConfig.PosixGID,
+				HomeMountPath: os.Getenv("HOME_MOUNT_PATH"),
+			}, ga.Active, gitcred.Access{
+				Username:  ga.Username,
+				Token:     ga.Token,
+				ExpiresAt: ga.ExpiresAt,
 			})
 		}
 		cfg.BootstrapKasmConfig = &bootstrapKasmConfig
