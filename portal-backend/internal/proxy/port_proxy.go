@@ -457,6 +457,17 @@ func servePortProxy(c *gin.Context, cfg PortProxyConfig, hostPort int, hostSlug 
 	}
 	c.Request.Host = targetURL.Host
 
+	// No route is registered for application-host paths, so the gin engine
+	// pre-sets its NoRoute status (404, see serveError) before this middleware
+	// runs. A WebSocket upgrade hijacks the connection and writes the 101
+	// straight onto it - never through gin's writer - so without this hint
+	// every successful WS request would be *logged* as 404. Hinting the
+	// writer is safe: gin's WriteHeader only records the status (WriteHeaderNow
+	// is what flushes bytes), so the Hijack() inside ReverseProxy still works.
+	if c.IsWebsocket() {
+		c.Writer.WriteHeader(http.StatusSwitchingProtocols)
+	}
+
 	// rp.ServeHTTP needs c.Writer directly (not wrapped, unlike the VNC
 	// path's plainResponseWriter): ReverseProxy requires the ResponseWriter
 	// to implement http.Hijacker to handle a 101 Switching Protocols
