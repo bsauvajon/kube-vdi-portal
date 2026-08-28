@@ -19,6 +19,19 @@ interface VdiSecret {
   value?: string;
 }
 
+// GitAccessStatus mirrors the token-free shape GET/POST/DELETE
+// /api/v1/vdi-sessions/:id/git-token return (internal/api/git_token_handler.go's
+// gitGrantStatusJSON) - the token itself never appears here, only in the
+// heartbeat leg delivered straight to the VM (CAP-25, D2).
+interface GitAccessStatus {
+  sessionId: string;
+  username?: string;
+  status: 'ACTIVE' | 'NONE';
+  expiresAt?: string;
+  remainingSeconds?: number;
+  deliveredToGuest?: boolean;
+}
+
 interface CustomImageItem {
   id: string;
   displayName: string;
@@ -236,6 +249,13 @@ export default function Dashboard() {
   const [deletingSecret, setDeletingSecret] = useState<Record<string, boolean>>({});
   const [secretError, setSecretError] = useState<string | null>(null);
   const [secretSuccess, setSecretSuccess] = useState<string | null>(null);
+
+  // States for the transient Git access panel (CAP-25)
+  const [gitAccess, setGitAccess] = useState<Record<string, GitAccessStatus>>({});
+  const [selectedGitSessionId, setSelectedGitSessionId] = useState('');
+  const [gitAccessBusy, setGitAccessBusy] = useState(false);
+  const [gitAccessError, setGitAccessError] = useState<string | null>(null);
+  const [gitTickNow, setGitTickNow] = useState(() => Date.now());
 
   // Batch jobs state
   const [batchJobs, setBatchJobs] = useState<VdiBatchJob[]>([]);
@@ -851,6 +871,91 @@ export default function Dashboard() {
     }
   }, [currentUser, getToken]);
 
+  // CAP-25: GET never carries the token itself, only status/expiry - the
+  // token is delivered straight to the VM over the heartbeat leg.
+  const fetchGitAccessStatus = useCallback(async (sessionId: string, signal?: AbortSignal) => {
+    if (!sessionId) return;
+    try {
+      const response = await fetch(`/api/v1/vdi-sessions/${sessionId}/git-token`, {
+        signal,
+        headers: {
+          'Authorization': `Bearer ${getToken()}`,
+          'X-User-Id': currentUser
+        }
+      });
+      if (!response.ok) return;
+      const res = await response.json();
+      if (!isMountedRef.current) return;
+      if (res && res.data) {
+        setGitAccess(prev => ({ ...prev, [sessionId]: res.data as GitAccessStatus }));
+      }
+    } catch (err) {
+      const error = err as Error;
+      if (error.name === 'AbortError') return;
+      console.error('Error fetching git access status:', error);
+    }
+  }, [currentUser, getToken]);
+
+  const handleActivateGitAccess = async () => {
+    if (!selectedGitSessionId) return;
+    setGitAccessBusy(true);
+    setGitAccessError(null);
+    try {
+      const response = await fetch(`/api/v1/vdi-sessions/${selectedGitSessionId}/git-token`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${getToken()}`,
+          'X-User-Id': currentUser
+        }
+      });
+      const res = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(res.error?.message || "Erreur lors de l'activation de l'accès Git.");
+      }
+      if (isMountedRef.current && res.data) {
+        setGitAccess(prev => ({ ...prev, [selectedGitSessionId]: res.data as GitAccessStatus }));
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setGitAccessError((err as Error).message || 'Erreur inconnue.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setGitAccessBusy(false);
+      }
+    }
+  };
+
+  const handleRevokeGitAccess = async () => {
+    if (!selectedGitSessionId) return;
+    setGitAccessBusy(true);
+    setGitAccessError(null);
+    try {
+      const response = await fetch(`/api/v1/vdi-sessions/${selectedGitSessionId}/git-token`, {
+        method: 'DELETE',
+        headers: {
+          'Authorization': `Bearer ${getToken()}`,
+          'X-User-Id': currentUser
+        }
+      });
+      const res = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(res.error?.message || "Erreur lors de la révocation de l'accès Git.");
+      }
+      if (isMountedRef.current) {
+        setGitAccess(prev => ({ ...prev, [selectedGitSessionId]: { sessionId: selectedGitSessionId, status: 'NONE' } }));
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        setGitAccessError((err as Error).message || 'Erreur inconnue.');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setGitAccessBusy(false);
+      }
+    }
+  };
+
   const fetchBatchJobs = useCallback(async (signal?: AbortSignal) => {
     try {
       const response = await fetch('/api/v1/batch-jobs', {
@@ -1066,6 +1171,40 @@ export default function Dashboard() {
       };
     }
   }, [activeTab, fetchSecrets]);
+
+  // Default the Git access panel's session picker to the first Running
+  // session once the Config tab is open, without fighting the user's own
+  // selection afterwards.
+  useEffect(() => {
+    if (activeTab !== 'config' || selectedGitSessionId) return;
+    const running = sessions.find(s => s.status?.status === VdiSessionStatusRunning);
+    if (running?.metadata?.name) {
+      setSelectedGitSessionId(running.metadata.name);
+    }
+  }, [activeTab, sessions, selectedGitSessionId]);
+
+  // Git access status: an immediate fetch plus a 30s resync (one heartbeat
+  // cycle) so a revocation or expiry the backend already knows about shows
+  // up here without a page reload.
+  useEffect(() => {
+    if (activeTab !== 'config' || !selectedGitSessionId) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => fetchGitAccessStatus(selectedGitSessionId, controller.signal), 0);
+    const interval = setInterval(() => fetchGitAccessStatus(selectedGitSessionId, controller.signal), 30_000);
+    return () => {
+      clearTimeout(timer);
+      clearInterval(interval);
+      controller.abort();
+    };
+  }, [activeTab, selectedGitSessionId, fetchGitAccessStatus]);
+
+  // Local 1s ticker so the "expires in Nmin" countdown moves smoothly
+  // between the 30s resyncs above, scoped to the Config tab only.
+  useEffect(() => {
+    if (activeTab !== 'config') return;
+    const interval = setInterval(() => setGitTickNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [activeTab]);
 
   // Batch jobs are polled for both the 'batch' tab (its own list) and the
   // 'vdi' tab (per-session running-job counts) — a single shared hook call
@@ -2554,6 +2693,92 @@ export default function Dashboard() {
                     )}
                   </div>
                 </div>
+              </div>
+            </div>
+
+            <div className="card-panel">
+              <h2 className="panel-title">Accès Git</h2>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+                  Le jeton est délivré directement à votre VM, n'est jamais affiché ici ni écrit sur votre espace NFS, et expire au bout de 15 minutes.
+                </p>
+
+                {gitAccessError && (
+                  <div style={{ padding: '10px 14px', backgroundColor: 'var(--error-bg)', border: '1px solid rgba(239, 68, 68, 0.2)', borderRadius: 'var(--radius-md)', color: '#fca5a5', fontSize: '0.8rem' }}>
+                    {gitAccessError}
+                  </div>
+                )}
+
+                {(() => {
+                  const runningSessions = sessions.filter(s => s.status?.status === VdiSessionStatusRunning);
+                  if (runningSessions.length === 0) {
+                    return (
+                      <div style={{ color: 'var(--text-muted)', fontSize: '0.85rem', fontStyle: 'italic' }}>
+                        Démarrez une session VDI pour activer l'accès Git temporaire.
+                      </div>
+                    );
+                  }
+
+                  const status = gitAccess[selectedGitSessionId];
+                  const isActive = status?.status === 'ACTIVE';
+                  const remainingSeconds = isActive && status?.expiresAt
+                    ? Math.max(0, Math.round((new Date(status.expiresAt).getTime() - gitTickNow) / 1000))
+                    : 0;
+                  const remainingMinutes = Math.floor(remainingSeconds / 60);
+                  const remainingSecondsPart = remainingSeconds % 60;
+
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                      <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+                        <select
+                          value={selectedGitSessionId}
+                          onChange={(e) => setSelectedGitSessionId(e.target.value)}
+                          disabled={gitAccessBusy}
+                          style={{
+                            backgroundColor: '#121214',
+                            border: '1px solid var(--border)',
+                            borderRadius: 'var(--radius-md)',
+                            padding: '8px 12px',
+                            color: 'var(--text)',
+                            fontSize: '0.85rem'
+                          }}
+                        >
+                          {runningSessions.map(s => (
+                            <option key={s.metadata?.name} value={s.metadata?.name}>
+                              {s.spec.displayName || s.metadata?.name}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={gitAccessBusy || !selectedGitSessionId}
+                          onClick={handleActivateGitAccess}
+                          style={{ padding: '8px 14px', fontSize: '0.8rem' }}
+                        >
+                          {gitAccessBusy ? '...' : (isActive ? 'Régénérer (15 min)' : 'Activer (15 min)')}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          disabled={gitAccessBusy || !isActive}
+                          onClick={handleRevokeGitAccess}
+                          style={{ padding: '8px 14px', fontSize: '0.8rem' }}
+                        >
+                          Révoquer
+                        </button>
+                      </div>
+
+                      <div style={{ fontSize: '0.8rem', color: isActive ? '#a7f3d0' : 'var(--text-muted)' }}>
+                        {isActive
+                          ? `Actif — expire dans ${remainingMinutes}m ${remainingSecondsPart.toString().padStart(2, '0')}s${status?.deliveredToGuest ? '' : ' (en attente de livraison à la VM)'}`
+                          : 'Aucun accès Git actif pour cette session.'}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           </div>
