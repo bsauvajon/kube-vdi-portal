@@ -1,4 +1,4 @@
-.PHONY: init generate-types run-frontend run-operator run-backend local-up-k3d local-up-k3s local-up-oidc local-down-k3d local-down-k3s local-status clean validate-production-packaging build-customizer-image build-base-image-builder-image build-base-image-k3s
+.PHONY: init generate-types run-frontend run-operator run-backend local-up-k3d local-up-k3s local-up-oidc local-down-k3d local-down-k3s local-status clean validate-production-packaging build-customizer-image build-base-image-builder-image build-base-image-k3s e2e-port-proxy
 
 # Point every kubectl below at the cluster this repo actually manages. Without
 # it they inherit the user's default context, which is typically some unrelated
@@ -108,6 +108,13 @@ clean:
 validate-production-packaging:
 	@chmod +x scripts/validate-production-packaging.sh
 	@bash scripts/validate-production-packaging.sh
+
+# CAP-14 (issue #13): e2e du proxy de port applicatif en mode mock, sans
+# cluster ni VM réelle (le mock place ip=127.0.0.1 sur les sessions
+# démarrées, un stub local joue le service applicatif). Prérequis : go, curl.
+e2e-port-proxy:
+	@chmod +x scripts/e2e-port-proxy.sh
+	@bash scripts/e2e-port-proxy.sh
 
 build-customizer-image:
 	@chmod +x scripts/build-customizer-image.sh
