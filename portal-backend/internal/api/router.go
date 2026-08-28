@@ -221,6 +221,14 @@ func SetupRouter() *gin.Engine {
 			v1.GET("/internal/tunnel/connect", proxy.HandleTunnelConnect)
 		}
 
+		// Git credential introspection (CAP-25, §2.8): the accroche point for
+		// a future git remote to validate a presented token, trusted by
+		// network position like the tunnel routes above. Off by default - it
+		// is an availability oracle for a bearer token.
+		if GitCredentialIntrospectionEnabled() {
+			v1.POST("/internal/git-credential/introspect", IntrospectGitCredential)
+		}
+
 		// Stream-authenticated routes (uses dedicated StreamAuthMiddleware).
 		// Both log streams are SSE: the handler returns only when the client
 		// disconnects, so they are excluded from HTTP duration metrics
@@ -244,6 +252,9 @@ func SetupRouter() *gin.Engine {
 			secured.POST("/vdi-sessions/:id/restart", RestartVdiSession)
 			secured.POST("/vdi-sessions/:id/tier", UpdateVdiSessionTier)
 			secured.POST("/vdi-sessions/:id/vnc-token", GenerateVncSessionToken)
+			secured.POST("/vdi-sessions/:id/git-token", GenerateGitToken)
+			secured.GET("/vdi-sessions/:id/git-token", GetGitTokenStatus)
+			secured.DELETE("/vdi-sessions/:id/git-token", RevokeGitToken)
 			secured.GET("/approved-snippets", GetApprovedSnippets)
 			secured.POST("/custom-images", CreateCustomImage)
 			secured.GET("/custom-images", GetCustomImages)
