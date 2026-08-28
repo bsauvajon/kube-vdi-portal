@@ -935,6 +935,30 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 		Permissions: "0644",
 		Content:     agentSystemdUnit(safeHome),
 	})
+
+	// CAP-25: declare the git-credential-vdi helper to every git invocation
+	// on the guest. Both files are on the containerDisk's ephemeral overlay
+	// (never the NFS home) and carry no secret of their own - the wrapper
+	// just execs the agent binary's own "git-credential" subcommand, which
+	// reads the transient credential from /run/vdi (tmpfs) at call time.
+	// Inert without a live grant: with no cached file, the helper answers
+	// nothing and git falls through to its other configured helpers -
+	// zero-regression for the pre-existing user-secrets SSH-key flow.
+	config.WriteFiles = append(config.WriteFiles,
+		CloudInitWriteFile{
+			Path:        "/usr/local/bin/git-credential-vdi",
+			Owner:       "root:root",
+			Permissions: "0755",
+			Content:     "#!/bin/sh\nexec " + agentBinaryPath + " git-credential \"$@\"\n",
+		},
+		CloudInitWriteFile{
+			Path:        "/etc/gitconfig",
+			Owner:       "root:root",
+			Permissions: "0644",
+			Content:     "[credential]\n\thelper = vdi\n",
+		},
+	)
+
 	config.RunCmd = append(config.RunCmd, "mkdir -p /opt/vdi")
 	if binaryURL := os.Getenv("AGENT_BINARY_URL"); binaryURL != "" {
 		// Epic 3 has not yet shipped a VM disk image with the binary
@@ -996,4 +1020,3 @@ func (c *SessionController) Start(ctx context.Context) {
 		}
 	}
 }
-
