@@ -18,6 +18,8 @@ ifeq ($(origin KUBECONFIG), undefined)
   KUBECONFIG := $(shell \
     if systemctl is-active --quiet k3s 2>/dev/null && [ -f /etc/rancher/k3s/k3s.yaml ]; then \
       echo /etc/rancher/k3s/k3s.yaml; \
+    elif systemctl is-active --quiet k3s 2>/dev/null && [ -f /etc/rancher/k3s/k3s.yml ]; then \
+      echo /etc/rancher/k3s/k3s.yml; \
     elif [ -f .k3d-kubeconfig ] && command -v k3d >/dev/null 2>&1 \
          && [ -n "$$(k3d cluster list --no-headers 2>/dev/null)" ]; then \
       echo "$(CURDIR)/.k3d-kubeconfig"; \
@@ -119,6 +121,7 @@ build-base-image-builder-image:
 # host-invasive scripts/build-base-image.sh (no host packages, no
 # /etc/rancher/k3s/registries.yaml rewrite, no k3s restart).
 build-base-image-k3s:
+	@kubectl apply -f deploy/local-k3s/base-image-build-netpol.yaml
 	@kubectl delete job/base-image-build -n kube-vdi --ignore-not-found
 	@kubectl apply -f deploy/local-k3s/base-image-build-job.yaml
 	@echo "==> Waiting for the build pod to be created..."
