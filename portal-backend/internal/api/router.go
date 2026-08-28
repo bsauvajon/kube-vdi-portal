@@ -140,6 +140,14 @@ func SetupRouter() *gin.Engine {
 	// Snapshotted here, like allowedOrigins: tests that change the operator
 	// allowlists must rebuild the router for the change to take effect.
 	operatorCfg := security.NewOperatorConfigFromEnv()
+
+	// Application-port proxy (issue #13 / CAP-14). Snapshotted the same way,
+	// so GeneratePortAccessToken/GetPortProxyConfig and the proxy middleware
+	// always agree on the same domain/whitelist for the process lifetime.
+	portProxyCfg := proxy.NewPortProxyConfigFromEnv()
+	PortProxyDomain = portProxyCfg.Domain
+	PortProxyPolicy = portProxyCfg.Policy
+	PortProxyTokenTTL = portProxyCfg.TokenTTL
 	// gin.New() + explicit middleware order instead of gin.Default():
 	// metricsMiddleware must run OUTSIDE gin.Recovery so that on a handler
 	// panic Recovery sets the 500 status BEFORE the middleware's deferred
@@ -167,6 +175,16 @@ func SetupRouter() *gin.Engine {
 
 		c.Next()
 	})
+
+	// Application-port proxy (issue #13 / CAP-14): owns whole hostnames, not
+	// paths ("<port>-<slug>.<PORT_PROXY_DOMAIN>"), so it must run before any
+	// /api/v1 route matching. It falls through (c.Next()) for the portal's
+	// own Host, so mounting it unconditionally would be harmless, but it is
+	// gated on Enabled() anyway: fail-closed when PORT_PROXY_DOMAIN is unset.
+	if portProxyCfg.Enabled() {
+		proxy.SetPortSessionAuthority(TokenVerifier)
+		r.Use(proxy.PortProxyMiddleware(portProxyCfg))
+	}
 
 	// Health Check Group
 	r.GET("/api/v1/health", func(c *gin.Context) {
@@ -244,6 +262,8 @@ func SetupRouter() *gin.Engine {
 			secured.POST("/vdi-sessions/:id/restart", RestartVdiSession)
 			secured.POST("/vdi-sessions/:id/tier", UpdateVdiSessionTier)
 			secured.POST("/vdi-sessions/:id/vnc-token", GenerateVncSessionToken)
+			secured.POST("/vdi-sessions/:id/port-token", GeneratePortAccessToken)
+			secured.GET("/port-proxy/config", GetPortProxyConfig)
 			secured.GET("/approved-snippets", GetApprovedSnippets)
 			secured.POST("/custom-images", CreateCustomImage)
 			secured.GET("/custom-images", GetCustomImages)
