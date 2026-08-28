@@ -130,6 +130,58 @@ Résultat attendu : tous les pods `Running`/`Ready`, les deux Services avec des
 endpoints non vides, le health check renvoie `200`, et la racine du frontend
 renvoie `200`.
 
+## DNS et TLS wildcard (CAP-14)
+
+Le proxy de port applicatif expose les applications des VM sous
+`https://<port>-<slug>.<domaine>/` (voir `docs/usage/usage.md`). Cela exige
+un **wildcard DNS + TLS** sur le domaine du proxy (`PORT_PROXY_DOMAIN`, qui
+**peut** être le domaine du portail : portail sur `vdi.corp.internal`, apps
+sur `*.vdi.corp.internal` — la règle Ingress exacte l'emporte sur la règle
+wildcard).
+
+1. **DNS wildcard** : ajoutez un enregistrement `*.<domaine-du-proxy>` (A/AAAA
+   vers l'adresse de l'ingress, ou CNAME vers le host de l'ingress). Un
+   wildcard ne couvre **qu'un seul niveau** de label : `8888-<slug>.<domaine>`
+   est couvert, `a.b.<domaine>` ne l'est pas (et est refusé par le backend).
+2. **Certificat wildcard** : HTTP-01 ne peut pas émettre de wildcard — utilisez
+   un `Issuer` **DNS-01** (ex. route53, cloudflare, acme-dns). Exemple avec
+   cert-manager :
+   ```yaml
+   apiVersion: cert-manager.io/v1
+   kind: Certificate
+   metadata:
+     name: portal-wildcard
+     namespace: kube-vdi
+   spec:
+     secretName: __PORT_PROXY_TLS_SECRET_NAME__   # valeur de ingress.yaml
+     dnsNames:
+       - "*.vdi.corp.internal"
+     issuerRef:
+       name: letsencrypt-dns01
+       kind: ClusterIssuer
+   ```
+3. **Ingress** : la règle `*.__PORT_PROXY_DOMAIN__` de `deploy/production/
+   ingress.yaml` route **tout** le wildcard vers `portal-backend`, qui n'accepte
+   que les hosts `<port>-<32 hex>` et renvoie 404 sinon — le wildcard ne peut
+   donc pas servir le frontend ou la console sous un host contrefait.
+4. **Couplage whitelist ↔ NetworkPolicy** : `PORT_PROXY_ALLOWED_PORTS`
+   (configmap) et la liste de ports de l'egress `allow-frontend-to-backend`
+   (networkpolicy.yaml) doivent rester synchronisés — un port autorisé
+   applicativement mais absent de la policy donne un **502 silencieux**.
+5. **Vérification post-déploiement** :
+   ```bash
+   # 401 attendu sans cookie : prouve que le routage wildcard fonctionne ET
+   # que l'authentification est fermée
+   curl -s -o /dev/null -w '%{http_code}\n' https://8888-<slug>.<domaine>/
+   ```
+6. **Fallback path-based (non implémenté en v1)** : si le wildcard DNS/TLS est
+   impossible, l'alternative documentée est d'exposer les applications sous
+   `https://<domaine>/api/v1/vdi-sessions/<id>/port/<port>/…`. Non retenu pour
+   la v1 : les applications supposent la racine (URLs absolues, cookies,
+   WebSockets), une réécriture de chemin casse silencieusement — le coût
+   d'implémentation et de support n'est pas justifié tant que le wildcard est
+   disponible. Décision à reconsidérer si le wildcard s'avère indisponible.
+
 ## Rollback
 
 ```bash
