@@ -82,6 +82,61 @@ aux dépôts et API autorisés).
    dans `jwt_verifier.go`) — et `email`/`picture` ne sont publiés que depuis un
    token vérifié (JWKS).
 
+## Injection sécurisée d'identifiants Git (CAP-25, Chantier 1)
+
+Un identifiant Git **transitoire** (remotes HTTPS uniquement en v1) peut être
+accordé à une session à la demande, sans jamais transiter par le navigateur
+ni être persisté sur le NFS partagé.
+
+```
+navigateur ──POST /vdi-sessions/:id/git-token──▶ backend
+                                                   │ grant en mémoire (TTL 15 min,
+                                                   │ un seul grant vivant par session,
+                                                   │ rotation = invalidation)
+                                                   │
+   agent VM ──POST /internal/agent/heartbeat (30s)─▶│  (auth : credential agent per-VM)
+            ◀── data.gitAccess{active,username,token} ┘
+            └─▶ /run/vdi/git-credential.json (tmpfs, 0600, jamais le NFS)
+git clone https://forge/… ─▶ git-credential-vdi get ─▶ lit le fichier ─▶ username=/password=
+```
+
+- **Le grant vit uniquement dans `internal/security.GitCredentialStore`**
+  (RAM du process backend) : jamais une CRD, jamais un `Secret` Kubernetes,
+  jamais écrit dans le home NFS. `POST`/`GET`/`DELETE
+  /api/v1/vdi-sessions/:id/git-token` (OIDC) émettent/consultent/révoquent le
+  grant mais **ne renvoient jamais le token** — c'est le cœur du design :
+  le navigateur déclenche l'émission, il ne voit jamais le secret.
+- **Le seul canal qui transporte le token est la réponse du heartbeat**
+  (`HandleAgentHeartbeat`), déjà authentifié par le credential agent
+  per-VM existant (AD-2/Story 2.6) et déjà porteur d'un secret
+  (`vncPassword`) — pas de nouvelle classe d'exposition, mais c'est le point
+  exact qu'une revue sécurité doit examiner.
+- **Côté invité**, `internal/agent/gitcred` écrit le credential sous
+  `/run/vdi` (tmpfs, jamais le home NFS monté) ; le binaire agent expose une
+  sous-commande `git-credential`, déclarée à git via `/etc/gitconfig`
+  (`credential.helper = vdi`, sur l'overlay éphémère du `containerDisk`,
+  jamais `~/.gitconfig`).
+- **« Single-use » est réinterprété** : git HTTPS authentifie au moins deux
+  fois par opération (`GET info/refs` puis `POST git-upload-pack`/
+  `git-receive-pack`), donc un token consommé au premier usage casserait
+  `git clone`/`git push` eux-mêmes. La garantie retenue est : un seul grant
+  vivant par session, TTL 15 min imposé côté serveur (jamais fourni par le
+  client), rotation = invalidation immédiate de l'ancien token, révocation
+  immédiate côté backend et propagée côté invité en ≤ 30 s (un cycle
+  heartbeat).
+- **Point d'extension `GitCredentialIssuer`** (interne à
+  `internal/security`) : la seule implémentation v1 est `portalIssuer`, un
+  token opaque aléatoire validé uniquement par ce backend via
+  `POST /api/v1/internal/git-credential/introspect` (désactivé par défaut,
+  `GIT_CREDENTIAL_INTROSPECTION=true` pour l'activer). **Ce token n'a donc de
+  valeur que face à un remote qui interroge cet endpoint** — sans intégration
+  forge configurée, il ne donne pas accès à un GitHub/GitLab réel. Une v2
+  brancherait un `gitlabIssuer`/`githubAppIssuer` échangeant l'identité OIDC
+  de l'utilisateur contre un vrai credential scoped forge, sans autre
+  changement au reste du flux.
+- **Forwarding d'agent SSH** (l'autre moitié de CAP-25) reste hors
+  périmètre v1 — voir `docs/specs/specs.md`.
+
 ## Pipeline de build d'images
 
 1. `POST /api/v1/custom-images` crée une CRD `VdiCustomImage` (hachage SHA-256

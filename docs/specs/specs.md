@@ -41,7 +41,7 @@ arrière-plan dans des namespaces Kubernetes isolés.
 | CAP-22 | Transfert de fichiers (upload/download/parcours) du home via pod éphémère impersonnifié (UID/GID utilisateur), même VM arrêtée ; scan antivirus (ClamAV) avant commit |
 | CAP-23 | Console d'administration séparée (images de base, profils, GPO, logs) sur un chemin URL et un bundle distincts |
 | CAP-24 | Feedback optimiste immédiat de l'UI sur les changements d'état (masque la latence de la boucle KubeVirt) |
-| CAP-25 | Injection sécurisée d'identifiants Git (forwarding d'agent SSH en mémoire, tokens OIDC transitoires) sans exposition persistante de clés |
+| CAP-25 | Injection sécurisée d'identifiants Git (forwarding d'agent SSH en mémoire, tokens OIDC transitoires) sans exposition persistante de clés — **partiel** : remotes HTTPS livrés (Chantier 1), forwarding d'agent SSH et échange OIDC ↔ forge réels reportés en v2 (voir ci-dessous) |
 
 ## Contraintes
 
@@ -58,7 +58,15 @@ arrière-plan dans des namespaces Kubernetes isolés.
 - **Spike NFS obligatoire** : validation IOPS/scale du NFS sous 50+
   utilisateurs concurrents avant déploiement final.
 - **Sécurité Git** : forwarding d'agent SSH court et mapping d'identité OIDC
-  dynamique ; jamais de clés brutes en clair dans le NFS partagé.
+  dynamique ; jamais de clés brutes en clair dans le NFS partagé. **État
+  (Chantier 1, CAP-25) :** livré pour les remotes **HTTPS** uniquement — un
+  grant en mémoire (TTL 15 min, un seul grant vivant par session, rotation =
+  invalidation), délivré à la VM via le canal heartbeat existant, jamais au
+  navigateur, jamais sur le NFS (fichier invité sous tmpfs `/run/vdi`). Le
+  **forwarding d'agent SSH** et l'**échange OIDC ↔ forge réel** (le token n'a
+  de valeur que face à un remote qui interroge le backend via
+  `/api/v1/internal/git-credential/introspect`, désactivé par défaut) restent
+  en v2 — voir `docs/architecture/architecture.md`.
 - **Tailles restreintes par rôle OIDC** : pas de sliders personnalisés.
 - **Agent invité sortant uniquement** : heartbeat sortant (30 s), aucune écoute
   réseau entrante.

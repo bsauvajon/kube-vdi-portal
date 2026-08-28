@@ -157,5 +157,6 @@ All custom resources use API group `vdi.corp.internal/v1alpha1`. Definitions are
 | `OIDC_ISSUER` | Expected token issuer |
 | `OIDC_AUDIENCE` | Expected token audience |
 | `VDI_LOCAL_MODE` / `OIDC_LOCAL_MODE` | Force local/mock JWT mode |
+| `GIT_CREDENTIAL_INTROSPECTION` | `true` enables `POST /api/v1/internal/git-credential/introspect` (CAP-25); off by default |
 
 `make local-up` writes `.env.local` which `make run-backend` sources automatically.
