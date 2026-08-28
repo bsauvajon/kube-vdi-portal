@@ -1,7 +1,6 @@
 package security
 
 import (
-	"crypto/md5"
 	crypto_rand "crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -244,6 +243,10 @@ type JWTVerifier struct {
 	visualTokens     map[string]VisualToken
 	activeSessionsMu sync.RWMutex
 	activeSessions   map[string]ActiveSession
+	portTokensMu     sync.RWMutex
+	portTokens       map[string]PortGrant
+	portSessionsMu   sync.RWMutex
+	portSessions     map[string]PortGrant
 }
 
 // NewJWTVerifier initializes a new verifier.
@@ -258,6 +261,8 @@ func NewJWTVerifier(jwksURL, issuer, audience string, localMode bool) *JWTVerifi
 		minFetchInt:    10 * time.Second,
 		visualTokens:   make(map[string]VisualToken),
 		activeSessions: make(map[string]ActiveSession),
+		portTokens:     make(map[string]PortGrant),
+		portSessions:   make(map[string]PortGrant),
 	}
 }
 
@@ -842,11 +847,13 @@ func (v *JWTVerifier) StreamAuthMiddleware() gin.HandlerFunc {
 }
 
 // HashUserNamespace returns the namespaced prefix for a given user.
+//
+// The userId == "" special case is preserved on purpose: existing namespaces
+// and tests depend on it mapping to the literal "vdi-empty" rather than
+// "vdi-" + md5(""). Do not "simplify" this away.
 func HashUserNamespace(userId string) string {
 	if userId == "" {
 		return "vdi-empty"
 	}
-	h := md5.New()
-	h.Write([]byte(userId))
-	return fmt.Sprintf("vdi-%s", hex.EncodeToString(h.Sum(nil)))
+	return "vdi-" + UserHostSlug(userId)
 }
