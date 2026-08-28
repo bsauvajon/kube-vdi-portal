@@ -1,5 +1,12 @@
 # Ingress/domain configuration boundary. Set __DOMAIN__, __INGRESS_CLASS__ and
 # __TLS_SECRET_NAME__ per environment before applying (see docs/deployment/production.md).
+#
+# CAP-14 (issue #13): __PORT_PROXY_DOMAIN__ / __PORT_PROXY_TLS_SECRET_NAME__
+# wire the application-port proxy's wildcard host. __PORT_PROXY_DOMAIN__ MAY
+# equal __DOMAIN__ (portal on vdi.corp.internal, apps on *.vdi.corp.internal)
+# - that is the recommended deployment, and the exact-host rule above always
+# wins over the wildcard rule below. See docs/deployment/production.md's
+# "DNS et TLS wildcard (CAP-14)" section for the DNS-01 certificate walk-through.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -15,6 +22,9 @@ spec:
     - hosts:
         - "__DOMAIN__"
       secretName: "__TLS_SECRET_NAME__"
+    - hosts:
+        - "*.__PORT_PROXY_DOMAIN__"
+      secretName: "__PORT_PROXY_TLS_SECRET_NAME__"
   rules:
     - host: "__DOMAIN__"
       http:
@@ -48,5 +58,23 @@ spec:
             backend:
               service:
                 name: portal-frontend
+                port:
+                  name: http
+    # CAP-14 (issue #13): application-port proxy. This wildcard rule routes
+    # EVERY host under __PORT_PROXY_DOMAIN__ to portal-backend, which only
+    # accepts hosts matching "<port>-<32hex-slug>.__PORT_PROXY_DOMAIN__"
+    # (internal/proxy/port_proxy.go's parsePortHost) and returns 404 for
+    # anything else - so this rule cannot be used to reach the frontend or
+    # operator console under a spoofed application host. WebSocket timeouts
+    # are covered by the same proxy-read-timeout/proxy-send-timeout
+    # annotations above (they apply Ingress-wide, not per-rule).
+    - host: "*.__PORT_PROXY_DOMAIN__"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: portal-backend
                 port:
                   name: http

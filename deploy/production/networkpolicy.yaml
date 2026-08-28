@@ -109,6 +109,19 @@ spec:
       ports:
         - protocol: TCP
           port: 6901
+        # CAP-14 (issue #13) : proxy de port applicatif (internal/proxy/
+        # port_proxy.go). Garder synchronisé avec PORT_PROXY_ALLOWED_PORTS du
+        # configmap.yaml : un port autorisé ici mais absent de cette policy
+        # donnerait un 502 silencieux ; un port ajouté ici mais absent de la
+        # whitelist backend est inoffensif (403 applicatif).
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 8000
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 8888
 ---
 # Chantier 4 / docs/observability.md: lets an external Prometheus (running in
 # the monitoring namespace) scrape GET /metrics. /metrics carries no OIDC

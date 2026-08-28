@@ -37,3 +37,17 @@ data:
   # itself (HandleAgentBinaryDownload) so no extra NetworkPolicy is needed,
   # the zero-trust per-namespace policy already allows egress to portal-backend.
   AGENT_BINARY_URL: "http://portal-backend.kube-vdi.svc.cluster.local:8080/api/v1/internal/agent/binary"
+  # Proxy de port applicatif (CAP-14, issue #13). Vide => fonctionnalité
+  # désactivée (fail-closed) : le middleware n'est pas monté et
+  # POST /vdi-sessions/:id/port-token répond 503.
+  # Doit correspondre au host wildcard de ingress.yaml et au certificat
+  # wildcard associé (__PORT_PROXY_TLS_SECRET_NAME__).
+  PORT_PROXY_DOMAIN: "__PORT_PROXY_DOMAIN__"
+  # Whitelist D3. Toute modification doit être répercutée dans
+  # networkpolicy.yaml (egress backend -> namespaces VDI) : un port autorisé
+  # ici mais absent de la policy donne un 502 silencieux. Le port 22 est
+  # refusé en dur côté backend (internal/security/port_policy.go), quelle que
+  # soit cette valeur.
+  PORT_PROXY_ALLOWED_PORTS: "3000,8000,8080,8888"
+  PORT_PROXY_SESSION_TTL: "8h"
+  PORT_PROXY_IDLE_TTL: "30m"

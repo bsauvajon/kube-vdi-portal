@@ -112,6 +112,18 @@ patches:
       - op: add
         path: /data/KVM_ENABLED
         value: "true"
+      # CAP-14 (issue #13) : proxy de port applicatif. <port>-<slug>.<ip>.sslip.io
+      # résout vers l'IP du cluster via le DNS sauvage de sslip.io, donc aucune
+      # entrée DNS à créer ; la règle HostRegexp de ingressroute.yaml achemine
+      # ces hosts vers portal-backend. Le certificat auto-signé par défaut de
+      # Traefik ne couvre pas le wildcard : le navigateur affichera un
+      # avertissement (documenté dans docs/deployment/local.md).
+      - op: add
+        path: /data/PORT_PROXY_DOMAIN
+        value: "__LOCAL_HOST__"
+      - op: add
+        path: /data/PORT_PROXY_ALLOWED_PORTS
+        value: "3000,8000,8080,8888"
   # Keycloak tourne in-cluster (namespace keycloak, port 8080) : la règle
   # toFQDNs de production visait un IdP externe joignable en HTTPS. On la
   # remplace par une règle toEndpoints ciblant directement le pod Keycloak.
