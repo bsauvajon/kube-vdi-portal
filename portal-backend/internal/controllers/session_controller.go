@@ -162,6 +162,11 @@ type CloudInitWriteFile struct {
 	Owner       string `json:"owner,omitempty"`
 	Permissions string `json:"permissions,omitempty"`
 	Content     string `json:"content"`
+	// Append mirrors cloud-init's write_files append: true. CAP-25 review
+	// fix: /etc/gitconfig must be appended to, never clobbered - a base
+	// image may already provide one (corporate proxy, safe.directory,
+	// http.sslCAInfo, mirrors).
+	Append bool `json:"append,omitempty"`
 }
 
 // CloudInitConfig represents the structure of the cloud-init YAML.
@@ -944,6 +949,15 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 	// Inert without a live grant: with no cached file, the helper answers
 	// nothing and git falls through to its other configured helpers -
 	// zero-regression for the pre-existing user-secrets SSH-key flow.
+	//
+	// Review fixes: (1) the helper declaration is SCOPED to the HTTPS forge
+	// URL prefix (gitCredentialHelperConfig, driven by
+	// VDI_GIT_CREDENTIAL_FORGE_HOSTS), so git never presents the credential
+	// to an arbitrary remote; (2) append: true - a bare write_files would
+	// clobber an /etc/gitconfig provided by the base image (corporate
+	// proxy, safe.directory, internal CA, mirrors). The helper's own
+	// RequestAllowed gate (VDI_GIT_CREDENTIAL_HOSTS inside the guest) stays
+	// as defense in depth on top of this scoping.
 	config.WriteFiles = append(config.WriteFiles,
 		CloudInitWriteFile{
 			Path:        "/usr/local/bin/git-credential-vdi",
@@ -955,7 +969,8 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 			Path:        "/etc/gitconfig",
 			Owner:       "root:root",
 			Permissions: "0644",
-			Content:     "[credential]\n\thelper = vdi\n",
+			Append:      true,
+			Content:     gitCredentialHelperConfig(),
 		},
 	)
 
@@ -988,6 +1003,40 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 	}
 
 	return "#cloud-config\n" + string(yamlBytes), nil
+}
+
+// gitCredentialHelperConfig renders the scoped [credential "..."] sections
+// declaring the vdi helper for this deployment's forge hosts. Each host gets
+// its own section covering both https URLs: "https://<host>" and subpaths
+// ("https://<host>/org/repo.git" matches the prefix scope). The host list
+// comes from VDI_GIT_CREDENTIAL_FORGE_HOSTS (backend env var, substituted at
+// deploy time with the same list the agent receives via
+// VDI_GIT_CREDENTIAL_HOSTS). An empty list falls back to a reserved
+// .invalid scope: git matches no real URL against it, so the helper is
+// never invoked until the operator configures the variable (fail-closed),
+// and the helper's own RequestAllowed gate remains as defense in depth.
+func gitCredentialHelperConfig() string {
+	hosts := parseForgeHosts(os.Getenv("VDI_GIT_CREDENTIAL_FORGE_HOSTS"))
+	if len(hosts) == 0 {
+		return "[credential \"https://git-credential-helper.invalid\"]\n\thelper = vdi\n"
+	}
+	var b strings.Builder
+	for _, h := range hosts {
+		b.WriteString("[credential \"https://" + h + "\"]\n\thelper = vdi\n")
+	}
+	return b.String()
+}
+
+// parseForgeHosts splits a comma-separated host list, dropping empties;
+// entries are lowercased (DNS names are case-insensitive).
+func parseForgeHosts(raw string) []string {
+	var hosts []string
+	for _, h := range strings.Split(raw, ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
 }
 
 func (c *SessionController) initUserHomeDir(userID string, uid, gid int, skelPath string) error {

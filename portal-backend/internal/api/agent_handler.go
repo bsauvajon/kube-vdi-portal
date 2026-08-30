@@ -428,6 +428,10 @@ func HandleAgentHeartbeat(c *gin.Context) {
 	// credential" (internal/agent/gitcred). The token here is the only
 	// secret this handler adds to a response that already carries
 	// vncPassword over the same per-VM-authenticated channel.
+	// Cache-Control: no-store unconditionally (review fix): the response
+	// carries vncPassword even when no grant is active, and a conditional
+	// header's mere presence would otherwise signal grant existence.
+	c.Header("Cache-Control", "no-store")
 	gitAccess := gin.H{"active": false}
 	if grant, ok := security.GitCredentials.Deliver(namespace, name); ok {
 		gitAccess = gin.H{
@@ -436,9 +440,6 @@ func HandleAgentHeartbeat(c *gin.Context) {
 			"token":     grant.Token(),
 			"expiresAt": grant.ExpiresAt.UTC().Format(time.RFC3339),
 		}
-		// The token above is a bearer secret riding this response - never let
-		// an intermediary cache and replay it.
-		c.Header("Cache-Control", "no-store")
 	}
 
 	c.JSON(http.StatusOK, gin.H{

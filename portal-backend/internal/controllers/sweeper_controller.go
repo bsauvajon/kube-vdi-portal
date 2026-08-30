@@ -302,9 +302,12 @@ func (c *SweepingController) stopSession(ctx context.Context, ns, name string) {
 	slog.Info("Sweeper: idle session stopped", "session", name)
 
 	// CAP-25: an inactivity auto-stop must revoke any live git credential
-	// grant the same way the HTTP stop/restart/delete handlers do
+	// grant the same way the HTTP stop/delete handlers do
 	// (internal/api/session_handler.go) - otherwise a session restarted
 	// within the grant's 15-minute TTL would silently re-deliver it.
+	// NOTE (review fix): this intentionally does NOT mirror RestartVdiSession
+	// - restart does not revoke (deliberate: same VM, same owner, tmpfs is
+	// wiped by the reboot and the grant re-delivers on the next heartbeat).
 	security.GitCredentials.RevokeSession(ns, name)
 
 	// The auto-stop itself is now durable (spec.running=false persisted), so

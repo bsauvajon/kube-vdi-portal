@@ -9,8 +9,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 
 	"kube-vdi/backend/internal/metrics"
+	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -442,5 +445,52 @@ func TestEffectiveInactivityTimeout(t *testing.T) {
 		if got != tc.expected {
 			t.Errorf("effectiveInactivityTimeout(%d) = %v, want %v", tc.input, got, tc.expected)
 		}
+	}
+}
+
+// --- CAP-25 review fix: controller-side git grant revocation coverage ------
+
+// TestSweeperStopSession_RevokesGitGrant is the missing mirror of
+// TestGitToken_RevokedOnStop (review fix): the inactivity auto-stop path
+// (sweeper's stopSession) must revoke any live git credential grant, exactly
+// like the HTTP stop handler does - otherwise a session restarted within the
+// grant's TTL would silently re-deliver it.
+func TestSweeperStopSession_RevokesGitGrant(t *testing.T) {
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+
+	ns := security.HashUserNamespace("brice")
+	fakeScheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvr.Session: "VdiSessionList",
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(fakeScheme, gvrToListKind,
+		&unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "vdi.corp.internal/v1alpha1",
+				"kind":       "VdiSession",
+				"metadata":   map[string]interface{}{"name": "sess-sweep", "namespace": ns},
+				"spec":       map[string]interface{}{"running": true, "user": "brice"},
+				"status": map[string]interface{}{
+					"status":                string(v1alpha1.VdiSessionStatusRunning),
+					"inactivityWarningTime": "2026-01-01T00:00:00Z",
+					"inactivityDeadline":    time.Now().Add(-time.Minute).Format(time.RFC3339),
+				},
+			},
+		},
+	)
+	c := &SweepingController{DynamicClient: dyn}
+
+	if _, err := security.GitCredentials.Issue("brice", ns, "sess-sweep", "vdi-brice"); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	if _, ok := security.GitCredentials.Deliver(ns, "sess-sweep"); !ok {
+		t.Fatal("expected a live grant before the auto-stop")
+	}
+
+	c.stopSession(context.Background(), ns, "sess-sweep")
+
+	if _, ok := security.GitCredentials.Deliver(ns, "sess-sweep"); ok {
+		t.Error("expected the sweeper's auto-stop to revoke the git credential grant")
 	}
 }

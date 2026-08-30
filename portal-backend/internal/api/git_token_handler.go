@@ -174,6 +174,10 @@ func GenerateGitToken(c *gin.Context) {
 		return
 	}
 
+	// Distinguish activation (201 Created) from rotation (200 OK): see the
+	// response selection below.
+	hadActive := security.GitCredentials.Status(userId, namespace, name).Active
+
 	username := "vdi-" + ResolveUsername(c)
 	status, err := security.GitCredentials.Issue(userId, namespace, name, username)
 	if err != nil {
@@ -186,7 +190,15 @@ func GenerateGitToken(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusCreated, gin.H{"data": gitGrantStatusJSON(name, status)})
+	// Review fix: POST on an existing grant is a ROTATION (the store
+	// invalidates the previous token and mints a new one) - 200 OK, not 201
+	// Created. The UI can distinguish "activated" from "regenerated" via the
+	// delivered flag in the returned status.
+	w := http.StatusOK
+	if !hadActive {
+		w = http.StatusCreated
+	}
+	c.JSON(w, gin.H{"data": gitGrantStatusJSON(name, status)})
 }
 
 // GetGitTokenStatus handles GET /api/v1/vdi-sessions/:id/git-token.

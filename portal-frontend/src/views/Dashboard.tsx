@@ -1174,12 +1174,20 @@ export default function Dashboard() {
 
   // Default the Git access panel's session picker to the first Running
   // session once the Config tab is open, without fighting the user's own
-  // selection afterwards.
+  // selection afterwards (review fix): when the selected session leaves the
+  // Running set (stopped/failed), the <select> would visually fall back to
+  // the first option while the buttons still targeted the stale session
+  // (503 SESSION_NOT_RUNNING) - reset the selection instead.
   useEffect(() => {
-    if (activeTab !== 'config' || selectedGitSessionId) return;
-    const running = sessions.find(s => s.status?.status === VdiSessionStatusRunning);
-    if (running?.metadata?.name) {
-      setSelectedGitSessionId(running.metadata.name);
+    if (activeTab !== 'config') return;
+    const running = sessions.filter(s => s.status?.status === VdiSessionStatusRunning);
+    if (running.length === 0) {
+      if (selectedGitSessionId) setSelectedGitSessionId('');
+      return;
+    }
+    const stillRunning = running.some(s => s.metadata?.name === selectedGitSessionId);
+    if (!stillRunning) {
+      setSelectedGitSessionId(running[0].metadata?.name ?? '');
     }
   }, [activeTab, sessions, selectedGitSessionId]);
 

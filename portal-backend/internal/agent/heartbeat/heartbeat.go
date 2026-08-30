@@ -160,6 +160,16 @@ func Run(ctx context.Context, cfg Config) {
 		}
 
 		if cfg.ApplyGitAccess != nil {
+			// Review fix: an active=true grant with a missing/malformed
+			// expiresAt (zero time) would be written to disk and then
+			// immediately treated as expired by gitcred.Load - a credential
+			// file that can never work, with no log explaining why. Treat it
+			// as inactive instead: the next healthy heartbeat re-delivers it.
+			if result.gitAccess.Active && result.gitAccess.ExpiresAt.IsZero() {
+				slog.Warn("heartbeat: gitAccess active but expiresAt missing/malformed; treating as inactive",
+					"username", result.gitAccess.Username)
+				result.gitAccess.Active = false
+			}
 			// The token itself must never reach a log line - only whether
 			// application succeeded and whether a grant is active.
 			if err := cfg.ApplyGitAccess(result.gitAccess); err != nil {

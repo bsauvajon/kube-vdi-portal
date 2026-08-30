@@ -387,8 +387,14 @@ func TestBuildCloudInitUserData_DeclaresGitCredentialHelper(t *testing.T) {
 	if gitconfig == nil {
 		t.Fatalf("expected a write_files entry for /etc/gitconfig, got:\n%s", userData)
 	}
-	if !strings.Contains(gitconfig.Content, "helper = vdi") {
-		t.Errorf("expected /etc/gitconfig to declare 'helper = vdi', got:\n%s", gitconfig.Content)
+	// Review fix: /etc/gitconfig must be APPENDED to (a base image may
+	// already provide one), and the helper declaration must be scoped to
+	// forge URL prefixes rather than global.
+	if !gitconfig.Append {
+		t.Error("expected the /etc/gitconfig write_files entry to use append: true")
+	}
+	if !strings.Contains(gitconfig.Content, "[credential \"https://") {
+		t.Errorf("expected scoped [credential \"https://...\"] sections in /etc/gitconfig, got:\n%s", gitconfig.Content)
 	}
 
 	// Neither file may contain anything that looks like a delivered

@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -523,4 +524,35 @@ func TestReconcile_ConflictResolutionLogsWarning(t *testing.T) {
 	// Run preemption - should attempt to stop but handle conflict gracefully
 	afterDeadline := warningIssuedAt.Add(preemptionWarningDuration + time.Minute)
 	controller.reconcilePreemption(t.Context(), afterDeadline)
+}
+
+// TestReconcilePreemption_RevokesGitGrant is the preemption counterpart of
+// TestSweeperStopSession_RevokesGitGrant (CAP-25 review fix): the preemption
+// controller's stop path must revoke any live git credential grant, exactly
+// like the HTTP stop handler.
+func TestReconcilePreemption_RevokesGitGrant(t *testing.T) {
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+
+	session := newGPUSession("vdi-alice", "session-1", v1alpha1.VdiSessionStatusRunning, "1", true)
+	warningIssuedAt := time.Date(2026, 7, 8, 22, 0, 0, 0, time.UTC)
+	_ = unstructured.SetNestedField(session.Object, warningIssuedAt.Format(time.RFC3339), "status", "preemptionWarningTime")
+	_ = unstructured.SetNestedField(session.Object, warningIssuedAt.Add(preemptionWarningDuration).Format(time.RFC3339), "status", "preemptionDeadline")
+
+	client := newSchedulingFakeClient(session)
+	controller := NewSchedulingController(client)
+
+	if _, err := security.GitCredentials.Issue("alice", "vdi-alice", "session-1", "vdi-alice"); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	if _, ok := security.GitCredentials.Deliver("vdi-alice", "session-1"); !ok {
+		t.Fatal("expected a live grant before the preemption stop")
+	}
+
+	afterDeadline := warningIssuedAt.Add(preemptionWarningDuration + time.Minute)
+	controller.reconcilePreemption(t.Context(), afterDeadline)
+
+	if _, ok := security.GitCredentials.Deliver("vdi-alice", "session-1"); ok {
+		t.Error("expected the preemption stop to revoke the git credential grant")
+	}
 }

@@ -207,9 +207,12 @@ func (s *GitCredentialStore) Status(subject, namespace, sessionName string) GitG
 }
 
 // Revoke is the user-driven path: refuses when subject does not match.
+// Purges expired grants like every other store access (review fix: a DELETE
+// on an expired-but-unpurged grant answered REVOKED where GET answered NONE).
 func (s *GitCredentialStore) Revoke(subject, namespace, sessionName string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.purgeExpiredLocked()
 
 	key := gitGrantKey(namespace, sessionName)
 	grant, ok := s.grants[key]
@@ -222,10 +225,12 @@ func (s *GitCredentialStore) Revoke(subject, namespace, sessionName string) bool
 }
 
 // RevokeSession is the internal path (session stop/delete/idle-reclaim): no
-// subject check, because the caller already established ownership.
+// subject check, because the caller already established ownership. Purges
+// expired grants for the same REVOKED/NONE consistency as Revoke.
 func (s *GitCredentialStore) RevokeSession(namespace, sessionName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.purgeExpiredLocked()
 
 	key := gitGrantKey(namespace, sessionName)
 	if grant, ok := s.grants[key]; ok {

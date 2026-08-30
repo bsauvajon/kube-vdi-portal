@@ -26,6 +26,20 @@ import (
 // (CAP-25: no raw credential in clear text on the shared NFS).
 const DefaultDir = "/run/vdi"
 
+// AllowedGitHosts is the deployment-scoped allowlist of git forge hosts the
+// credential helper may answer for (review fix: the helper must never hand
+// the transient credential to an arbitrary remote - hostile submodule,
+// plain-http URL, redirected fetch). Empty by default: fail-closed, the
+// helper answers nothing until an operator explicitly lists the forge(s)
+// this deployment trusts, via the VDI_GIT_CREDENTIAL_HOSTS env var (parsed
+// in cmd/kube-vdi-agent). Only protocol=https is ever answered, on top of
+// this list.
+//
+// TODO(CAP-25 v2): derive the host from the backend-delivered grant itself
+// (issuer endpoint) instead of deployment configuration, so the two can
+// never drift.
+var AllowedGitHosts []string
+
 const credentialFileName = "git-credential.json"
 
 // tmpfsMagic is TMPFS_MAGIC from linux/magic.h, the f_type Statfs reports
@@ -100,6 +114,16 @@ func Apply(cfg Config, active bool, access Access) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	// MkdirAll does not tighten an already-existing directory (a base image
+	// shipping /run/vdi as 0755, e.g.): force 0700 so the guarantee is
+	// unconditional (review fix). nolint:gosec G302: a DIRECTORY needs the
+	// owner-execute bit (0700, not 0600) so the desktop user can traverse it
+	// to reach the 0600 credential file; 0700 is already the tightest safe
+	// directory permission.
+	//nolint:gosec // G302: directory permission - owner needs execute (traverse); see comment above
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
 	warnIfNotTmpfs(dir)
 	if err := chown(dir, int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
 		return err
@@ -158,18 +182,25 @@ func Load(dir string) (Access, bool) {
 // a no-op (the backend, not git, owns the credential's lifetime). Unknown
 // verbs and a missing file are silent successes - git must fall through to
 // its other helpers, not fail.
+//
+// Scoping (review fix): the "get" verb FIRST parses the stdin block git
+// feeds it and only answers when protocol=https AND host is on the forge
+// allowlist. Before this fix the helper answered any caller: with the
+// [credential] helper = vdi declaration, every clone/fetch - arbitrary
+// remote, hostile submodule, plain-http URL - would have received the
+// transient credential. AllowedGitHosts is the deployment's forge list
+// (agent config); an empty list means the helper never answers.
 func Helper(verb, dir string, in io.Reader, out io.Writer) error {
-	if in != nil {
-		// git always feeds the helper a key=value stdin block (host, path,
-		// protocol, ...); this helper's answer never depends on it - the
-		// backend, not the presented host/path, is the source of truth for
-		// whether a credential is valid - but stdin must still be drained so
-		// git's write doesn't block on a full pipe.
-		_, _ = io.Copy(io.Discard, in)
-	}
+	req := ParseCredentialRequest(in)
 
 	switch verb {
 	case "get":
+		if !RequestAllowed(req, AllowedGitHosts) {
+			// Foreign/untrusted remote (or plain http): answer nothing so
+			// git falls through to its other helpers. Silent by design -
+			// see runGitCredentialHelper's nonzero-exit warning.
+			return nil
+		}
 		access, ok := Load(dir)
 		if !ok {
 			return nil

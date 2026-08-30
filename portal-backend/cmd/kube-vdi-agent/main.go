@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,6 +56,33 @@ type Config struct {
 	BatchMode bool
 	LogAddr   string
 	LogPath   string
+}
+
+// posixIdentity is a minimal mutex-guarded (uid, gid) pair holder: the
+// heartbeat loop is sequential, but ownership of the git-credential file
+// must never be observed torn across the ApplyKasmConfig/ApplyGitAccess
+// hand-off (CAP-25 review fix). Falls back to (1000, 1000) - the same
+// bootstrap default as every other identity in this file - until the first
+// successful apply.
+type posixIdentity struct {
+	mu  sync.Mutex
+	uid int64
+	gid int64
+}
+
+func (a *posixIdentity) Store(uid, gid int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.uid, a.gid = uid, gid
+}
+
+func (a *posixIdentity) Load() (int64, int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.uid == 0 || a.gid == 0 {
+		return 1000, 1000
+	}
+	return a.uid, a.gid
 }
 
 func main() {
@@ -178,6 +206,18 @@ func loadConfig() (Config, error) {
 		apiBase = defaultAPIBase
 	}
 
+	// CAP-25 review fix: the git-credential helper only answers for these
+	// forge hosts (plus protocol=https, enforced unconditionally). Empty by
+	// default = fail-closed: git always falls through to its other helpers.
+	// Comma-separated, compared case-insensitively.
+	if raw := os.Getenv("VDI_GIT_CREDENTIAL_HOSTS"); raw != "" {
+		for _, h := range strings.Split(raw, ",") {
+			if h = strings.TrimSpace(h); h != "" {
+				gitcred.AllowedGitHosts = append(gitcred.AllowedGitHosts, strings.ToLower(h))
+			}
+		}
+	}
+
 	// VDI_INSECURE_TLS opts out of certificate verification against apiBase.
 	// It exists for self-signed-cert dev/sandbox deployments (session_
 	// controller.go only sets it when the operator's AGENT_INSECURE_TLS env
@@ -222,6 +262,13 @@ func loadConfig() (Config, error) {
 			Resolution:  defaultKasmResolution,
 			VncPassword: vncToken,
 		}
+		// appliedPosixIdentity remembers the UID/GID actually applied by the
+		// most recent ApplyKasmConfig (CAP-25 review fix): ApplyGitAccess
+		// fires during the SAME poll cycle and needs the same identity for
+		// /run/vdi ownership, but heartbeat.GitAccess carries no posix
+		// identity of its own. Race-free against tests regardless of the
+		// sequential heartbeat loop.
+		appliedPosixIdentity := &posixIdentity{}
 		cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
 			if kc.PosixUID == 0 {
 				kc.PosixUID = bootstrapKasmConfig.PosixUID
@@ -235,6 +282,7 @@ func loadConfig() (Config, error) {
 			if kc.VncPassword == "" {
 				kc.VncPassword = bootstrapKasmConfig.VncPassword
 			}
+			appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
 			return kasmconfig.Apply(kasmconfig.Config{
 				PosixUID:    kc.PosixUID,
 				PosixGID:    kc.PosixGID,
@@ -259,15 +307,18 @@ func loadConfig() (Config, error) {
 		// CAP-25: only a desktop VMI has a git-credential-vdi helper for the
 		// interactive user to invoke - a headless batch VMI never wires this
 		// (VDI_BATCH_MODE branch below never touches ApplyGitAccess).
-		// PosixUID/PosixGID are bootstrapKasmConfig's defaults (1000/1000,
-		// same as every other identity default in this file) rather than the
-		// per-heartbeat KasmConfig's uid/gid: ApplyGitAccess only receives
-		// heartbeat.GitAccess, which carries no posix identity of its own.
+		// PosixUID/PosixGID (review fix): use the identity ACTUALLY applied
+		// by the same heartbeat's ApplyKasmConfig (per-heartbeat
+		// kasmConfig.PosixUID/GID, from the session spec's OIDC POSIX
+		// claims), not bootstrapKasmConfig's 1000/1000 fallback - on an IdP
+		// publishing real UIDs the desktop user could not read /run/vdi
+		// (0700) and git would silently re-prompt.
 		cfg.Heartbeat.ApplyGitAccess = func(ga heartbeat.GitAccess) error {
+			uid, gid := appliedPosixIdentity.Load()
 			return gitcred.Apply(gitcred.Config{
 				Dir:           gitcred.DefaultDir,
-				PosixUID:      bootstrapKasmConfig.PosixUID,
-				PosixGID:      bootstrapKasmConfig.PosixGID,
+				PosixUID:      uid,
+				PosixGID:      gid,
 				HomeMountPath: os.Getenv("HOME_MOUNT_PATH"),
 			}, ga.Active, gitcred.Access{
 				Username:  ga.Username,
