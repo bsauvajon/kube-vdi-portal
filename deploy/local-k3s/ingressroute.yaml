@@ -41,3 +41,24 @@ spec:
       services:
         - name: portal-frontend
           port: 8080
+    # CAP-14 (issue #13) : proxy de port applicatif. <port>-<slug>.__LOCAL_HOST__
+    # (ex. 8888-<32hex>.<ip>.sslip.io) est routé vers portal-backend, qui
+    # n'accepte que les hosts "<port>-<32hex>" (internal/proxy/port_proxy.go)
+    # et répond 404 sinon. Priorité basse explicite : Traefik ordonne par
+    # longueur de règle et cette HostRegexp ne doit jamais concurrencer les
+    # règles Host() exactes ci-dessus.
+    #
+    # ⚠️ __LOCAL_HOST__ est substitué par scripts/local-setup-k3s.sh (IP externe
+    # + sslip.io) sans échappement regex : dans cette expression, `.` matche
+    # n'importe quel caractère. Inoffensif ici — le suffixe reste ancré par le
+    # `$` final — mais ne pas y voir un ancrage DNS strict.
+    # ⚠️ Syntaxe Traefik v3 (HostRegexp + regex Go). En v2, la forme serait
+    # HostRegexp(`{sub:[0-9]+-[0-9a-f]{32}}.apps.__LOCAL_HOST__`).
+    # Le domaine proxy est apps.__LOCAL_HOST__ (kustomization.yaml, review
+    # fix : PAS __LOCAL_HOST__ lui-même, qui est le host du portail).
+    - kind: Rule
+      match: HostRegexp(`^[0-9]+-[0-9a-f]{32}\.apps\.__LOCAL_HOST__$`)
+      priority: 10
+      services:
+        - name: portal-backend
+          port: 8080

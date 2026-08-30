@@ -184,6 +184,13 @@ export DEV_MODE=true
 # OPERATOR_EMAILS/OIDC_OPERATOR_GROUP restent vides : sans IdP réel, aucune
 # claim email/groups n'est vérifiable ici.
 export OPERATOR_SUBJECTS="demo"
+# Proxy de port applicatif (CAP-14, issue #13). localtest.me et tous ses
+# sous-domaines résolvent vers 127.0.0.1 : aucune entrée /etc/hosts n'est
+# nécessaire. Le backend écoute en clair sur :8080, d'où l'URL
+# http://<port>-<slug>.vdi.localtest.me:8080/ (cookie Secure désactivé en
+# HTTP pur, cf. internal/proxy/port_proxy.go secureCookie).
+export PORT_PROXY_DOMAIN="vdi.localtest.me"
+export PORT_PROXY_ALLOWED_PORTS="3000,8000,8080,8888"
 EOF
 echo "  [OK] .env.local généré."
 echo ""

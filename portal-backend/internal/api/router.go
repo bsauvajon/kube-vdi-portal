@@ -48,8 +48,9 @@ func CrossClusterModeEnabled() bool {
 // usual sense: hijacked WebSocket (VNC) and SSE (build/batch job logs)
 // handlers only return when the connection closes, so their durations are
 // minutes-to-hours long and would saturate the histogram's DefBuckets (max
-// 10s) - see the review of the Chantier 4 PR.
-const metricsSkipKey = "metrics.skip"
+// 10s) - see the review of the Chantier 4 PR. Aliased from proxy.MetricsSkipKey
+// so the port-proxy middleware and this package share one spelling.
+const metricsSkipKey = proxy.MetricsSkipKey
 
 // skipMetrics flags a route so metricsMiddleware does not record it.
 func skipMetrics() gin.HandlerFunc {
@@ -140,6 +141,14 @@ func SetupRouter() *gin.Engine {
 	// Snapshotted here, like allowedOrigins: tests that change the operator
 	// allowlists must rebuild the router for the change to take effect.
 	operatorCfg := security.NewOperatorConfigFromEnv()
+
+	// Application-port proxy (issue #13 / CAP-14). Snapshotted the same way,
+	// so GeneratePortAccessToken/GetPortProxyConfig and the proxy middleware
+	// always agree on the same domain/whitelist for the process lifetime.
+	portProxyCfg := proxy.NewPortProxyConfigFromEnv()
+	PortProxyDomain = portProxyCfg.Domain
+	PortProxyPolicy = portProxyCfg.Policy
+	PortProxyTokenTTL = portProxyCfg.TokenTTL
 	// gin.New() + explicit middleware order instead of gin.Default():
 	// metricsMiddleware must run OUTSIDE gin.Recovery so that on a handler
 	// panic Recovery sets the 500 status BEFORE the middleware's deferred
@@ -147,8 +156,35 @@ func SetupRouter() *gin.Engine {
 	// counted as 200 (or not at all).
 	r := gin.New()
 	r.Use(metricsMiddleware())
+	// Redact the single-use /__vdi/auth token from the access log (CAP-14
+	// review fix, follow-up of the follow-up): gin.Logger snapshots
+	// c.Request.URL.RawQuery BEFORE c.Next(), so this middleware MUST be
+	// mounted BEFORE gin.Logger - mounted after, the redaction had no
+	// effect on the log line (caught by the reviewer's second pass). The
+	// handler still receives the original query via the context stash.
+	if portProxyCfg.Enabled() {
+		r.Use(proxy.RedactPortAuthMiddleware())
+	}
 	r.Use(gin.Logger())
 	r.Use(gin.Recovery())
+
+	// Application-port proxy (issue #13 / CAP-14): owns whole hostnames, not
+	// paths ("<port>-<slug>.<PORT_PROXY_DOMAIN>"), so it must run before any
+	// /api/v1 route matching. It is mounted BEFORE the CORS middleware: the
+	// CORS handler would otherwise (a) short-circuit every OPTIONS to the
+	// portal's 204 - breaking preflights between two exposed application
+	// ports, which are cross-origin to each other - and (b) stamp
+	// Access-Control-Allow-* onto proxied responses, duplicating the
+	// application's own CORS headers (two Allow-Origin values => the browser
+	// rejects the whole response). The port proxy answers portal-host requests
+	// with c.Next(), so the CORS middleware still runs for the portal itself.
+	// It falls through (c.Next()) for the portal's own Host, so mounting it
+	// unconditionally would be harmless, but it is gated on Enabled() anyway:
+	// fail-closed when PORT_PROXY_DOMAIN is unset.
+	if portProxyCfg.Enabled() {
+		proxy.SetPortSessionAuthority(TokenVerifier)
+		r.Use(proxy.PortProxyMiddleware(portProxyCfg))
+	}
 
 	// CORS Middleware
 	r.Use(func(c *gin.Context) {
@@ -255,6 +291,8 @@ func SetupRouter() *gin.Engine {
 			secured.POST("/vdi-sessions/:id/git-token", GenerateGitToken)
 			secured.GET("/vdi-sessions/:id/git-token", GetGitTokenStatus)
 			secured.DELETE("/vdi-sessions/:id/git-token", RevokeGitToken)
+			secured.POST("/vdi-sessions/:id/port-token", GeneratePortAccessToken)
+			secured.GET("/port-proxy/config", GetPortProxyConfig)
 			secured.GET("/approved-snippets", GetApprovedSnippets)
 			secured.POST("/custom-images", CreateCustomImage)
 			secured.GET("/custom-images", GetCustomImages)

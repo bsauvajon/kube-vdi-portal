@@ -92,6 +92,47 @@ toute la durée de vie du compte.
 > désactivé par défaut) — sans intégration forge configurée côté opérateur,
 > l'activation ne donne pas d'accès à un GitHub/GitLab réel.
 
+### 8. Exposer un port applicatif (CAP-14)
+
+Un service HTTP/WebSocket qui écoute dans votre VM sur un port **autorisé**
+peut être exposé derrière une URL publique dédiée, sans passer par le bureau :
+
+1. Démarrez votre application dans la VM sur l'un des ports autorisés
+   (par défaut : **3000, 8000, 8080, 8888** — la liste est configurée par
+   l'administrateur, cf. `PORT_PROXY_ALLOWED_PORTS`). Exemple :
+   `python3 -m http.server 8888`.
+2. Ouvrez l'accès au port via l'API — `POST /api/v1/vdi-sessions/<id>/port-token`
+   avec `{"port": 8888}` (le bouton d'ouverture dans le portail est prévu en
+   itération suivante) : le backend génère un **lien d'accès à usage unique**
+   (valable 60 s) de la forme `https://<port>-<slug>.<domaine>/`.
+3. Ouvrez le lien : il échange le jeton contre un **cookie de session**
+   (8 h max, renouvelé par l'activité) puis vous arrive sur la racine de
+   l'application. Les WebSockets (ex. serveurs de dev, Jupyter, HMR) sont
+   proxifiés de la même façon.
+
+Règles et limites :
+
+- L'accès est **strictement personnel** : le lien/cookie n'est valable que
+  pour votre session VDI et votre compte. Une fois le jeton consommé (première
+  ouverture du lien), le partager ne donne aucun accès — et le cookie n'est
+  jamais envoyé à un autre hôte. **Attention** : dans la fenêtre de validité
+  du jeton (60 s), quiconque ouvre le lien d'accès obtient le cookie et donc
+  un accès à votre application — ne transmettez le lien qu'au canal que vous
+  maîtrisez, et laissez-le expirer s'il a fuité.
+- **SSH (port 22) reste interdit**, ainsi que tout port hors liste blanche.
+- L'URL s'affiche dans l'historique du navigateur ; le **jeton** est à usage
+  unique mais conservez le lien privé tant que l'application est exposée.
+  Variante sans jeton dans l'URL (scripts) : envoyer le jeton via l'en-tête
+  `Authorization: Bearer <jeton>` sur `POST /__vdi/auth` — la query `token=…`
+  est de toute façon masquée (`token=REDACTED`) dans les logs du backend, mais
+  les logs de l'ingress voient l'URL d'origine une fois.
+- Arrêter la VM ou fermer l'accès (`POST /__vdi/logout` sur l'hôte applicatif)
+  révoque immédiatement la session côté backend ; côté VM, la coupure est
+  effective au plus tard au prochain cycle de heartbeat (~30 s). Noter
+  qu'arrêter la VM **ne révoque pas** la session : le cookie reste valide et
+  redevient utilisable au redémarrage (réponses 503 SESSION_NOT_RUNNING
+  entre-temps) — seul `POST /__vdi/logout` révoque.
+
 ## Bonnes pratiques
 
 - **Sessions inactives** : une session sans activité clavier/souris ni

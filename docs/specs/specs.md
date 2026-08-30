@@ -30,7 +30,7 @@ arrière-plan dans des namespaces Kubernetes isolés.
 | CAP-11 | Parité d'environnement : le job batch boote sur la même image et monte le même home NFS, écrit dans `/home` |
 | CAP-12 | L'arrêt de la session interactive ne coupe pas les jobs batch en cours (VMI headless continue) |
 | CAP-13 | Suivi stdout/stderr des jobs sans bureau : streaming via l'agent invité sur le canal tunnel `DIAL_REQ` |
-| CAP-14 | Proxy de port applicatif : URL `https://<port>-<user-id>.<domaine>` → HTTP/WebSocket proxifié vers la VM (déféré en MVP) |
+| CAP-14 | Proxy de port applicatif : URL `https://<port>-<slug>.<domaine>` → HTTP/WebSocket proxifié vers la VM du propriétaire (whitelist de ports, SSRF verrouillé, WS inclus ; voir `docs/usage/usage.md` — « Exposer un port applicatif ») |
 | CAP-15 | Isolation par namespace dédié par utilisateur (VM, jobs, sidecars) |
 | CAP-16 | Blocage réseau inter-utilisateurs via `NetworkPolicy` ; egress restreint aux dépôts/API autorisés |
 | CAP-17 | Télémétrie d'activité et d'utilisation (clavier/souris, CPU/GPU) remontée par un agent in-VM |
@@ -53,8 +53,7 @@ arrière-plan dans des namespaces Kubernetes isolés.
   bureau graphique du navigateur ou le proxy de port sécurisé.
 - **Namespace dédié** pour toutes les ressources VDI.
 - **Exclusions MVP** : audit visuel temps réel (DLP) — le framework GPO est en
-  place ; préemption par capacité (CAP-19) ; proxy de port dynamique (CAP-14) ;
-  sidecar de base de données locale.
+  place ; préemption par capacité (CAP-19) ; sidecar de base de données locale.
 - **Spike NFS obligatoire** : validation IOPS/scale du NFS sous 50+
   utilisateurs concurrents avant déploiement final.
 - **Sécurité Git** : forwarding d'agent SSH court et mapping d'identité OIDC

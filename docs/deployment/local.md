@@ -41,11 +41,28 @@ make local-status    # nœuds, CRD, VdiProfiles, VdiSessions (détecte k3d/k3s)
 
 ```bash
 make local-up        # écrit .env.local (KUBECONFIG, NFS_MOUNT_PATH, DEV_MODE,
-                     # OPERATOR_SUBJECTS=<sujet mock>)
+                     # OPERATOR_SUBJECTS=<sujet mock>, PORT_PROXY_DOMAIN=...)
 make run-backend     # source .env.local, écoute sur :8080
 make run-frontend    # Vite (proxy /api → :8080)
 make run-operator    # console opérateur :5174
 ```
+
+## Proxy de port applicatif en local (CAP-14)
+
+- **Mock / k3d** : `make local-up-k3d` écrit `PORT_PROXY_DOMAIN=vdi.localtest.me`
+  dans `.env.local`. `*.vdi.localtest.me` résout vers `127.0.0.1` (DNS sauvage),
+  aucune entrée `/etc/hosts` ni DNS à créer. Le backend écoute en clair sur
+  `:8080`, donc l'URL d'accès est `http://<port>-<slug>.vdi.localtest.me:8080/`
+  (le cookie perd son flag `Secure`, comportement du chemin VNC en dev).
+- **k3s complet** : la règle Traefik de `deploy/local-k3s/ingressroute.yaml`
+  route `<port>-<slug>.<ip>.sslip.io` vers `portal-backend` (`sslip.io` résout
+  n'importe quel préfixe) ; `PORT_PROXY_DOMAIN` vaut l'IP externe
+  (`__LOCAL_HOST__`). Le certificat auto-signé par défaut de Traefik ne couvre
+  pas le wildcard : le navigateur affichera un avertissement — à accepter en
+  dev.
+- Calculer son slug : `printf '%s' "<user-id>" | md5sum` (les 32 hex).
+- E2E sans cluster : `make e2e-port-proxy` (stub local en guise de VM, voir
+  `scripts/e2e-port-proxy.sh`).
 
 ## Synchronisation de types (Go → TypeScript)
 

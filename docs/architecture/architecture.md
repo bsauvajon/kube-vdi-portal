@@ -50,8 +50,8 @@ Chaque handler vérifie `DynamicClient != nil` :
 |---|---|
 | `internal/api` | Handlers Gin, routage, initialisation du client Kubernetes, store mock |
 | `internal/controllers` | `ImageController` — boucle de réconciliation des `VdiBuildJob` (pods Kaniko, sync `VdiCustomImage.status`) ; contrôleurs session / batch / scheduling |
-| `internal/proxy` | Hijack WebSocket pour VNC ; proxy navigateur → port VNC du VMI KubeVirt |
-| `internal/security` | Vérification JWT OIDC (JWKS), tokens visuels à usage unique pour VNC, hachage MD5 des namespaces |
+| `internal/proxy` | Hijack WebSocket pour VNC ; proxy navigateur → port VNC du VMI KubeVirt ; **proxy de port applicatif (CAP-14)** : reverse proxy HTTP/WS par Host pour exposer un port whitelisté d'un VMI derrière `<port>-<slug>.<domaine>` |
+| `internal/security` | Vérification JWT OIDC (JWKS), tokens visuels à usage unique pour VNC, hachage MD5 des namespaces, whitelist de ports + grants/sessions du proxy de port (`PortPolicy`, `PortGrant`) |
 | `pkg/apis/vdi/v1alpha1` | Définitions Go de toutes les CRD (VdiSession, VdiProfile, VdiSnippet, VdiCustomImage, VdiBuildJob, VdiBatchJob, VdiWorkloadCluster) |
 | `cmd/typescriptify` | Générateur AST Go → TypeScript (parité de types frontend/backend) |
 | `cmd/workload-agent` | Relais réseau (tunnel) déployé par cluster de workload |
@@ -81,6 +81,15 @@ aux dépôts et API autorisés).
    l'en-tête `X-User-Id` (jamais privilégiante — voir `AuthSourceLocalFallback`
    dans `jwt_verifier.go`) — et `email`/`picture` ne sont publiés que depuis un
    token vérifié (JWKS).
+6. **Proxy de port applicatif (CAP-14)** : `POST /vdi-sessions/:id/port-token`
+   (OIDC) émet un jeton à usage unique (60 s) lié à l'utilisateur, à la session
+   et au port (whitelist backend). Le lien `https://<port>-<slug>.<domaine>/`
+   l'échange (`/__vdi/auth`) contre un cookie de session host-only (8 h, TTL
+   glissant 30 min) qui authentifie ensuite toutes les sous-requêtes HTTP et
+   WebSocket. Le middleware du proxy n'intercepte que les Hosts
+   `<port>-<32 hex>.<domaine>` ; le namespace cible est toujours dérivé de
+   l'identité authentifiée (le slug du Host n'est qu'un contrôle de cohérence),
+   ce qui rend un Host forgé incapable d'atteindre le VMI d'un tiers.
 
 ## Injection sécurisée d'identifiants Git (CAP-25, Chantier 1)
 

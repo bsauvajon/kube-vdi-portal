@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -19,14 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
-
-	"kube-vdi/backend/internal/security"
-	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
-	"kube-vdi/backend/pkg/gvr"
 )
 
 var (
@@ -151,165 +145,83 @@ func HijackVncConnection(c *gin.Context) {
 	}
 
 	name := c.Param("id")
-	namespace := security.HashUserNamespace(userId)
-
-	var ipAddress string
-	var vncPort int64 = 8443
-	var vncToken string
 
 	liveClient := getDynamicClient()
 
-	if liveClient != nil {
-		// Live Kubernetes Mode
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
 
-		session, err := liveClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				c.JSON(http.StatusNotFound, gin.H{
-					"error": gin.H{
-						"code":    "SESSION_NOT_FOUND",
-						"message": fmt.Sprintf("The VDI session '%s' does not exist.", name),
-					},
-				})
-			} else {
-				c.JSON(http.StatusInternalServerError, gin.H{
-					"error": gin.H{
-						"code":    "KUBERNETES_API_ERROR",
-						"message": "Error retrieving the session.",
-					},
-				})
-			}
-			return
-		}
-
-		// Verify ownership: spec.user == userId
-		specUser, found, _ := unstructured.NestedString(session.Object, "spec", "user")
-		if !found || specUser != userId {
-			c.JSON(http.StatusForbidden, gin.H{
-				"error": gin.H{
-					"code":    "FORBIDDEN",
-					"message": "You are not authorized to access this VDI session.",
-				},
-			})
-			return
-		}
-
-		// Verify session status: status.status == v1alpha1.VdiSessionStatusRunning
-		statusStr, found, _ := unstructured.NestedString(session.Object, "status", "status")
-		if !found || statusStr != v1alpha1.VdiSessionStatusRunning {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": gin.H{
-					"code":    "SESSION_NOT_RUNNING",
-					"message": "The VDI session is not currently running.",
-				},
-			})
-			return
-		}
-
-		// Verify IP: status.ip exists
-		ipAddress, found, _ = unstructured.NestedString(session.Object, "status", "ip")
-		if !found || ipAddress == "" {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": gin.H{
-					"code":    "VM_IP_NOT_FOUND",
-					"message": "The VDI session VM IP address has not been resolved yet.",
-				},
-			})
-			return
-		}
-
-		// Verify Port: status.vncPort exists (fallback to 8443)
-		if port, found, _ := unstructured.NestedInt64(session.Object, "status", "vncPort"); found && port != 0 {
-			vncPort = port
-		}
-
-		// Verify Token: status.vncToken exists
-		vncToken, found, _ = unstructured.NestedString(session.Object, "status", "vncToken")
-		if !found || vncToken == "" {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": gin.H{
-					"code":    "VNC_TOKEN_NOT_FOUND",
-					"message": "VNC session token is not configured.",
-				},
-			})
-			return
-		}
-	} else {
-		// Mock Mode
-		mockSessionFunc := getMockSessionFunc()
-		if mockSessionFunc == nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": gin.H{
-					"code":    "MOCK_STORE_NOT_INITIALIZED",
-					"message": "Mock store callback is not initialized.",
-				},
-			})
-			return
-		}
-
-		sess, exists := mockSessionFunc(namespace, name)
-		if !exists {
+	target, err := resolveSessionTarget(ctx, userId, name)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSessionNotFound):
 			c.JSON(http.StatusNotFound, gin.H{
 				"error": gin.H{
 					"code":    "SESSION_NOT_FOUND",
 					"message": fmt.Sprintf("The VDI session '%s' does not exist.", name),
 				},
 			})
-			return
-		}
-
-		sessUser, _ := sess["user"].(string)
-		if sessUser != userId {
+		case errors.Is(err, errSessionForbidden):
 			c.JSON(http.StatusForbidden, gin.H{
 				"error": gin.H{
 					"code":    "FORBIDDEN",
 					"message": "You are not authorized to access this VDI session.",
 				},
 			})
-			return
-		}
-
-		statusStr, _ := sess["status"].(string)
-		if statusStr != v1alpha1.VdiSessionStatusRunning {
+		case errors.Is(err, errSessionNotRunning):
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"error": gin.H{
 					"code":    "SESSION_NOT_RUNNING",
 					"message": "The VDI session is not currently running.",
 				},
 			})
-			return
-		}
-
-		ipAddress, _ = sess["ip"].(string)
-		if ipAddress == "" {
+		case errors.Is(err, errSessionNoIP):
 			c.JSON(http.StatusServiceUnavailable, gin.H{
 				"error": gin.H{
 					"code":    "VM_IP_NOT_FOUND",
 					"message": "The VDI session VM IP address has not been resolved yet.",
 				},
 			})
-			return
-		}
-
-		if port, ok := sess["vncPort"].(int64); ok && port != 0 {
-			vncPort = port
-		} else if portInt, ok := sess["vncPort"].(int); ok && portInt != 0 {
-			vncPort = int64(portInt)
-		}
-
-		vncToken, _ = sess["vncToken"].(string)
-		if vncToken == "" {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
+		case errors.Is(err, errMockStoreMissing):
+			c.JSON(http.StatusInternalServerError, gin.H{
 				"error": gin.H{
-					"code":    "VNC_TOKEN_NOT_FOUND",
-					"message": "VNC session token is not configured.",
+					"code":    "MOCK_STORE_NOT_INITIALIZED",
+					"message": "Mock store callback is not initialized.",
 				},
 			})
-			return
+		case errors.Is(err, errKubernetesAPI):
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "KUBERNETES_API_ERROR",
+					"message": "Error retrieving the session.",
+				},
+			})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "INTERNAL_ERROR",
+					"message": "Unexpected error while resolving the session.",
+				},
+			})
 		}
+		return
 	}
+
+	// Verify Token: status.vncToken exists. VNC-specific requirement, so it
+	// is enforced here rather than inside the shared resolver.
+	if target.VncToken == "" {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": gin.H{
+				"code":    "VNC_TOKEN_NOT_FOUND",
+				"message": "VNC session token is not configured.",
+			},
+		})
+		return
+	}
+
+	ipAddress := target.IP
+	vncPort := target.VncPort
+	vncToken := target.VncToken
 
 	// Validate VNC Port ranges
 	if vncPort < 1 || vncPort > 65535 {

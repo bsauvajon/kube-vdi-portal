@@ -1,5 +1,27 @@
 # Ingress/domain configuration boundary. Set __DOMAIN__, __INGRESS_CLASS__ and
 # __TLS_SECRET_NAME__ per environment before applying (see docs/deployment/production.md).
+#
+# CAP-14 (issue #13): __PORT_PROXY_DOMAIN__ / __PORT_PROXY_TLS_SECRET_NAME__
+# wire the application-port proxy's wildcard host. __PORT_PROXY_DOMAIN__ MUST
+# NOT equal __DOMAIN__ (review follow-up): only strict subdomains of
+# PORT_PROXY_DOMAIN are answered by the port proxy, so the portal's apex host
+# would still route to the portal - but the coincidence invites confusion and
+# widens the cookie surface. A DEDICATED domain (separately registrable,
+# e.g. apps on *.vdi-apps.corp.internal vs portal on vdi.corp.internal) is
+# the recommended deployment: serving user-run applications on a subdomain
+# of the portal means the portal's cookies are visible to app JS that sets
+# "Domain=.<portal-domain>". The exact-host rule above always wins over the
+# wildcard rule below, so the portal keeps working either way. See
+# docs/deployment/production.md's "DNS et TLS wildcard (CAP-14)" section
+# for the DNS-01 certificate walk-through.
+#
+# IMPORTANT - feature disabled: if __PORT_PROXY_DOMAIN__ is meant to stay
+# empty (feature off), DELETE the "*.__PORT_PROXY_DOMAIN__" TLS block and the
+# wildcard rule below before applying: left un-substituted they render as
+# "*." - an invalid host that makes the API server reject the WHOLE Ingress,
+# portal included. (Un-substituted placeholder __PORT_PROXY_DOMAIN__ is also
+# detected at runtime: the backend disables the proxy instead of serving an
+# absurd domain.)
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -15,6 +37,9 @@ spec:
     - hosts:
         - "__DOMAIN__"
       secretName: "__TLS_SECRET_NAME__"
+    - hosts:
+        - "*.__PORT_PROXY_DOMAIN__"
+      secretName: "__PORT_PROXY_TLS_SECRET_NAME__"
   rules:
     - host: "__DOMAIN__"
       http:
@@ -48,5 +73,26 @@ spec:
             backend:
               service:
                 name: portal-frontend
+                port:
+                  name: http
+    # CAP-14 (issue #13): application-port proxy. This wildcard rule routes
+    # EVERY host under __PORT_PROXY_DOMAIN__ to portal-backend, which only
+    # accepts hosts matching "<port>-<32hex-slug>.__PORT_PROXY_DOMAIN__"
+    # (internal/proxy/port_proxy.go's parsePortHost) and answers 404 itself
+    # for any other host under the domain (review fix: the middleware aborts
+    # with NOT_FOUND instead of falling through to the portal router) - so
+    # this rule cannot be used to reach the frontend, the operator console,
+    # /metrics or /api/v1/internal/* under a spoofed application host.
+    # WebSocket timeouts are covered by the same proxy-read-timeout/
+    # proxy-send-timeout annotations above (they apply Ingress-wide, not
+    # per-rule).
+    - host: "*.__PORT_PROXY_DOMAIN__"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: portal-backend
                 port:
                   name: http

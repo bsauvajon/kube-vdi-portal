@@ -65,6 +65,7 @@ substitution.
   NetworkPolicies opérateur inutiles.
 | `__NFS_STORAGE_CLASS__`, `__NFS_HOME_SIZE__` | `storage.yaml` | Classe/volume de stockage des répertoires home |
 | `__DOMAIN__`, `__INGRESS_CLASS__`, `__TLS_SECRET_NAME__` | `ingress.yaml` | Ingress/domaine/TLS |
+| `__PORT_PROXY_DOMAIN__`, `__PORT_PROXY_TLS_SECRET_NAME__` | `ingress.yaml`, `configmap.yaml` | Proxy de port applicatif (CAP-14) : domaine wildcard + certificat TLS |
 | comptes de réplicas | `backend-deployment.yaml`, `frontend-deployment.yaml`, `operator-deployment.yaml` | Dimensionnement des réplicas |
 
 Les secrets (s'il en faut au-delà de l'URL JWKS OIDC, qui est basée sur des clés
@@ -129,6 +130,68 @@ curl -sf -o /dev/null -w '%{http_code}\n' https://<votre-domaine>/
 Résultat attendu : tous les pods `Running`/`Ready`, les deux Services avec des
 endpoints non vides, le health check renvoie `200`, et la racine du frontend
 renvoie `200`.
+
+## DNS et TLS wildcard (CAP-14)
+
+Le proxy de port applicatif expose les applications des VM sous
+`https://<port>-<slug>.<domaine>/` (voir `docs/usage/usage.md`). Cela exige
+un **wildcard DNS + TLS** sur le domaine du proxy (`PORT_PROXY_DOMAIN`, qui
+**peut** être le domaine du portail : portail sur `vdi.corp.internal`, apps
+sur `*.vdi.corp.internal` — la règle Ingress exacte l'emporte sur la règle
+wildcard).
+
+1. **DNS wildcard** : ajoutez un enregistrement `*.<domaine-du-proxy>` (A/AAAA
+   vers l'adresse de l'ingress, ou CNAME vers le host de l'ingress). Un
+   wildcard ne couvre **qu'un seul niveau** de label : `8888-<slug>.<domaine>`
+   est couvert, `a.b.<domaine>` ne l'est pas (et est refusé par le backend).
+2. **Certificat wildcard** : HTTP-01 ne peut pas émettre de wildcard — utilisez
+   un `Issuer` **DNS-01** (ex. route53, cloudflare, acme-dns). Exemple avec
+   cert-manager :
+   ```yaml
+   apiVersion: cert-manager.io/v1
+   kind: Certificate
+   metadata:
+     name: portal-wildcard
+     namespace: kube-vdi
+   spec:
+     secretName: __PORT_PROXY_TLS_SECRET_NAME__   # valeur de ingress.yaml
+     dnsNames:
+       - "*.vdi.corp.internal"
+     issuerRef:
+       name: letsencrypt-dns01
+       kind: ClusterIssuer
+   ```
+3. **Ingress** : la règle `*.__PORT_PROXY_DOMAIN__` de `deploy/production/
+   ingress.yaml` route **tout** le wildcard vers `portal-backend`, qui n'accepte
+   que les hosts `<port>-<32 hex>` et renvoie 404 lui-même pour tout autre
+   host sous le domaine (le middleware abort en NOT_FOUND sans atteindre le
+   routeur du portail) — le wildcard ne peut donc pas servir le frontend, la
+   console, `/metrics` ou `/api/v1/internal/*` sous un host contrefait.
+   **Feature désactivée (`PORT_PROXY_DOMAIN` vide)** : supprimez le bloc TLS
+   `*.__PORT_PROXY_DOMAIN__` ET la règle wildcard d'`ingress.yaml` avant
+   application — laissés non substitués, ils rendent un host `*.` invalide qui
+   fait rejeter l'Ingress **entier** par l'API server, portail compris.
+   Domaine recommandé : un domaine dédié (distinct d'`__DOMAIN__`,
+   séparément registrable) est préférable à un sous-domaine du portail — le
+   JS applicatif exécuté sous `.<domaine-du-portail>` peut poser des cookies
+   `Domain=` visibles par le portail.
+4. **Couplage whitelist ↔ NetworkPolicy** : `PORT_PROXY_ALLOWED_PORTS`
+   (configmap) et la liste de ports de l'egress `allow-frontend-to-backend`
+   (networkpolicy.yaml) doivent rester synchronisés — un port autorisé
+   applicativement mais absent de la policy donne un **502 silencieux**.
+5. **Vérification post-déploiement** :
+   ```bash
+   # 401 attendu sans cookie : prouve que le routage wildcard fonctionne ET
+   # que l'authentification est fermée
+   curl -s -o /dev/null -w '%{http_code}\n' https://8888-<slug>.<domaine>/
+   ```
+6. **Fallback path-based (non implémenté en v1)** : si le wildcard DNS/TLS est
+   impossible, l'alternative documentée est d'exposer les applications sous
+   `https://<domaine>/api/v1/vdi-sessions/<id>/port/<port>/…`. Non retenu pour
+   la v1 : les applications supposent la racine (URLs absolues, cookies,
+   WebSockets), une réécriture de chemin casse silencieusement — le coût
+   d'implémentation et de support n'est pas justifié tant que le wildcard est
+   disponible. Décision à reconsidérer si le wildcard s'avère indisponible.
 
 ## Rollback
 
