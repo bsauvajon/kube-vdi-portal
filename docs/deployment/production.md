@@ -65,6 +65,7 @@ substitution.
   NetworkPolicies opérateur inutiles.
 | `__NFS_STORAGE_CLASS__`, `__NFS_HOME_SIZE__` | `storage.yaml` | Classe/volume de stockage des répertoires home |
 | `__DOMAIN__`, `__INGRESS_CLASS__`, `__TLS_SECRET_NAME__` | `ingress.yaml` | Ingress/domaine/TLS |
+| `__PORT_PROXY_DOMAIN__`, `__PORT_PROXY_TLS_SECRET_NAME__` | `ingress.yaml`, `configmap.yaml` | Proxy de port applicatif (CAP-14) : domaine wildcard + certificat TLS |
 | comptes de réplicas | `backend-deployment.yaml`, `frontend-deployment.yaml`, `operator-deployment.yaml` | Dimensionnement des réplicas |
 
 Les secrets (s'il en faut au-delà de l'URL JWKS OIDC, qui est basée sur des clés
@@ -162,8 +163,18 @@ wildcard).
    ```
 3. **Ingress** : la règle `*.__PORT_PROXY_DOMAIN__` de `deploy/production/
    ingress.yaml` route **tout** le wildcard vers `portal-backend`, qui n'accepte
-   que les hosts `<port>-<32 hex>` et renvoie 404 sinon — le wildcard ne peut
-   donc pas servir le frontend ou la console sous un host contrefait.
+   que les hosts `<port>-<32 hex>` et renvoie 404 lui-même pour tout autre
+   host sous le domaine (le middleware abort en NOT_FOUND sans atteindre le
+   routeur du portail) — le wildcard ne peut donc pas servir le frontend, la
+   console, `/metrics` ou `/api/v1/internal/*` sous un host contrefait.
+   **Feature désactivée (`PORT_PROXY_DOMAIN` vide)** : supprimez le bloc TLS
+   `*.__PORT_PROXY_DOMAIN__` ET la règle wildcard d'`ingress.yaml` avant
+   application — laissés non substitués, ils rendent un host `*.` invalide qui
+   fait rejeter l'Ingress **entier** par l'API server, portail compris.
+   Domaine recommandé : un domaine dédié (distinct d'`__DOMAIN__`,
+   séparément registrable) est préférable à un sous-domaine du portail — le
+   JS applicatif exécuté sous `.<domaine-du-portail>` peut poser des cookies
+   `Domain=` visibles par le portail.
 4. **Couplage whitelist ↔ NetworkPolicy** : `PORT_PROXY_ALLOWED_PORTS`
    (configmap) et la liste de ports de l'egress `allow-frontend-to-backend`
    (networkpolicy.yaml) doivent rester synchronisés — un port autorisé

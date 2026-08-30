@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -203,11 +204,165 @@ func TestPortProxyAuth_SetsCookieAndRedirects(t *testing.T) {
 	if found.Path != "/" {
 		t.Errorf("expected Path=/, got %q", found.Path)
 	}
-	if found.SameSite != http.SameSiteLaxMode {
-		t.Errorf("expected SameSite=Lax, got %v", found.SameSite)
+	if found.SameSite != http.SameSiteStrictMode {
+		t.Errorf("expected SameSite=Strict, got %v", found.SameSite)
 	}
 	if found.Domain != "" {
 		t.Errorf("expected host-only cookie (empty Domain), got %q", found.Domain)
+	}
+}
+
+// TestPortProxyMiddleware_UnknownAppHostIs404 locks the review fix: the
+// production Ingress routes the whole "*.<domain>" wildcard to this backend,
+// so a Host under the domain that does not parse as "<port>-<32hex>" must be
+// answered 404 by the middleware - falling through would expose /metrics,
+// /api/v1/internal/* and /api/v1/operator/* on spoofed application hosts.
+func TestPortProxyMiddleware_UnknownAppHostIs404(t *testing.T) {
+	cfg := PortProxyConfig{Domain: testDomain, Policy: security.NewPortPolicy([]int{8888})}
+	srv := newPortProxyTestServer(t, cfg)
+
+	// Hosts under the domain that must NEVER reach the portal router:
+	for _, host := range []string{
+		"foo." + testDomain,            // subdomain, not a port host
+		"metrics." + testDomain,        // inviting name, still unknown
+		hostFor(8888, "bob") + ".evil", // suffix-insensitive parsing must not match
+	} {
+		req, _ := http.NewRequest("GET", srv.URL+"/metrics", nil)
+		req.Host = host
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("request failed for host %q: %v", host, err)
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("host %q: expected 404, got %d (portal router leaked?)", host, resp.StatusCode)
+		}
+	}
+
+	// The portal's own Host (outside the domain) still falls through:
+	req, _ := http.NewRequest("GET", srv.URL+"/api/v1/health", nil)
+	req.Host = "portal.example.com"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("portal passthrough request failed: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("portal host: expected 200, got %d", resp.StatusCode)
+	}
+}
+
+// TestPortProxyAuth_TokenAcceptedViaBearerHeader covers the alternative
+// token transport that keeps the single-use credential out of URLs (and
+// therefore out of ingress access logs).
+func TestPortProxyAuth_TokenAcceptedViaBearerHeader(t *testing.T) {
+	cfg := PortProxyConfig{Domain: testDomain, Policy: security.NewPortPolicy([]int{8888}), SessionTTL: time.Hour, IdleTTL: time.Hour}
+	v := newTestAuthority(t)
+	srv := newPortProxyTestServer(t, cfg)
+
+	v.RegisterPortToken("tok1", "alice", "sess1", 8888, time.Minute)
+
+	req, _ := http.NewRequest("POST", srv.URL+"/__vdi/auth?r=%2F", nil)
+	req.Host = hostFor(8888, "alice")
+	req.Header.Set("Authorization", "Bearer tok1")
+	resp, err := noRedirectClient().Do(req)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302, got %d", resp.StatusCode)
+	}
+}
+
+// TestPortProxyAuth_TokenRedactedFromQuery verifies the consume-then-redact
+// behavior: after /__vdi/auth reads the token, the query string it leaves in
+// c.Request.URL (what gin.Logger and metrics print) must not contain it.
+func TestPortProxyAuth_TokenRedactedFromQuery(t *testing.T) {
+	cfg := PortProxyConfig{Domain: testDomain, Policy: security.NewPortPolicy([]int{8888}), SessionTTL: time.Hour, IdleTTL: time.Hour}
+	v := newTestAuthority(t)
+
+	// Drive the middleware through a raw httptest recorder to inspect the
+	// request state as the logger would see it.
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest("GET", "/__vdi/auth?token=secret-value&r=%2F", nil)
+	req.Host = hostFor(8888, "alice")
+	c.Request = req
+	SetPortSessionAuthority(v)
+	t.Cleanup(func() { SetPortSessionAuthority(nil) })
+	v.RegisterPortToken("secret-value", "alice", "sess1", 8888, time.Minute)
+
+	PortProxyMiddleware(cfg)(c)
+
+	if got := req.URL.RawQuery; strings.Contains(got, "secret-value") {
+		t.Errorf("token still present in RawQuery after auth: %q", got)
+	}
+	if !strings.Contains(req.URL.RawQuery, "token=REDACTED") {
+		t.Errorf("expected token=REDACTED in RawQuery, got %q", req.URL.RawQuery)
+	}
+	if rec.Code != http.StatusFound {
+		t.Errorf("expected 302, got %d", rec.Code)
+	}
+}
+
+// TestPortProxyLogout_RequiresPost covers the POST-only logout (GET must not
+// be able to log a user out cross-site).
+func TestPortProxyLogout_RequiresPost(t *testing.T) {
+	cfg := PortProxyConfig{Domain: testDomain, Policy: security.NewPortPolicy([]int{8888}), SessionTTL: time.Hour, IdleTTL: time.Hour}
+	v := newTestAuthority(t)
+	srv := newPortProxyTestServer(t, cfg)
+
+	v.RegisterPortSession("cookie1", security.PortGrant{UserID: "alice", SessionID: "sess1", Port: 8888}, time.Hour, time.Hour)
+
+	getReq, _ := http.NewRequest("GET", srv.URL+"/__vdi/logout", nil)
+	getReq.Host = hostFor(8888, "alice")
+	getReq.AddCookie(&http.Cookie{Name: portSessionCookieName, Value: "cookie1"})
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET logout failed: %v", err)
+	}
+	io.Copy(io.Discard, getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET /__vdi/logout: expected 405, got %d", getResp.StatusCode)
+	}
+
+	postReq, _ := http.NewRequest("POST", srv.URL+"/__vdi/logout", nil)
+	postReq.Host = hostFor(8888, "alice")
+	postReq.AddCookie(&http.Cookie{Name: portSessionCookieName, Value: "cookie1"})
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil {
+		t.Fatalf("POST logout failed: %v", err)
+	}
+	io.Copy(io.Discard, postResp.Body)
+	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusNoContent {
+		t.Errorf("POST /__vdi/logout: expected 204, got %d", postResp.StatusCode)
+	}
+	if _, ok := v.ValidatePortSession("cookie1"); ok {
+		t.Error("POST logout must revoke the port session")
+	}
+}
+
+// TestStripPortSessionCookie_KeepsUnparsableAndQuotedCookies locks the
+// textual-removal behavior: cookies the net/http parser drops or unquotes
+// must survive the removal of the proxy's own cookie.
+func TestStripPortSessionCookie_KeepsUnparsableAndQuotedCookies(t *testing.T) {
+	r := httptest.NewRequest("POST", "/", nil)
+	r.Header.Set("Cookie", `app_session="quoted value"; vdi_port_session=secret; other=1`)
+	stripPortSessionCookie(r)
+	got := r.Header.Get("Cookie")
+	if strings.Contains(got, "vdi_port_session") {
+		t.Errorf("proxy cookie must be removed, got %q", got)
+	}
+	if !strings.Contains(got, `app_session="quoted value"`) {
+		t.Errorf("quoted cookie value must be preserved verbatim, got %q", got)
+	}
+	if !strings.Contains(got, "other=1") {
+		t.Errorf("ordinary cookie must survive, got %q", got)
 	}
 }
 

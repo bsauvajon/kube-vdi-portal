@@ -29,8 +29,10 @@ STUB_BIN="$(mktemp)"
 SERVER_BIN="$(mktemp)"
 
 CLEANUP() {
-  [ -n "${BACKEND_PID}" ] && kill "${BACKEND_PID}" 2>/dev/null || true
-  [ -n "${STUB_PID}" ] && kill "${STUB_PID}" 2>/dev/null || true
+  # Négatif = groupe de processus (voir setsid au démarrage) : tue tout
+  # l'arbre backend/stub, pas seulement le sous-shell.
+  [ -n "${BACKEND_PID}" ] && kill -- -"${BACKEND_PID}" 2>/dev/null || true
+  [ -n "${STUB_PID}" ] && kill -- -"${STUB_PID}" 2>/dev/null || true
   rm -f "${JAR}" "${STUB_BIN}" "${SERVER_BIN}"
 }
 trap CLEANUP EXIT
@@ -56,14 +58,18 @@ STUB_PID=$!
 sleep 0.5
 
 say "Démarrage du backend en mode mock (PORT_PROXY_DOMAIN=${DOMAIN})"
-(
-  cd "${BACKEND_DIR}"
-  PORT_PROXY_DOMAIN="${DOMAIN}" \
+# setsid + kill -- -PGID (review fix) : BACKEND_PID pointe sinon sur le PID du
+# sous-shell, pas nécessairement celui du binaire (bash optimise en exec, mais
+# rien ne le garantit) ; en cas de kill raté, un serveur survivrait sur :8080
+# en CI. Le groupe de processus garantit la terminaison de tout l'arbre.
+setsid bash -c '
+  cd "'${BACKEND_DIR}'" &&
+  PORT_PROXY_DOMAIN="'${DOMAIN}'" \
   PORT_PROXY_ALLOWED_PORTS="3000,8000,8080,8888" \
   VDI_LOCAL_MODE=true \
   DEV_MODE=true \
-  "${SERVER_BIN}"
-) &
+  "'${SERVER_BIN}'"
+' &
 BACKEND_PID=$!
 
 # Attente du healthcheck
@@ -157,5 +163,24 @@ HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
   "http://22-${ALICE_SLUG}.${DOMAIN}:8080/")"
 [ "${HTTP_CODE}" = "403" ] || fail "host 22-<slug> : attendu 403, obtenu ${HTTP_CODE}"
 say "OK : 403 port 22 / 9999 / host 22-<slug>"
+
+# --- 10. Logout POST-only ----------------------------------------------------
+say "Logout : GET refusé (405), POST accepté (204) et session révoquée"
+HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+  --resolve "${ACCESS_HOST}:8080:127.0.0.1" \
+  -H "Cookie: vdi_port_session=${PORT_COOKIE}" \
+  "http://${ACCESS_HOST}:8080/__vdi/logout")"
+[ "${HTTP_CODE}" = "405" ] || fail "logout GET : attendu 405, obtenu ${HTTP_CODE}"
+HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+  --resolve "${ACCESS_HOST}:8080:127.0.0.1" \
+  -H "Cookie: vdi_port_session=${PORT_COOKIE}" \
+  "http://${ACCESS_HOST}:8080/__vdi/logout")"
+[ "${HTTP_CODE}" = "204" ] || fail "logout POST : attendu 204, obtenu ${HTTP_CODE}"
+HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+  --resolve "${ACCESS_HOST}:8080:127.0.0.1" \
+  -H "Cookie: vdi_port_session=${PORT_COOKIE}" \
+  "http://${ACCESS_HOST}:8080/")"
+[ "${HTTP_CODE}" = "401" ] || fail "après logout : attendu 401 (session révoquée), obtenu ${HTTP_CODE}"
+say "OK : logout POST-only et révocation effective"
 
 say "E2E proxy de port (CAP-14) : TOUS LES CRITÈRES PASSENT"

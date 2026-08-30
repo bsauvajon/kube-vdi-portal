@@ -243,9 +243,12 @@ type JWTVerifier struct {
 	visualTokens     map[string]VisualToken
 	activeSessionsMu sync.RWMutex
 	activeSessions   map[string]ActiveSession
-	portTokensMu     sync.RWMutex
+	// portTokens/portSessions mutate on every validation path (single-use
+	// consume, sliding lastSeen refresh), so plain Mutexes express the intent
+	// better than RWMutexes would - no path takes the read lock.
+	portTokensMu     sync.Mutex
 	portTokens       map[string]PortGrant
-	portSessionsMu   sync.RWMutex
+	portSessionsMu   sync.Mutex
 	portSessions     map[string]PortGrant
 }
 

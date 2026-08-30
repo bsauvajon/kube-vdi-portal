@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -36,16 +37,11 @@ func TestUserHostSlug_IsDNSSafeHex32(t *testing.T) {
 	}
 }
 
-func TestNamespaceForHostSlug(t *testing.T) {
-	slug := UserHostSlug("brice")
-	if got := NamespaceForHostSlug(slug); got != "vdi-"+slug {
-		t.Errorf("NamespaceForHostSlug(%q) = %q, want %q", slug, got, "vdi-"+slug)
-	}
-}
-
 func TestPortToken_SingleUse(t *testing.T) {
 	v := NewJWTVerifier("", "", "", true)
-	v.RegisterPortToken("tok1", "alice", "sess1", 8888, time.Minute)
+	if !v.RegisterPortToken("tok1", "alice", "sess1", 8888, time.Minute) {
+		t.Fatal("expected registration to succeed")
+	}
 
 	grant, ok := v.ValidateAndConsumePortToken("tok1")
 	if !ok {
@@ -155,5 +151,51 @@ func TestPortSession_Revoke(t *testing.T) {
 
 	if _, ok := v.ValidatePortSession("cookie1"); ok {
 		t.Fatal("expected session to be invalid after revocation")
+	}
+}
+
+// TestPortToken_StoreCapFailClosed locks the bounded-map review fix: once
+// maxPortTokens live tokens are held, registration fails (returns false)
+// instead of growing the map without limit. Expired entries are freed by the
+// lazy GC, so consuming one token re-opens a slot.
+func TestPortToken_StoreCapFailClosed(t *testing.T) {
+	v := NewJWTVerifier("", "", "", true)
+
+	for i := 0; i < maxPortTokens; i++ {
+		token := fmt.Sprintf("tok-%04d", i)
+		if !v.RegisterPortToken(token, "alice", "sess1", 8888, time.Minute) {
+			t.Fatalf("token %d: expected registration to succeed before the cap", i)
+		}
+	}
+	if v.RegisterPortToken("overflow", "alice", "sess1", 8888, time.Minute) {
+		t.Error("expected registration to fail once the token store is full")
+	}
+	if _, ok := v.ValidateAndConsumePortToken("tok-0000"); !ok {
+		t.Fatal("expected a previously registered token to remain usable")
+	}
+	if !v.RegisterPortToken("after-gc", "alice", "sess1", 8888, time.Minute) {
+		t.Error("expected registration to succeed again after a slot was freed")
+	}
+}
+
+// TestPortSession_StoreCapFailClosed is the session-map counterpart: the
+// bounded session store must also refuse (return false) instead of growing
+// without limit - each granted cookie lives up to the session TTL.
+func TestPortSession_StoreCapFailClosed(t *testing.T) {
+	v := NewJWTVerifier("", "", "", true)
+	grant := PortGrant{UserID: "alice", SessionID: "sess1", Port: 8888}
+
+	for i := 0; i < maxPortSessions; i++ {
+		cookie := fmt.Sprintf("cookie-%04d", i)
+		if !v.RegisterPortSession(cookie, grant, time.Hour, time.Hour) {
+			t.Fatalf("session %d: expected registration to succeed before the cap", i)
+		}
+	}
+	if v.RegisterPortSession("overflow", grant, time.Hour, time.Hour) {
+		t.Error("expected registration to fail once the session store is full")
+	}
+	v.RevokePortSession("cookie-0000")
+	if !v.RegisterPortSession("after-revoke", grant, time.Hour, time.Hour) {
+		t.Error("expected registration to succeed again after a slot was freed")
 	}
 }

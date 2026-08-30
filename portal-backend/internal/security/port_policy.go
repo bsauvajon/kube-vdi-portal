@@ -16,6 +16,12 @@ var DefaultAllowedPortProxyPorts = []int{3000, 8000, 8080, 8888}
 // override, since it also gates internal/api's token-minting handler.
 var deniedPortProxyPorts = map[int]struct{}{22: {}}
 
+// isDeniedPort reports whether port is on the hard denylist (e.g. SSH).
+func isDeniedPort(port int) bool {
+	_, denied := deniedPortProxyPorts[port]
+	return denied
+}
+
 // PortPolicy is an immutable, snapshotted allowlist of exposable VM ports,
 // shared by the token-minting handler (internal/api) and the reverse proxy
 // (internal/proxy) so both sides of the application-port proxy always agree.
@@ -60,7 +66,17 @@ func NewPortPolicyFromEnv() PortPolicy {
 			slog.Warn("port-policy: ignoring invalid entry in PORT_PROXY_ALLOWED_PORTS", "entry", s)
 			continue
 		}
+		if isDeniedPort(p) {
+			// Audible counterpart to the invalid-entry warning: an operator
+			// listing e.g. "22,3000" must see WHY 22 never becomes exposable
+			// instead of discovering it through silent 502s.
+			slog.Warn("port-policy: PORT_PROXY_ALLOWED_PORTS explicitly lists a hard-denied port; it will never be exposable", "port", p)
+			continue
+		}
 		ports = append(ports, p)
+	}
+	if len(ports) == 0 {
+		slog.Warn("port-policy: PORT_PROXY_ALLOWED_PORTS produced an empty allowlist (all entries invalid or denied); no application port can be exposed", "value", raw)
 	}
 	return NewPortPolicy(ports)
 }

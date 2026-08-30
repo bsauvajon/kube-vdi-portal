@@ -19,9 +19,14 @@ type PortGrant struct {
 
 // UserHostSlug returns the DNS-safe, non-reversible per-user label used in
 // the port-proxy hostname (<port>-<slug>.<domain>). Same digest as
-// HashUserNamespace, without the "vdi-" prefix, so a slug maps to exactly one
-// namespace and cannot be forged into another user's: HashUserNamespace is
-// rewritten in terms of this function precisely so the two never drift apart.
+// HashUserNamespace for every real user ID, without the "vdi-" prefix, so a
+// slug maps to exactly one namespace and cannot be forged into another
+// user's. One deliberate exception, mirrored by
+// TestUserHostSlug_MatchesHashUserNamespace: the empty ID short-circuits to
+// HashUserNamespace("") == "vdi-empty" while UserHostSlug("") is md5("")
+// - i.e. NOT the same value. The empty ID is unreachable through the API
+// (isValidUserID rejects it; port tokens are only minted for validated
+// users), but do not rely on the digest equality for "".
 //
 // md5 here is a namespace/hostname identifier, not a cryptographic control -
 // the actual security boundary is the authenticated cookie/OIDC session, not
@@ -41,10 +46,20 @@ func NamespaceForHostSlug(slug string) string {
 	return "vdi-" + slug
 }
 
+// maxPortTokens bounds the token map: an attacker hammering the
+// (authenticated, but not rate-limited) minting endpoint must not be able to
+// grow this process-local map without limit. Registration fails-closed
+// (false) at the cap rather than evicting live grants; the lazy GC in
+// ValidateAndConsumePortToken frees expired entries continuously, so in
+// normal operation the cap is never hit.
+const maxPortTokens = 8192
+
 // RegisterPortToken registers a temporary, single-use token exchanged for a
 // port-proxy session cookie (D2): which user, which VdiSession, which port,
-// valid for d (typically 60s, mirroring the VNC visual token).
-func (v *JWTVerifier) RegisterPortToken(token, userID, sessionID string, port int, d time.Duration) {
+// valid for d (typically 60s, mirroring the VNC visual token). Returns false
+// (nothing registered) when the bounded token map is full - callers must
+// treat that as a temporary capacity error.
+func (v *JWTVerifier) RegisterPortToken(token, userID, sessionID string, port int, d time.Duration) bool {
 	v.portTokensMu.Lock()
 	defer v.portTokensMu.Unlock()
 
@@ -54,6 +69,9 @@ func (v *JWTVerifier) RegisterPortToken(token, userID, sessionID string, port in
 			delete(v.portTokens, k)
 		}
 	}
+	if len(v.portTokens) >= maxPortTokens {
+		return false
+	}
 
 	v.portTokens[token] = PortGrant{
 		UserID:    userID,
@@ -61,6 +79,7 @@ func (v *JWTVerifier) RegisterPortToken(token, userID, sessionID string, port in
 		Port:      port,
 		ExpiresAt: now.Add(d),
 	}
+	return true
 }
 
 // ValidateAndConsumePortToken checks the token is valid and not expired,
@@ -81,11 +100,18 @@ func (v *JWTVerifier) ValidateAndConsumePortToken(token string) (PortGrant, bool
 	return grant, true
 }
 
+// maxPortSessions bounds the cookie-backed session map: each /__vdi/auth
+// exchange leaves a grant alive for up to the session TTL (8h), and nothing
+// upstream rate-limits the exchange, so an unbounded map would be a memory
+// exhaustion vector. fail-closed at the cap, like maxPortTokens.
+const maxPortSessions = 8192
+
 // RegisterPortSession registers a multi-use, cookie-backed application-port
 // session. Unlike the VNC active session (which is consumed on first
 // WebSocket upgrade), a web app can open many WebSockets and sub-requests
 // against the same cookie, so this session survives many validations.
-func (v *JWTVerifier) RegisterPortSession(cookie string, g PortGrant, maxTTL, idleTTL time.Duration) {
+// Returns false (nothing registered) when the bounded session map is full.
+func (v *JWTVerifier) RegisterPortSession(cookie string, g PortGrant, maxTTL, idleTTL time.Duration) bool {
 	v.portSessionsMu.Lock()
 	defer v.portSessionsMu.Unlock()
 
@@ -95,11 +121,15 @@ func (v *JWTVerifier) RegisterPortSession(cookie string, g PortGrant, maxTTL, id
 			delete(v.portSessions, k)
 		}
 	}
+	if len(v.portSessions) >= maxPortSessions {
+		return false
+	}
 
 	g.ExpiresAt = now.Add(maxTTL)
 	g.lastSeen = now
 	g.idleTTL = idleTTL
 	v.portSessions[cookie] = g
+	return true
 }
 
 // ValidatePortSession does NOT consume: an app opens many WebSockets and many

@@ -17,7 +17,16 @@ func TestNewPortPolicyFromEnv_Default(t *testing.T) {
 }
 
 func TestNewPortPolicyFromEnv_Unset(t *testing.T) {
+	// Unset the variable for the duration of the test only (review fix: a
+	// bare os.Unsetenv leaks to the whole package and makes tests order-
+	// sensitive): snapshot and restore via t.Cleanup.
+	old, had := os.LookupEnv("PORT_PROXY_ALLOWED_PORTS")
 	os.Unsetenv("PORT_PROXY_ALLOWED_PORTS")
+	t.Cleanup(func() {
+		if had {
+			os.Setenv("PORT_PROXY_ALLOWED_PORTS", old)
+		}
+	})
 	p := NewPortPolicyFromEnv()
 	got := p.List()
 	want := []int{3000, 8000, 8080, 8888}

@@ -48,8 +48,9 @@ func CrossClusterModeEnabled() bool {
 // usual sense: hijacked WebSocket (VNC) and SSE (build/batch job logs)
 // handlers only return when the connection closes, so their durations are
 // minutes-to-hours long and would saturate the histogram's DefBuckets (max
-// 10s) - see the review of the Chantier 4 PR.
-const metricsSkipKey = "metrics.skip"
+// 10s) - see the review of the Chantier 4 PR. Aliased from proxy.MetricsSkipKey
+// so the port-proxy middleware and this package share one spelling.
+const metricsSkipKey = proxy.MetricsSkipKey
 
 // skipMetrics flags a route so metricsMiddleware does not record it.
 func skipMetrics() gin.HandlerFunc {
@@ -158,6 +159,24 @@ func SetupRouter() *gin.Engine {
 	r.Use(gin.Logger())
 	r.Use(gin.Recovery())
 
+	// Application-port proxy (issue #13 / CAP-14): owns whole hostnames, not
+	// paths ("<port>-<slug>.<PORT_PROXY_DOMAIN>"), so it must run before any
+	// /api/v1 route matching. It is mounted BEFORE the CORS middleware: the
+	// CORS handler would otherwise (a) short-circuit every OPTIONS to the
+	// portal's 204 - breaking preflights between two exposed application
+	// ports, which are cross-origin to each other - and (b) stamp
+	// Access-Control-Allow-* onto proxied responses, duplicating the
+	// application's own CORS headers (two Allow-Origin values => the browser
+	// rejects the whole response). The port proxy answers portal-host requests
+	// with c.Next(), so the CORS middleware still runs for the portal itself.
+	// It falls through (c.Next()) for the portal's own Host, so mounting it
+	// unconditionally would be harmless, but it is gated on Enabled() anyway:
+	// fail-closed when PORT_PROXY_DOMAIN is unset.
+	if portProxyCfg.Enabled() {
+		proxy.SetPortSessionAuthority(TokenVerifier)
+		r.Use(proxy.PortProxyMiddleware(portProxyCfg))
+	}
+
 	// CORS Middleware
 	r.Use(func(c *gin.Context) {
 		origin := c.Request.Header.Get("Origin")
@@ -175,16 +194,6 @@ func SetupRouter() *gin.Engine {
 
 		c.Next()
 	})
-
-	// Application-port proxy (issue #13 / CAP-14): owns whole hostnames, not
-	// paths ("<port>-<slug>.<PORT_PROXY_DOMAIN>"), so it must run before any
-	// /api/v1 route matching. It falls through (c.Next()) for the portal's
-	// own Host, so mounting it unconditionally would be harmless, but it is
-	// gated on Enabled() anyway: fail-closed when PORT_PROXY_DOMAIN is unset.
-	if portProxyCfg.Enabled() {
-		proxy.SetPortSessionAuthority(TokenVerifier)
-		r.Use(proxy.PortProxyMiddleware(portProxyCfg))
-	}
 
 	// Health Check Group
 	r.GET("/api/v1/health", func(c *gin.Context) {

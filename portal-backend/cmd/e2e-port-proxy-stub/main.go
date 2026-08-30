@@ -119,7 +119,9 @@ func wscheck(args []string) {
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(payload)); err != nil {
 		log.Fatalf("wscheck: write failed: %v", err)
 	}
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		log.Fatalf("wscheck: set read deadline failed: %v", err)
+	}
 	_, msg, err := conn.ReadMessage()
 	if err != nil {
 		log.Fatalf("wscheck: read failed: %v", err)

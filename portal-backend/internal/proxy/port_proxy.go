@@ -49,6 +49,13 @@ const (
 	defaultPortProxyTokenTTL   = 60 * time.Second
 )
 
+// MetricsSkipKey is the gin context key flagging routes whose response is not
+// an HTTP request in the usual sense (hijacked WebSocket, SSE): their duration
+// must not be recorded by metricsMiddleware (see internal/api/router.go's
+// metricsSkipKey, an alias of this constant). Defined here - the port proxy
+// sets it too - so the two packages can never drift on the spelling.
+const MetricsSkipKey = "metrics.skip"
+
 // PortProxyConfig is the snapshotted configuration of the application-port
 // proxy, built once in SetupRouter (like security.OperatorConfig) so every
 // request sees a consistent whitelist/domain for the lifetime of the process.
@@ -68,6 +75,18 @@ type PortProxyConfig struct {
 func NewPortProxyConfigFromEnv() PortProxyConfig {
 	domain := strings.ToLower(strings.TrimSpace(os.Getenv("PORT_PROXY_DOMAIN")))
 	domain = strings.TrimPrefix(domain, ".")
+
+	// PORT_PROXY_DOMAIN must be a bare registrable domain ("apps.example.com").
+	// A wildcard ("*.apps.example.com" - a natural mistake given the Ingress
+	// wildcard host) or an un-substituted deploy placeholder disables the whole
+	// feature silently (parsePortHost never matches): warn loudly at startup.
+	if domain != "" {
+		invalid := strings.ContainsAny(domain, "* /:") || strings.Contains(domain, "__")
+		if invalid {
+			slog.Warn("port-proxy: PORT_PROXY_DOMAIN looks invalid; expected a bare domain like \"apps.example.com\" - the port-proxy will never match any Host and is effectively disabled",
+				"value", domain)
+		}
+	}
 
 	return PortProxyConfig{
 		Domain:     domain,
@@ -104,7 +123,9 @@ func (c PortProxyConfig) Enabled() bool {
 // without importing security's concrete type into every test.
 type portSessionAuthority interface {
 	ValidateAndConsumePortToken(token string) (security.PortGrant, bool)
-	RegisterPortSession(cookie string, g security.PortGrant, maxTTL, idleTTL time.Duration)
+	// RegisterPortSession returns false when the bounded session store is
+	// full (fail-closed capacity error); the cookie is then NOT issued.
+	RegisterPortSession(cookie string, g security.PortGrant, maxTTL, idleTTL time.Duration) bool
 	ValidatePortSession(cookie string) (security.PortGrant, bool)
 	RevokePortSession(cookie string)
 }
@@ -182,6 +203,29 @@ func parsePortHost(host, domain string) (port int, slug string, ok bool) {
 	return portNum, m[2], true
 }
 
+// hostBelongsToDomain reports whether host is under cfg.Domain's scope, i.e.
+// ends with ".<domain>" (or equals it). Used to distinguish a spoofed/unknown
+// application host - which must be answered by THIS middleware, never by the
+// portal router - from the portal's own hosts (different domain, fall
+// through). The deploy/production Ingress routes the whole
+// "*.<PORT_PROXY_DOMAIN>" wildcard to portal-backend, so anything under the
+// domain that does not parse as "<port>-<32hex>" is a 404, NOT a portal route.
+func hostBelongsToDomain(host, domain string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" || domain == "" {
+		return false
+	}
+	// Match parsePortHost's normalization: strip TCP port, then FQDN dot.
+	if strings.HasPrefix(host, "[") {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(host, ".")
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
 // abortPortProxy writes the standard backend error envelope and stops
 // further processing of this request.
 func abortPortProxy(c *gin.Context, status int, code, message string) {
@@ -191,26 +235,43 @@ func abortPortProxy(c *gin.Context, status int, code, message string) {
 
 // PortProxyMiddleware intercepts requests whose Host matches
 // "<port>-<slug>.<cfg.Domain>" and serves them as an authenticated reverse
-// proxy to the owner's VM. Every other Host falls through to the normal
-// portal routes (c.Next()). Must be mounted after CORS/Recovery/metrics and
-// before route matching: the port proxy owns whole hostnames, not paths.
+// proxy to the owner's VM. A Host under cfg.Domain that does NOT parse
+// (spoofed or unknown application host) is answered with 404 right here: the
+// production Ingress routes the whole "*.<cfg.Domain>" wildcard to this
+// backend, so letting such requests fall through would expose the portal
+// router (/metrics, /api/v1/internal/*, /api/v1/operator/*) on application
+// hosts. Only hosts OUTSIDE cfg.Domain (the portal's own) fall through to
+// the normal portal routes (c.Next()). Must be mounted after CORS/Recovery/
+// metrics and before route matching: the port proxy owns whole hostnames,
+// not paths.
 func PortProxyMiddleware(cfg PortProxyConfig) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		port, slug, ok := parsePortHost(c.Request.Host, cfg.Domain)
 		if !ok {
+			if hostBelongsToDomain(c.Request.Host, cfg.Domain) {
+				abortPortProxy(c, http.StatusNotFound, "NOT_FOUND", "Unknown application host.")
+				return
+			}
 			c.Next()
 			return
 		}
 
 		// Hijacked/long-lived application connections (WebSocket, SSE, HMR)
 		// would otherwise saturate the HTTP duration histogram's DefBuckets -
-		// see router.go's metricsSkipKey / skipMetrics doc comment.
-		c.Set("metrics.skip", true)
+		// see router.go's metricsSkipKey / skipMetrics doc comment. The key
+		// is shared via MetricsSkipKey (single source of truth here in
+		// internal/proxy; internal/api aliases it as metricsSkipKey) so the
+		// two spellings can never drift.
+		c.Set(MetricsSkipKey, true)
 
 		switch {
 		case c.Request.URL.Path == portProxyAuthPath:
 			handlePortAuth(c, cfg, port, slug)
 		case c.Request.URL.Path == portProxyLogoutPath:
+			if c.Request.Method != http.MethodPost {
+				abortPortProxy(c, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Logout requires POST.")
+				return
+			}
 			handlePortLogout(c)
 		case strings.HasPrefix(c.Request.URL.Path, portProxyReservedPrefix):
 			abortPortProxy(c, http.StatusNotFound, "NOT_FOUND", "Unknown proxy control endpoint.")
@@ -218,6 +279,27 @@ func PortProxyMiddleware(cfg PortProxyConfig) gin.HandlerFunc {
 			servePortProxy(c, cfg, port, slug)
 		}
 	}
+}
+
+// redactPortAuthQuery rewrites the RawQuery of a /__vdi/auth request so the
+// single-use token never reaches the (post-middleware) access log: every
+// query parameter is preserved except "token", replaced by "REDACTED".
+func redactPortAuthQuery(rawQuery string) string {
+	if rawQuery == "" {
+		return ""
+	}
+	parts := strings.Split(rawQuery, "&")
+	changed := false
+	for i, p := range parts {
+		if key, _, ok := strings.Cut(p, "="); ok && key == "token" {
+			parts[i] = "token=REDACTED"
+			changed = true
+		}
+	}
+	if !changed {
+		return rawQuery
+	}
+	return strings.Join(parts, "&")
 }
 
 // secureCookie reports whether the connection reaching this handler is
@@ -254,10 +336,25 @@ func handlePortAuth(c *gin.Context, cfg PortProxyConfig, hostPort int, hostSlug 
 	}
 
 	token := c.Query("token")
+	rParam := c.Query("r")
+	if token == "" {
+		// Non-browser clients (scripts, the e2e suite) can avoid putting the
+		// single-use token in the URL - where ingress/access logs would carry
+		// it - by sending it as "Authorization: Bearer <token>" instead.
+		if h := c.GetHeader("Authorization"); strings.HasPrefix(h, "Bearer ") {
+			token = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		}
+	}
 	if token == "" {
 		abortPortProxy(c, http.StatusUnauthorized, "MISSING_PORT_TOKEN", "Missing access token.")
 		return
 	}
+	// Consume-then-redact: gin.Logger (and metrics) run after the middleware
+	// chain and read c.Request.URL, so removing the token from the query here
+	// keeps the single-use credential out of the backend's own access logs.
+	// Upstream (ingress) access logs still see the URL once - documented as a
+	// known limitation in docs/usage/usage.md; use the Bearer form to avoid it.
+	c.Request.URL.RawQuery = redactPortAuthQuery(c.Request.URL.RawQuery)
 
 	grant, ok := authority.ValidateAndConsumePortToken(token)
 	if !ok {
@@ -285,7 +382,12 @@ func handlePortAuth(c *gin.Context, cfg PortProxyConfig, hostPort int, hostSlug 
 	}
 	cookieVal := hex.EncodeToString(b[:])
 
-	authority.RegisterPortSession(cookieVal, grant, cfg.SessionTTL, cfg.IdleTTL)
+	if !authority.RegisterPortSession(cookieVal, grant, cfg.SessionTTL, cfg.IdleTTL) {
+		// Bounded session store full (fail-closed): do not issue a cookie the
+		// backend would then reject on every subsequent request.
+		abortPortProxy(c, http.StatusServiceUnavailable, "PORT_PROXY_STORE_FULL", "Too many active application sessions, try again in a few minutes.")
+		return
+	}
 
 	http.SetCookie(c.Writer, &http.Cookie{ //nolint:gosec // G124: HttpOnly/SameSite are set below; Secure is computed by secureCookie (true behind TLS/X-Forwarded-Proto), not a hardcoded false
 		Name:     portSessionCookieName,
@@ -294,15 +396,23 @@ func handlePortAuth(c *gin.Context, cfg PortProxyConfig, hostPort int, hostSlug 
 		MaxAge:   int(cfg.SessionTTL.Seconds()),
 		HttpOnly: true,
 		Secure:   secureCookie(c),
-		SameSite: http.SameSiteLaxMode,
+		// Strict, not Lax: the slug (md5 of the user ID) is computable, so a
+		// Lax cookie would ride along on an attacker-initiated top-level
+		// navigation and fire authenticated GETs at the victim's app. The
+		// /__vdi/auth exchange itself never needs the cookie, so Strict costs
+		// nothing here.
+		SameSite: http.SameSiteStrictMode,
 		// Domain deliberately left empty: a host-only cookie is never sent
 		// to <other-port>-<slug>.<domain> nor to the portal's own domain.
 	})
 
-	c.Redirect(http.StatusFound, redirectTarget(c.Query("r")))
+	c.Redirect(http.StatusFound, redirectTarget(rParam))
 }
 
-// handlePortLogout revokes the caller's port-proxy session cookie.
+// handlePortLogout revokes the caller's port-proxy session cookie. POST-only
+// (enforced in PortProxyMiddleware): SameSite=Strict already blocks most
+// cross-site triggers, but a GET logout would still be CSRF-able via
+// top-level navigations from other same-site subdomains.
 func handlePortLogout(c *gin.Context) {
 	authority := getPortSessionAuthority()
 	if cookie, err := c.Request.Cookie(portSessionCookieName); err == nil && authority != nil {
@@ -315,7 +425,8 @@ func handlePortLogout(c *gin.Context) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   secureCookie(c),
-		SameSite: http.SameSiteLaxMode,
+		// Matches the session cookie issued by handlePortAuth (Strict).
+		SameSite: http.SameSiteStrictMode,
 	})
 	c.Status(http.StatusNoContent)
 }
@@ -323,25 +434,38 @@ func handlePortLogout(c *gin.Context) {
 // stripPortSessionCookie removes the proxy's own session cookie from the
 // outgoing Cookie header before it reaches the VM: the application inside
 // the VM has no business seeing this backend's credential.
+//
+// The removal is textual (the exact "name=" prefix inside the raw header)
+// instead of rebuilding the header from r.Cookies(): the net/http parser
+// drops cookies it cannot parse (and loses quoting on values), so a rebuild
+// would silently delete cookies the application legitimately expects.
+// The "name=" prefix cannot over-match: another cookie named
+// "vdi_port_session_extra" does not start with "vdi_port_session=".
 func stripPortSessionCookie(r *http.Request) {
-	cookies := r.Cookies()
-	if len(cookies) == 0 {
+	const pair = portSessionCookieName + "="
+	raw := r.Header.Get("Cookie")
+	if raw == "" || !strings.Contains(raw, pair) {
 		return
 	}
 
-	kept := make([]string, 0, len(cookies))
-	for _, ck := range cookies {
-		if ck.Name == portSessionCookieName {
+	var kept []string
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
 			continue
 		}
-		kept = append(kept, ck.Name+"="+ck.Value)
+		if part == pair || strings.HasPrefix(part, pair) {
+			continue // the proxy's own credential never reaches the VM
+		}
+		kept = append(kept, part)
 	}
 
-	if len(kept) == 0 {
+	switch len(kept) {
+	case 0:
 		r.Header.Del("Cookie")
-		return
+	default:
+		r.Header.Set("Cookie", strings.Join(kept, "; "))
 	}
-	r.Header.Set("Cookie", strings.Join(kept, "; "))
 }
 
 // sharedPortTransport pools keep-alive connections for same-cluster dials,
@@ -352,12 +476,90 @@ var sharedPortTransport = &http.Transport{
 	Proxy:                 nil, // never honor HTTP_PROXY/HTTPS_PROXY env vars
 	MaxIdleConnsPerHost:   32,
 	IdleConnTimeout:       90 * time.Second,
-	ResponseHeaderTimeout: 30 * time.Second,
+	// 60s (not 30s): SSE/long-poll endpoints emit their headers only with the
+	// first event, which can legitimately take tens of seconds; a tighter cap
+	// turned their first hit into a 502.
+	ResponseHeaderTimeout: 60 * time.Second,
+}
+
+// tunnelTransportCache pools cross-cluster tunnel transports by (session,
+// port). An earlier version built a fresh http.Transport per request - never
+// closed, no IdleConnTimeout - so every sub-request leaked one idle TCP
+// connection on the agent plus one tunnelStream registered server-side,
+// proportionally to traffic. The sessionId is minted per-dial inside
+// DialContext (see portTransport), so a cached transport is both safe
+// (concurrent dials never collide on a tunnel SessionId) and reusable across
+// the requests of one page/app. IdleConnTimeout closes and removes pooled
+// conns after 90s of inactivity, which releases the tunnelStream and the
+// agent-side TCP conn; CloseIdleConnections on eviction handles entries whose
+// last transport use predates the sweep.
+type tunnelTransportKey struct {
+	session string
+	port    int
+}
+
+var tunnelTransports = struct {
+	sync.Mutex
+	entries map[tunnelTransportKey]*http.Transport
+	lastUse map[tunnelTransportKey]time.Time
+}{
+	entries: make(map[tunnelTransportKey]*http.Transport),
+	lastUse: make(map[tunnelTransportKey]time.Time),
+}
+
+// tunnelTransportIdleEviction: entries unused for this long are evicted from
+// the cache and their pooled idle connections closed.
+const tunnelTransportIdleEviction = 10 * time.Minute
+
+func getTunnelTransport(t sessionTarget, port int) *http.Transport {
+	key := tunnelTransportKey{session: t.Name, port: port}
+	now := time.Now()
+
+	tunnelTransports.Lock()
+	if tr, ok := tunnelTransports.entries[key]; ok {
+		tunnelTransports.lastUse[key] = now
+		tunnelTransports.Unlock()
+		return tr
+	}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Per-dial sessionId: N concurrent dials over the same cached
+			// http.Transport never collide on one tunnel SessionId, which
+			// the agent protocol associates with exactly one TCP connection.
+			sessionID := newTunnelSessionID(t.Name)
+			stream, err := DialSession(sessionID, t.IP, int64(port))
+			if err != nil {
+				return nil, err
+			}
+			return tunnelNetConn{stream}, nil
+		},
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+	tunnelTransports.entries[key] = tr
+	tunnelTransports.lastUse[key] = now
+
+	// Piggyback the (rare) eviction sweep on mutations instead of running a
+	// background goroutine: no leaked goroutine, deterministic for tests.
+	for k, last := range tunnelTransports.lastUse {
+		if now.Sub(last) <= tunnelTransportIdleEviction {
+			continue
+		}
+		if old, ok := tunnelTransports.entries[k]; ok {
+			old.CloseIdleConnections()
+		}
+		delete(tunnelTransports.entries, k)
+		delete(tunnelTransports.lastUse, k)
+	}
+	tunnelTransports.Unlock()
+	return tr
 }
 
 // portTransport returns the RoundTripper used to reach the VM: the pooled
-// direct transport in same-cluster mode, or a per-dial tunnel-dialing
-// transport in cross-cluster mode (AD-1..AD-3), exactly like the VNC path.
+// direct transport in same-cluster mode, or a cached per-(session, port)
+// tunnel-dialing transport in cross-cluster mode (AD-1..AD-3), exactly like
+// the VNC path.
 //
 // A fresh tunnel sessionId is minted INSIDE the DialContext closure (not
 // once per request/transport) so that N concurrent dials over the same
@@ -367,17 +569,7 @@ var sharedPortTransport = &http.Transport{
 // exactly one TCP connection.
 func portTransport(t sessionTarget, port int) http.RoundTripper {
 	if getDynamicClient() != nil && getCrossClusterMode() {
-		return &http.Transport{
-			Proxy: nil,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				sessionID := newTunnelSessionID(t.Name)
-				stream, err := DialSession(sessionID, t.IP, int64(port))
-				if err != nil {
-					return nil, err
-				}
-				return tunnelNetConn{stream}, nil
-			},
-		}
+		return getTunnelTransport(t, port)
 	}
 	return sharedPortTransport
 }
@@ -444,15 +636,70 @@ func servePortProxy(c *gin.Context, cfg PortProxyConfig, hostPort int, hostSlug 
 	rp.FlushInterval = -1 // stream immediately: SSE, logs, HMR
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		slog.Error("port-proxy: dial/transport error", "error", err, "port", hostPort, "path", r.URL.Path)
-		w.WriteHeader(http.StatusBadGateway)
+		// 504 (gateway timeout) when the VM accepted the dial but never sent
+		// response headers - a hung application; 502 for everything else
+		// (connection refused, no listener, tunnel failure). A body at all is
+		// an improvement over the previous bare WriteHeader: the blank page
+		// gave the user nothing to act on. The two most common cases get an
+		// actionable message.
+		msg := "The application does not answer on this port. Check that it is running and listening on this port inside the VM."
+		status := http.StatusBadGateway
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			status = http.StatusGatewayTimeout
+			msg = "The application accepted the connection but did not answer in time."
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(msg + "\n"))
+	}
+	// Rewrite absolute Location (and canonical Location-form Content-Location)
+	// response headers: the app sees Host = "<ip>:<port>" (rewritten below),
+	// so a redirect it builds from Host would leak the VM's internal address
+	// and break navigation. Only the common intra-app redirect case is
+	// rewritten (path-only URI); cross-host redirects are left untouched.
+	rp.ModifyResponse = func(resp *http.Response) error {
+		for _, hdr := range []string{"Location", "Content-Location"} {
+			loc := resp.Header.Get(hdr)
+			if loc == "" {
+				continue
+			}
+			u, err := url.Parse(loc)
+			if err != nil || !u.IsAbs() || u.Host == "" {
+				continue
+			}
+			if u.Scheme == "http" && u.Port() == strconv.Itoa(hostPort) {
+				resp.Header.Set(hdr, u.RequestURI())
+			}
+		}
+		return nil
+	}
+
+	// Defense-in-depth (review suggestion): SameSite=Strict is the primary
+	// CSWSH boundary; additionally refuse cross-origin WebSocket upgrades
+	// when the browser sent an Origin header (Origin host must equal the
+	// application host). Non-browser clients (no Origin) are unaffected.
+	// Must run BEFORE the Host rewrite below.
+	if c.IsWebsocket() {
+		if origin := c.GetHeader("Origin"); origin != "" {
+			if u, err := url.Parse(origin); err == nil && u.Host != "" && u.Host != c.Request.Host {
+				abortPortProxy(c, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Cross-origin WebSocket connections are not allowed.")
+				return
+			}
+		}
 	}
 
 	stripPortSessionCookie(c.Request)
 	c.Request.Header.Set("X-Forwarded-Host", c.Request.Host)
-	c.Request.Header.Set("X-Forwarded-Port", strconv.Itoa(hostPort))
+	// X-Forwarded-Port is conventionally the port the CLIENT connected to
+	// (the ingress's 443/80), not the VM's internal application port - apps
+	// building absolute URLs from it would otherwise emit "https://host:8888".
 	if secureCookie(c) {
+		c.Request.Header.Set("X-Forwarded-Port", "443")
 		c.Request.Header.Set("X-Forwarded-Proto", "https")
 	} else {
+		c.Request.Header.Set("X-Forwarded-Port", "80")
 		c.Request.Header.Set("X-Forwarded-Proto", "http")
 	}
 	c.Request.Host = targetURL.Host

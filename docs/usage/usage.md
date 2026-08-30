@@ -86,14 +86,25 @@ peut être exposé derrière une URL publique dédiée, sans passer par le burea
 Règles et limites :
 
 - L'accès est **strictement personnel** : le lien/cookie n'est valable que
-  pour votre session VDI et votre compte. Le partager à un tiers ne lui donne
-  aucun accès — et le cookie n'est jamais envoyé à un autre hôte.
+  pour votre session VDI et votre compte. Une fois le jeton consommé (première
+  ouverture du lien), le partager ne donne aucun accès — et le cookie n'est
+  jamais envoyé à un autre hôte. **Attention** : dans la fenêtre de validité
+  du jeton (60 s), quiconque ouvre le lien d'accès obtient le cookie et donc
+  un accès à votre application — ne transmettez le lien qu'au canal que vous
+  maîtrisez, et laissez-le expirer s'il a fuité.
 - **SSH (port 22) reste interdit**, ainsi que tout port hors liste blanche.
 - L'URL s'affiche dans l'historique du navigateur ; le **jeton** est à usage
   unique mais conservez le lien privé tant que l'application est exposée.
-- Arrêter la VM ou fermer l'accès (`/__vdi/logout` sur l'hôte applicatif)
+  Variante sans jeton dans l'URL (scripts) : envoyer le jeton via l'en-tête
+  `Authorization: Bearer <jeton>` sur `POST /__vdi/auth` — la query `token=…`
+  est de toute façon masquée (`token=REDACTED`) dans les logs du backend, mais
+  les logs de l'ingress voient l'URL d'origine une fois.
+- Arrêter la VM ou fermer l'accès (`POST /__vdi/logout` sur l'hôte applicatif)
   révoque immédiatement la session côté backend ; côté VM, la coupure est
-  effective au plus tard au prochain cycle de heartbeat (~30 s).
+  effective au plus tard au prochain cycle de heartbeat (~30 s). Noter
+  qu'arrêter la VM **ne révoque pas** la session : le cookie reste valide et
+  redevient utilisable au redémarrage (réponses 503 SESSION_NOT_RUNNING
+  entre-temps) — seul `POST /__vdi/logout` révoque.
 
 ## Bonnes pratiques
 
