@@ -159,6 +159,16 @@ func SetupRouter() *gin.Engine {
 	r.Use(gin.Logger())
 	r.Use(gin.Recovery())
 
+	// Redact the single-use /__vdi/auth token from the access log (CAP-14
+	// review follow-up): gin.Logger snapshots c.Request.URL.RawQuery BEFORE
+	// c.Next(), so a redaction inside the port-proxy middleware (which runs
+	// after Logger) has no effect on the log line. This dedicated middleware
+	// runs BEFORE gin.Logger and scrubs the token in place - the handler
+	// still receives the raw query via a private stash on the context.
+	if portProxyCfg.Enabled() {
+		r.Use(proxy.RedactPortAuthMiddleware())
+	}
+
 	// Application-port proxy (issue #13 / CAP-14): owns whole hostnames, not
 	// paths ("<port>-<slug>.<PORT_PROXY_DOMAIN>"), so it must run before any
 	// /api/v1 route matching. It is mounted BEFORE the CORS middleware: the

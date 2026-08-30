@@ -203,13 +203,14 @@ func parsePortHost(host, domain string) (port int, slug string, ok bool) {
 	return portNum, m[2], true
 }
 
-// hostBelongsToDomain reports whether host is under cfg.Domain's scope, i.e.
-// ends with ".<domain>" (or equals it). Used to distinguish a spoofed/unknown
-// application host - which must be answered by THIS middleware, never by the
-// portal router - from the portal's own hosts (different domain, fall
-// through). The deploy/production Ingress routes the whole
-// "*.<PORT_PROXY_DOMAIN>" wildcard to portal-backend, so anything under the
-// domain that does not parse as "<port>-<32hex>" is a 404, NOT a portal route.
+// hostBelongsToDomain reports whether host is a STRICT SUBDOMAIN of domain
+// (ends with ".<domain>"). The apex domain itself is excluded: when
+// PORT_PROXY_DOMAIN == __DOMAIN__ (the "recommended" config in
+// ingress.yaml, delivered by local-k3s), requests to the portal's own apex
+// host must keep reaching the portal router - aborting them with 404 would
+// break every /api/v1 call of the portal (review follow-up). Only hosts
+// strictly under the domain that do not parse as "<port>-<32hex>" are
+// answered 404 by this middleware; the apex is let through to c.Next().
 func hostBelongsToDomain(host, domain string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
 	if host == "" || domain == "" {
@@ -223,7 +224,7 @@ func hostBelongsToDomain(host, domain string) bool {
 		host = h
 	}
 	host = strings.TrimSuffix(host, ".")
-	return host == domain || strings.HasSuffix(host, "."+domain)
+	return strings.HasSuffix(host, "."+domain)
 }
 
 // abortPortProxy writes the standard backend error envelope and stops
@@ -281,9 +282,37 @@ func PortProxyMiddleware(cfg PortProxyConfig) gin.HandlerFunc {
 	}
 }
 
+// RedactPortAuthMiddleware is the exported wrapper used by internal/api's
+// router (mounted BEFORE gin.Logger, see there). Scrubs the single-use
+// token out of /__vdi/auth's URL so it never reaches the access log.
+func RedactPortAuthMiddleware() gin.HandlerFunc {
+	return redactPortAuthMiddleware()
+}
+
+// portAuthRawQueryStash is the gin context key under which
+// redactPortAuthMiddleware stashes the ORIGINAL RawQuery of a /__vdi/auth
+// request, so handlePortAuth can still read the real token after the
+// request URL has been scrubbed for logging.
+const portAuthRawQueryStash = "port_proxy.raw_query"
+
+// redactPortAuthMiddleware scrubs the single-use token out of
+// /__vdi/auth's URL BEFORE gin.Logger runs (CAP-14 review follow-up:
+// gin.Logger snapshots RawQuery before c.Next(), so redacting later has no
+// effect on the log line). The original query is stashed on the context
+// for handlePortAuth; other paths pass through untouched.
+func redactPortAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.URL.Path == portProxyAuthPath && strings.Contains(c.Request.URL.RawQuery, "token=") {
+			c.Set(portAuthRawQueryStash, c.Request.URL.RawQuery)
+			c.Request.URL.RawQuery = redactPortAuthQuery(c.Request.URL.RawQuery)
+		}
+		c.Next()
+	}
+}
+
 // redactPortAuthQuery rewrites the RawQuery of a /__vdi/auth request so the
-// single-use token never reaches the (post-middleware) access log: every
-// query parameter is preserved except "token", replaced by "REDACTED".
+// single-use token never reaches the access log: every query parameter is
+// preserved except "token", replaced by "REDACTED".
 func redactPortAuthQuery(rawQuery string) string {
 	if rawQuery == "" {
 		return ""
@@ -300,6 +329,21 @@ func redactPortAuthQuery(rawQuery string) string {
 		return rawQuery
 	}
 	return strings.Join(parts, "&")
+}
+
+// extractQueryParam reads a single parameter out of a raw query string
+// (URL-decoded). Used on the stashed original query, whose key order and
+// encoding match what the client sent.
+func extractQueryParam(rawQuery, key string) string {
+	for _, p := range strings.Split(rawQuery, "&") {
+		if k, v, ok := strings.Cut(p, "="); ok && k == key {
+			if u, err := url.QueryUnescape(v); err == nil {
+				return u
+			}
+			return v
+		}
+	}
+	return ""
 }
 
 // secureCookie reports whether the connection reaching this handler is
@@ -335,11 +379,21 @@ func handlePortAuth(c *gin.Context, cfg PortProxyConfig, hostPort int, hostSlug 
 		return
 	}
 
-	token := c.Query("token")
+	token := ""
+	if v, ok := c.Get(portAuthRawQueryStash); ok {
+		// The redactPortAuthMiddleware (mounted BEFORE gin.Logger) scrubbed
+		// the URL for logging; read the original query it stashed.
+		if raw, ok := v.(string); ok {
+			token = extractQueryParam(raw, "token")
+		}
+	}
+	if token == "" {
+		token = extractQueryParam(c.Request.URL.RawQuery, "token")
+	}
 	rParam := c.Query("r")
 	if token == "" {
 		// Non-browser clients (scripts, the e2e suite) can avoid putting the
-		// single-use token in the URL - where ingress/access logs would carry
+		// single-use token in the URL - where ingress access logs would carry
 		// it - by sending it as "Authorization: Bearer <token>" instead.
 		if h := c.GetHeader("Authorization"); strings.HasPrefix(h, "Bearer ") {
 			token = strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
@@ -494,8 +548,10 @@ var sharedPortTransport = &http.Transport{
 // agent-side TCP conn; CloseIdleConnections on eviction handles entries whose
 // last transport use predates the sweep.
 type tunnelTransportKey struct {
-	session string
-	port    int
+	namespace string
+	session   string
+	ip        string
+	port      int
 }
 
 var tunnelTransports = struct {
@@ -512,7 +568,13 @@ var tunnelTransports = struct {
 const tunnelTransportIdleEviction = 10 * time.Minute
 
 func getTunnelTransport(t sessionTarget, port int) *http.Transport {
-	key := tunnelTransportKey{session: t.Name, port: port}
+	// Cache key includes the target IP (review follow-up): after a VM
+	// restart the session gets a NEW IP; without it in the key, a cached
+	// entry would keep dialing the old address indefinitely (possibly
+	// recycled to another VM). Keying on (namespace, session, port, IP)
+	// naturally creates a fresh transport for the new address, while the
+	// idle-eviction sweep below reaps the stale entry.
+	key := tunnelTransportKey{namespace: t.Namespace, session: t.Name, ip: t.IP, port: port}
 	now := time.Now()
 
 	tunnelTransports.Lock()
