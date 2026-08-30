@@ -42,10 +42,12 @@ data:
   # POST /vdi-sessions/:id/port-token répond 503.
   # ATTENTION : ceci est un __placeholder__, pas une valeur vide. Un
   # déploiement qui n'y substitue pas une valeur réelle laisse la chaîne
-  # littérale "__PORT_PROXY_DOMAIN__" en place => la feature s'active sur un
-  # domaine absurde au lieu d'être désactivée, et le bloc TLS/règle wildcard
-  # d'ingress.yaml rend l'Ingress invalide. Substituez OUI ou NON (voir
-  # "Suppression des blocs CAP-14" dans docs/deployment/production.md).
+  # littérale "__PORT_PROXY_DOMAIN__" en place : le backend la détecte
+  # (détection placeholder/wildcard) et désactive la feature (fail-closed),
+  # mais le bloc TLS/règle wildcard d'ingress.yaml rend alors l'Ingress
+  # invalide. Substituez OUI ou NON (voir "Suppression des blocs CAP-14"
+  # dans docs/deployment/production.md). Valeur recommandée : un domaine
+  # DÉDIÉ, distinct de __DOMAIN__ (ex. apps.vdi-apps.corp.internal).
   # Doit correspondre au host wildcard de ingress.yaml et au certificat
   # wildcard associé (__PORT_PROXY_TLS_SECRET_NAME__).
   PORT_PROXY_DOMAIN: "__PORT_PROXY_DOMAIN__"

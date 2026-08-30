@@ -2,21 +2,26 @@
 # __TLS_SECRET_NAME__ per environment before applying (see docs/deployment/production.md).
 #
 # CAP-14 (issue #13): __PORT_PROXY_DOMAIN__ / __PORT_PROXY_TLS_SECRET_NAME__
-# wire the application-port proxy's wildcard host. __PORT_PROXY_DOMAIN__ MAY
-# equal __DOMAIN__ (portal on vdi.corp.internal, apps on *.vdi.corp.internal)
-# - that is the recommended deployment, and the exact-host rule above always
-# wins over the wildcard rule below. NOTE: serving user-run applications on a
-# subdomain of the portal means the portal's cookies are visible to app JS
-# that sets "Domain=.<portal-domain>"; a dedicated, separately registrable
-# domain is the safer default when your threat model includes malicious apps.
-# See docs/deployment/production.md's "DNS et TLS wildcard (CAP-14)" section
+# wire the application-port proxy's wildcard host. __PORT_PROXY_DOMAIN__ MUST
+# NOT equal __DOMAIN__ (review follow-up): only strict subdomains of
+# PORT_PROXY_DOMAIN are answered by the port proxy, so the portal's apex host
+# would still route to the portal - but the coincidence invites confusion and
+# widens the cookie surface. A DEDICATED domain (separately registrable,
+# e.g. apps on *.vdi-apps.corp.internal vs portal on vdi.corp.internal) is
+# the recommended deployment: serving user-run applications on a subdomain
+# of the portal means the portal's cookies are visible to app JS that sets
+# "Domain=.<portal-domain>". The exact-host rule above always wins over the
+# wildcard rule below, so the portal keeps working either way. See
+# docs/deployment/production.md's "DNS et TLS wildcard (CAP-14)" section
 # for the DNS-01 certificate walk-through.
 #
 # IMPORTANT - feature disabled: if __PORT_PROXY_DOMAIN__ is meant to stay
 # empty (feature off), DELETE the "*.__PORT_PROXY_DOMAIN__" TLS block and the
 # wildcard rule below before applying: left un-substituted they render as
 # "*." - an invalid host that makes the API server reject the WHOLE Ingress,
-# portal included.
+# portal included. (Un-substituted placeholder __PORT_PROXY_DOMAIN__ is also
+# detected at runtime: the backend disables the proxy instead of serving an
+# absurd domain.)
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:

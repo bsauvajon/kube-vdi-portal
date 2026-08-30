@@ -118,9 +118,17 @@ patches:
       # ces hosts vers portal-backend. Le certificat auto-signé par défaut de
       # Traefik ne couvre pas le wildcard : le navigateur affichera un
       # avertissement (documenté dans docs/deployment/local.md).
+      # ⚠️ review fix : PORT_PROXY_DOMAIN ne doit PAS être __LOCAL_HOST__ - ce
+      # Host est exactement celui des règles Host() exactes d'ingressroute.yaml
+      # (portail), et hostBelongsToDomain répond 404 sur tout sous-domaine non
+      # conforme ; avec un domaine identique au host du portail, l'apex resterait
+      # joignable mais la sémantique serait ambiguë. Un sous-domaine dédié
+      # (apps.<ip>.sslip.io) sépare les deux espaces : le portail reste sur
+      # <ip>.sslip.io, les apps sur <port>-<slug>.apps.<ip>.sslip.io (sslip.io
+      # résout n'importe quel préfixe).
       - op: add
         path: /data/PORT_PROXY_DOMAIN
-        value: "__LOCAL_HOST__"
+        value: "apps.__LOCAL_HOST__"
       - op: add
         path: /data/PORT_PROXY_ALLOWED_PORTS
         value: "3000,8000,8080,8888"

@@ -183,4 +183,35 @@ HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
 [ "${HTTP_CODE}" = "401" ] || fail "après logout : attendu 401 (session révoquée), obtenu ${HTTP_CODE}"
 say "OK : logout POST-only et révocation effective"
 
+# --- 11. Verrou anti-régression (revue second tour) --------------------------
+say "Host inconnu sous le domaine → 404 (le routeur du portail ne fuite pas)"
+HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' \
+  --resolve "foo.${DOMAIN}:8080:127.0.0.1" \
+  "http://foo.${DOMAIN}:8080/metrics")"
+[ "${HTTP_CODE}" = "404" ] || fail "host inconnu : attendu 404, obtenu ${HTTP_CODE}"
+say "OK : 404 sur host inconnu"
+
+say "Nouveau minting puis r=//evil.com → redirection sanitisée vers /"
+TOKEN2_RESP="$(curl -fsS -X POST "http://${API_ADDR}/api/v1/vdi-sessions/main/port-token" \
+  -H "X-User-Id: ${ALICE}" -H "Content-Type: application/json" \
+  -d '{"port":8888}')"
+TOKEN2="$(printf '%s' "${TOKEN2_RESP}" | sed -n 's/.*"token":"\([0-9a-f]*\)".*/\1/p')"
+[ -n "${TOKEN2}" ] || fail "second minting : réponse inattendue"
+JAR2="$(mktemp)"
+REDIRECT="$(curl -s -o /dev/null -w '%{redirect_url}' --resolve "${ACCESS_HOST}:8080:127.0.0.1" -c "${JAR2}" \
+  "http://${ACCESS_HOST}:8080/__vdi/auth?token=${TOKEN2}&r=%2F%2Fevil.com")"
+case "${REDIRECT}" in
+  *evil.com*) fail "open-redirect : Location=${REDIRECT} pointe hors de l'hôte applicatif" ;;
+  *":8080/"|*":8080") : ;;
+  *) fail "open-redirect : Location inattendue ${REDIRECT}" ;;
+esac
+rm -f "${JAR2}"
+say "OK : r=//evil.com neutralisé"
+
+say "Rejeu du même jeton → 401 (usage unique)"
+HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' --resolve "${ACCESS_HOST}:8080:127.0.0.1" \
+  "http://${ACCESS_HOST}:8080/__vdi/auth?token=${TOKEN2}&r=%2F")"
+[ "${HTTP_CODE}" = "401" ] || fail "rejeu : attendu 401, obtenu ${HTTP_CODE}"
+say "OK : rejeu de jeton refusé"
+
 say "E2E proxy de port (CAP-14) : TOUS LES CRITÈRES PASSENT"
