@@ -376,6 +376,249 @@ func TestRun_NeverReportsPolicyHashWhenApplyClipboardFails(t *testing.T) {
 	}
 }
 
+// TestRun_DecodesAndAppliesGitAccess covers CAP-25 step 5: gitAccess is
+// decoded off the heartbeat response and handed to ApplyGitAccess verbatim.
+func TestRun_DecodesAndAppliesGitAccess(t *testing.T) {
+	var heartbeatCalls atomic.Int32
+	var gitMu sync.Mutex
+	var gitValues []GitAccess
+
+	expiresAt := "2026-08-28T10:15:00Z"
+	wantExpiresAt, _ := time.Parse(time.RFC3339, expiresAt)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			heartbeatCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.Resolution = "1920x1080"
+			hr.Data.GitAccess.Active = true
+			hr.Data.GitAccess.Username = "vdi-brice"
+			hr.Data.GitAccess.Token = "deadbeef"
+			hr.Data.GitAccess.ExpiresAt = expiresAt
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-brice",
+		Name:      "session-test",
+		Secret:    "s3cr3t",
+		ApplyGitAccess: func(ga GitAccess) error {
+			gitMu.Lock()
+			gitValues = append(gitValues, ga)
+			gitMu.Unlock()
+			return nil
+		},
+		interval: 10 * time.Millisecond,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+
+	waitFor(t, func() bool { return heartbeatCalls.Load() >= 1 })
+	cancel()
+	<-done
+
+	gitMu.Lock()
+	defer gitMu.Unlock()
+	if len(gitValues) == 0 {
+		t.Fatalf("expected ApplyGitAccess to be called at least once")
+	}
+	got := gitValues[0]
+	if !got.Active || got.Username != "vdi-brice" || got.Token != "deadbeef" || !got.ExpiresAt.Equal(wantExpiresAt) {
+		t.Fatalf("ApplyGitAccess got %+v, want Active=true Username=vdi-brice Token=deadbeef ExpiresAt=%v", got, wantExpiresAt)
+	}
+}
+
+// TestRun_PollFailureNeverAppliesGitAccess mirrors
+// TestRun_PollFailureNeverAppliesKasmConfig: a transport/5xx failure must
+// never call ApplyGitAccess, or a network blip could erase a still-valid
+// cached credential (AC6-style resilience).
+func TestRun_PollFailureNeverAppliesGitAccess(t *testing.T) {
+	var heartbeatCalls atomic.Int32
+	var gitMu sync.Mutex
+	var gitCallCount int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			heartbeatCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-brice",
+		Name:      "session-test",
+		Secret:    "s3cr3t",
+		ApplyGitAccess: func(GitAccess) error {
+			gitMu.Lock()
+			gitCallCount++
+			gitMu.Unlock()
+			return nil
+		},
+		interval: 10 * time.Millisecond,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+
+	waitFor(t, func() bool { return heartbeatCalls.Load() >= 2 })
+	cancel()
+	<-done
+
+	gitMu.Lock()
+	defer gitMu.Unlock()
+	if gitCallCount != 0 {
+		t.Fatalf("expected ApplyGitAccess to never be called on a failed poll, got %d calls", gitCallCount)
+	}
+}
+
+// TestRun_ApplyGitAccessErrorIsNonFatal covers AC6-style resilience: a
+// failing ApplyGitAccess (e.g. tmpfs write failure) must not stop the
+// heartbeat loop.
+func TestRun_ApplyGitAccessErrorIsNonFatal(t *testing.T) {
+	var heartbeatCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			heartbeatCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.GitAccess.Active = true
+			hr.Data.GitAccess.Token = "deadbeef"
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		APIBase:        srv.URL,
+		Namespace:      "vdi-brice",
+		Name:           "session-test",
+		Secret:         "s3cr3t",
+		ApplyGitAccess: func(GitAccess) error { return fmt.Errorf("simulated apply failure") },
+		interval:       10 * time.Millisecond,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+
+	waitFor(t, func() bool { return heartbeatCalls.Load() >= 3 })
+	cancel()
+	<-done
+}
+
+// TestRun_GitAccessAbsentFromResponseDefaultsInactive covers backward
+// compatibility with a backend that predates gitAccess: an older response
+// shape decodes to the zero GitAccess{}, i.e. Active=false, never a panic.
+func TestRun_GitAccessAbsentFromResponseDefaultsInactive(t *testing.T) {
+	var heartbeatCalls atomic.Int32
+	var gitMu sync.Mutex
+	var gitValues []GitAccess
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			heartbeatCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			// Deliberately writes the pre-CAP-25 response shape, with no
+			// gitAccess field at all.
+			_, _ = w.Write([]byte(`{"data":{"clipboardEnabled":true,"posixUid":1000,"posixGid":1000,"resolution":"1920x1080"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-brice",
+		Name:      "session-test",
+		Secret:    "s3cr3t",
+		ApplyGitAccess: func(ga GitAccess) error {
+			gitMu.Lock()
+			gitValues = append(gitValues, ga)
+			gitMu.Unlock()
+			return nil
+		},
+		interval: 10 * time.Millisecond,
+	}
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+
+	waitFor(t, func() bool { return heartbeatCalls.Load() >= 1 })
+	cancel()
+	<-done
+
+	gitMu.Lock()
+	defer gitMu.Unlock()
+	if len(gitValues) == 0 {
+		t.Fatalf("expected ApplyGitAccess to still be called")
+	}
+	if gitValues[0].Active {
+		t.Fatalf("expected Active=false when the response has no gitAccess field, got %+v", gitValues[0])
+	}
+}
+
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
