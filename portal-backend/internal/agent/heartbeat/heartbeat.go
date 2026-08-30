@@ -47,6 +47,17 @@ type KasmConfig struct {
 	Resolution  string
 }
 
+// GitAccess is the transient git credential delivered on the heartbeat leg
+// (CAP-25). Active=false means "erase whatever is cached" - it is never
+// left unset, so ApplyGitAccess can always tell "nothing to do" apart from
+// "revoked/expired, clean up".
+type GitAccess struct {
+	Active    bool
+	Username  string
+	Token     string
+	ExpiresAt time.Time
+}
+
 // Config identifies the VM to the backend and carries the clipboard-apply
 // seam Task 3 implements. Client defaults to a bounded http.Client if nil.
 type Config struct {
@@ -69,6 +80,12 @@ type Config struct {
 	// guest last applied untouched (AC6), it doesn't invoke this with a
 	// zero-value KasmConfig.
 	ApplyKasmConfig func(KasmConfig) error
+
+	// ApplyGitAccess is called with the transient git credential grant on
+	// every successful heartbeat (CAP-25). Like ApplyKasmConfig, it is never
+	// called when the poll itself failed - a network blip must not erase a
+	// still-valid cached credential. May be nil (no-op).
+	ApplyGitAccess func(GitAccess) error
 
 	Client *http.Client
 
@@ -139,6 +156,24 @@ func Run(ctx context.Context, cfg Config) {
 		if cfg.ApplyKasmConfig != nil {
 			if err := cfg.ApplyKasmConfig(result.kasmConfig); err != nil {
 				slog.Error("failed to apply KasmVNC config", "error", err)
+			}
+		}
+
+		if cfg.ApplyGitAccess != nil {
+			// Review fix: an active=true grant with a missing/malformed
+			// expiresAt (zero time) would be written to disk and then
+			// immediately treated as expired by gitcred.Load - a credential
+			// file that can never work, with no log explaining why. Treat it
+			// as inactive instead: the next healthy heartbeat re-delivers it.
+			if result.gitAccess.Active && result.gitAccess.ExpiresAt.IsZero() {
+				slog.Warn("heartbeat: gitAccess active but expiresAt missing/malformed; treating as inactive",
+					"username", result.gitAccess.Username)
+				result.gitAccess.Active = false
+			}
+			// The token itself must never reach a log line - only whether
+			// application succeeded and whether a grant is active.
+			if err := cfg.ApplyGitAccess(result.gitAccess); err != nil {
+				slog.Error("failed to apply git credential", "error", err, "active", result.gitAccess.Active)
 			}
 		}
 
@@ -221,6 +256,12 @@ type heartbeatResponse struct {
 		VncPassword      string `json:"vncPassword"`
 		Resolution       string `json:"resolution"`
 		PolicyHash       string `json:"policyHash"`
+		GitAccess        struct {
+			Active    bool   `json:"active"`
+			Username  string `json:"username"`
+			Token     string `json:"token"`
+			ExpiresAt string `json:"expiresAt"`
+		} `json:"gitAccess"`
 	} `json:"data"`
 }
 
@@ -239,6 +280,7 @@ type heartbeatResult struct {
 	clipboardEnabled bool
 	kasmConfig       KasmConfig
 	policyHash       string
+	gitAccess        GitAccess
 }
 
 // sendHeartbeat implements AC2's outbound poll against HandleAgentHeartbeat,
@@ -285,6 +327,21 @@ func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, app
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1048576)).Decode(&hr); err != nil {
 		return heartbeatResult{rotatedToken: rotated}, err
 	}
+
+	gitAccess := GitAccess{
+		Active:   hr.Data.GitAccess.Active,
+		Username: hr.Data.GitAccess.Username,
+		Token:    hr.Data.GitAccess.Token,
+	}
+	if hr.Data.GitAccess.ExpiresAt != "" {
+		// A malformed expiresAt must not fail the whole heartbeat (AC6-style
+		// resilience, matching the rest of this response's decoding) - it
+		// just leaves ExpiresAt as the zero value.
+		if t, err := time.Parse(time.RFC3339, hr.Data.GitAccess.ExpiresAt); err == nil {
+			gitAccess.ExpiresAt = t
+		}
+	}
+
 	return heartbeatResult{
 		rotatedToken:     rotated,
 		clipboardEnabled: hr.Data.ClipboardEnabled,
@@ -295,5 +352,6 @@ func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, app
 			Resolution:  hr.Data.Resolution,
 		},
 		policyHash: hr.Data.PolicyHash,
+		gitAccess:  gitAccess,
 	}, nil
 }

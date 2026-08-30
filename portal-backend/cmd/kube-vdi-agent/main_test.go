@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -171,5 +172,101 @@ func TestLoadConfig_BatchModeInvalidPort(t *testing.T) {
 
 	if _, err := loadConfig(); err == nil {
 		t.Fatal("expected error for invalid VDI_BATCH_LOG_PORT")
+	}
+}
+
+// CAP-25: loadConfig must wire ApplyGitAccess on a desktop VMI, and only
+// there - a headless batch VMI has no interactive user to invoke
+// git-credential-vdi.
+func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Heartbeat.ApplyGitAccess == nil {
+		t.Error("expected ApplyGitAccess to be wired on a desktop VMI (CAP-25)")
+	}
+}
+
+func TestLoadConfig_BatchModeDoesNotWireApplyGitAccess(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "batch-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "")
+	t.Setenv("VDI_BATCH_MODE", "true")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Heartbeat.ApplyGitAccess != nil {
+		t.Error("expected ApplyGitAccess to stay unwired on a headless batch VMI (CAP-25) - it has no interactive user")
+	}
+}
+
+// runGitCredentialHelper always reads gitcred.DefaultDir ("/run/vdi"), not a
+// configurable path, so these dispatch tests only exercise verbs whose
+// behavior does not depend on a credential file actually being present
+// there (gitcred_test.go covers the file-present cases against a temp dir
+// directly): a missing file is itself part of the documented contract
+// ("get"/"erase" against nothing is a silent success, never an error).
+func TestRunGitCredentialHelper_Get_NoCredentialIsSilentSuccess(t *testing.T) {
+	var out bytes.Buffer
+	if code := runGitCredentialHelper([]string{"get"}, bytes.NewBufferString("host=git.example.com\n\n"), &out); code != 0 {
+		t.Errorf("runGitCredentialHelper(get) exit code = %d, want 0", code)
+	}
+	if out.Len() != 0 {
+		t.Errorf("runGitCredentialHelper(get) with no cached credential: output = %q, want empty", out.String())
+	}
+}
+
+func TestRunGitCredentialHelper_Erase_NoCredentialIsSilentSuccess(t *testing.T) {
+	var out bytes.Buffer
+	if code := runGitCredentialHelper([]string{"erase"}, bytes.NewBufferString("host=git.example.com\n\n"), &out); code != 0 {
+		t.Errorf("runGitCredentialHelper(erase) exit code = %d, want 0", code)
+	}
+}
+
+func TestRunGitCredentialHelper_UnknownVerbIsSilentSuccess(t *testing.T) {
+	var out bytes.Buffer
+	if code := runGitCredentialHelper([]string{"unknown-verb"}, bytes.NewBufferString(""), &out); code != 0 {
+		t.Errorf("runGitCredentialHelper(unknown verb) exit code = %d, want 0 (silent success)", code)
+	}
+}
+
+func TestRunGitCredentialHelper_NoArgsIsSilentSuccess(t *testing.T) {
+	var out bytes.Buffer
+	if code := runGitCredentialHelper(nil, bytes.NewBufferString(""), &out); code != 0 {
+		t.Errorf("runGitCredentialHelper(no args) exit code = %d, want 0", code)
+	}
+}
+
+// TestMain_GitCredentialDispatch_NeverStartsHeartbeatLoop documents the
+// os.Args[1] == "git-credential" branch in main(): it must exit via
+// runGitCredentialHelper before loadConfig/run are ever reached, since git
+// invokes this binary expecting a short-lived helper process, not a
+// long-running daemon. main() itself calls os.Exit and so cannot be run
+// in-process by a test; this asserts the routing predicate main() uses.
+func TestMain_GitCredentialDispatch_RoutingPredicate(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"kube-vdi-agent"}, false},
+		{[]string{"kube-vdi-agent", "git-credential", "get"}, true},
+		{[]string{"kube-vdi-agent", "git-credential"}, true},
+		{[]string{"kube-vdi-agent", "something-else"}, false},
+	}
+	for _, tc := range cases {
+		got := len(tc.args) > 1 && tc.args[1] == "git-credential"
+		if got != tc.want {
+			t.Errorf("args=%v: routes to git-credential helper = %v, want %v", tc.args, got, tc.want)
+		}
 	}
 }

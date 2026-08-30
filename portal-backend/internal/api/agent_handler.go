@@ -422,6 +422,26 @@ func HandleAgentHeartbeat(c *gin.Context) {
 	}
 	c.Header("X-Agent-Token", rotated)
 
+	// CAP-25: gitAccess is always present, active:false when there is no
+	// live grant (never granted, revoked, or expired) - this is what lets
+	// the guest agent tell "nothing to do" apart from "erase the cached
+	// credential" (internal/agent/gitcred). The token here is the only
+	// secret this handler adds to a response that already carries
+	// vncPassword over the same per-VM-authenticated channel.
+	// Cache-Control: no-store unconditionally (review fix): the response
+	// carries vncPassword even when no grant is active, and a conditional
+	// header's mere presence would otherwise signal grant existence.
+	c.Header("Cache-Control", "no-store")
+	gitAccess := gin.H{"active": false}
+	if grant, ok := security.GitCredentials.Deliver(namespace, name); ok {
+		gitAccess = gin.H{
+			"active":    true,
+			"username":  grant.Username,
+			"token":     grant.Token(),
+			"expiresAt": grant.ExpiresAt.UTC().Format(time.RFC3339),
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"clipboardEnabled": clipboardEnabled,
@@ -430,6 +450,7 @@ func HandleAgentHeartbeat(c *gin.Context) {
 			"vncPassword":      kasmConfig.VncPassword,
 			"resolution":       kasmConfig.Resolution,
 			"policyHash":       policyHash,
+			"gitAccess":        gitAccess,
 		},
 	})
 }

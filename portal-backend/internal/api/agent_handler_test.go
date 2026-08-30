@@ -1199,3 +1199,233 @@ func TestRecordFirstAgentHeartbeat_MockMode_WritesFlatMarkerWithoutClobberingSta
 		t.Errorf("firstAgentHeartbeatTime changed on second call: %q -> %q", first, again)
 	}
 }
+
+// --- HandleAgentHeartbeat: gitAccess (CAP-25) ---
+
+func TestHandleAgentHeartbeat_GitAccess_InactiveWhenNoGrant(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "golang-dev-standard",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	gitAccess, ok := data["gitAccess"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected a gitAccess field in every heartbeat response, got: %s", w.Body.String())
+	}
+	if gitAccess["active"] != false {
+		t.Errorf("gitAccess.active = %v, want false", gitAccess["active"])
+	}
+	if _, hasToken := gitAccess["token"]; hasToken {
+		t.Errorf("gitAccess must not carry a token field when inactive, got: %v", gitAccess)
+	}
+}
+
+func TestHandleAgentHeartbeat_GitAccess_DeliversLiveGrant(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "golang-dev-standard",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	status, err := security.GitCredentials.Issue("brice-sub", namespace, sessionName, "vdi-brice")
+	if err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("expected Cache-Control: no-store on a response carrying a git token, got %q", w.Header().Get("Cache-Control"))
+	}
+
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	gitAccess, ok := data["gitAccess"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected a gitAccess field, got: %s", w.Body.String())
+	}
+	if gitAccess["active"] != true {
+		t.Fatalf("gitAccess.active = %v, want true", gitAccess["active"])
+	}
+	if gitAccess["username"] != "vdi-brice" {
+		t.Errorf("gitAccess.username = %v, want vdi-brice", gitAccess["username"])
+	}
+	if gitAccess["expiresAt"] != status.ExpiresAt.UTC().Format(time.RFC3339) {
+		t.Errorf("gitAccess.expiresAt = %v, want %v", gitAccess["expiresAt"], status.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	tokenVal, _ := gitAccess["token"].(string)
+	if len(tokenVal) != 64 {
+		t.Errorf("gitAccess.token length = %d, want 64", len(tokenVal))
+	}
+}
+
+func TestHandleAgentHeartbeat_GitAccess_NotDeliveredAcrossSessions(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	store.mu.Lock()
+	store.sessions[namespace+"/session-a"] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.sessions[namespace+"/session-b"] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/session-a"] = "secret-a"
+	store.agentSecrets[namespace+"/session-b"] = "secret-b"
+	store.mu.Unlock()
+
+	// A grant issued for session-a only.
+	if _, err := security.GitCredentials.Issue("brice-sub", namespace, "session-a", "vdi-brice"); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+
+	tokenB, err := security.IssueAgentToken(namespace, "session-b", "secret-b", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+tokenB)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	gitAccess := data["gitAccess"].(map[string]interface{})
+	if gitAccess["active"] != false {
+		t.Errorf("session-b's heartbeat must not receive session-a's grant, got gitAccess=%v", gitAccess)
+	}
+}
+
+// TestHandleAgentHeartbeat_GitAccess_InactiveAfterRevocation also stands in
+// for the expiry path: HandleAgentHeartbeat's gitAccess branch reduces to a
+// single Deliver() call, and Deliver returns ok=false identically whether
+// the grant was explicitly revoked or purged for having expired (TTL
+// expiry itself, with an injected clock, is covered directly in
+// internal/security/git_credential_test.go).
+func TestHandleAgentHeartbeat_GitAccess_InactiveAfterRevocation(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{"profileName": "golang-dev-standard"}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	if _, err := security.GitCredentials.Issue("brice-sub", namespace, sessionName, "vdi-brice"); err != nil {
+		t.Fatalf("Issue() error = %v", err)
+	}
+	security.GitCredentials.RevokeSession(namespace, sessionName)
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	gitAccess := data["gitAccess"].(map[string]interface{})
+	if gitAccess["active"] != false {
+		t.Errorf("expected gitAccess.active = false after RevokeSession, got %v", gitAccess)
+	}
+}
+
+func TestHandleAgentHeartbeat_GitAccess_InactiveForBatchJob(t *testing.T) {
+	ClearMockStore()
+	security.GitCredentials.Reset()
+	t.Cleanup(security.GitCredentials.Reset)
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	jobName := "train-job"
+
+	store.mu.Lock()
+	store.batchJobs[namespace+"/"+jobName] = map[string]interface{}{
+		"id":      jobName,
+		"command": "echo hi",
+	}
+	store.agentSecrets[namespace+"/"+jobName] = "batch-secret-value"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, jobName, "batch-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	gitAccess := data["gitAccess"].(map[string]interface{})
+	if gitAccess["active"] != false {
+		t.Errorf("headless batch VMIs never have a git grant, got gitAccess=%v", gitAccess)
+	}
+}

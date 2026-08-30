@@ -60,10 +60,37 @@ toute la durée de vie du compte.
 
 ### 7. Secrets et identifiants Git
 
-- Gérez vos secrets dans l'onglet **Config**.
-- Les identifiants Git sont injectés à la session via forwarding d'agent SSH
-  en mémoire + tokens OIDC transitoires — aucune clé brute n'est persistée sur
-  le stockage partagé.
+- Gérez vos secrets persistants (clé SSH, variables d'environnement) dans le
+  **Gestionnaire de Secrets** de l'onglet **Config** — inchangé, ils sont
+  projetés dans la VM au démarrage via cloud-init.
+- La carte **Accès Git**, juste en dessous, active un identifiant Git
+  **temporaire** (CAP-25, HTTPS uniquement pour le moment — voir la limite
+  ci-dessous) :
+  1. Choisissez une session **démarrée** et cliquez sur **Activer (15 min)**.
+  2. Depuis la VM, `git clone`/`git push` en HTTPS fonctionnent sans
+     configuration supplémentaire (`git-credential-vdi` est déjà déclaré dans
+     `/etc/gitconfig`) : aucun mot de passe à saisir tant que le grant est
+     actif.
+  3. Le jeton n'est **jamais affiché dans le navigateur** et **jamais écrit
+     sur votre home NFS** : il est délivré directement à la VM (mémoire
+     volatile, `/run` tmpfs) et expire automatiquement après 15 minutes.
+  4. Cliquez sur **Révoquer** pour couper l'accès avant l'expiration ; la
+     révocation est effective côté serveur immédiatement, et côté VM sous
+     30 s (délai du prochain heartbeat).
+  5. Réactiver régénère un nouveau jeton et invalide l'ancien (rotation) —
+     inutile d'attendre l'expiration pour changer de jeton.
+
+> **Limite connue :** si votre `~/.gitconfig` personnel (sur le home NFS,
+> donc persistant) contient déjà une section `[credential] helper =` (même
+> vide), il neutralise le helper système `git-credential-vdi` — c'est la
+> cause la plus probable si l'activation ne suffit pas à authentifier vos
+> commandes `git`.
+>
+> **Limite v1 :** seuls les remotes **HTTPS** sont couverts ; le forwarding
+> d'agent SSH est prévu pour une v2 ultérieure. Le jeton n'a de valeur que
+> face à un remote configuré pour l'interroger (endpoint d'introspection,
+> désactivé par défaut) — sans intégration forge configurée côté opérateur,
+> l'activation ne donne pas d'accès à un GitHub/GitLab réel.
 
 ### 8. Exposer un port applicatif (CAP-14)
 

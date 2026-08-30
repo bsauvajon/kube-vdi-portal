@@ -669,6 +669,14 @@ func setSessionRunningState(c *gin.Context, targetRunning bool, targetStatus str
 			return
 		}
 
+		// CAP-25: a stopped session must not go on handing out a git
+		// credential to a VM that isn't running - a re-start within the
+		// grant's 15-minute TTL would otherwise re-deliver it on the next
+		// heartbeat.
+		if !targetRunning {
+			security.GitCredentials.RevokeSession(namespace, name)
+		}
+
 		c.JSON(http.StatusOK, gin.H{
 			"data": gin.H{
 				"id":     name,
@@ -703,6 +711,10 @@ func setSessionRunningState(c *gin.Context, targetRunning bool, targetStatus str
 		}
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
+
+		if !targetRunning {
+			security.GitCredentials.RevokeSession(namespace, name)
+		}
 
 		c.JSON(http.StatusOK, gin.H{
 			"data": gin.H{
@@ -1102,6 +1114,7 @@ func DeleteVdiSession(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"code": "DELETE_FAILED", "message": "Impossible de supprimer la session."}})
 			return
 		}
+		security.GitCredentials.RevokeSession(namespace, name)
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"deleted": true}})
 	} else {
 		store.mu.Lock()
@@ -1121,6 +1134,7 @@ func DeleteVdiSession(c *gin.Context) {
 		}
 		delete(store.sessions, key)
 		delete(store.agentSecrets, key)
+		security.GitCredentials.RevokeSession(namespace, name)
 		c.JSON(http.StatusOK, gin.H{"data": gin.H{"deleted": true}})
 	}
 }

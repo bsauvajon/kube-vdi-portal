@@ -8,7 +8,16 @@ metadata:
 spec:
   # Replica sizing configuration boundary — bump for HA; the backend is stateless
   # (all state lives in CRDs), so it scales horizontally without coordination.
-  replicas: 2
+  #
+  # EXCEPTION while CAP-25's git credential grant store is process-local
+  # (internal/security/git_credential.go): a git-token grant lives in ONE
+  # replica's memory for its 15-minute TTL. With replicas >= 2 the heartbeat
+  # flaps between replicas (the agent erases the credential every other
+  # cycle), a DELETE can answer 404 while the grant stays deliverable on the
+  # other replica, and controller-side revocation only fires on the replica
+  # that owns the reconciliation. Until the grant becomes shared state
+  # (HMAC-derived or a Secret), keep replicas: 1. Tracked as CAP-25 follow-up.
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: portal-backend

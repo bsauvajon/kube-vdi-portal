@@ -344,6 +344,69 @@ func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 	}
 }
 
+// TestBuildCloudInitUserData_DeclaresGitCredentialHelper covers CAP-25 step
+// 8: cloud-init must drop the git-credential-vdi wrapper and point
+// /etc/gitconfig's credential.helper at it, and neither file may contain a
+// secret value - the wrapper only execs the agent's own subcommand, and the
+// actual credential is delivered later, over the heartbeat leg, into tmpfs.
+func TestBuildCloudInitUserData_DeclaresGitCredentialHelper(t *testing.T) {
+	userData, err := buildCloudInitUserData(
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("buildCloudInitUserData returned an error: %v", err)
+	}
+
+	var parsed struct {
+		WriteFiles []CloudInitWriteFile `json:"write_files"`
+	}
+	if err := sigyaml.Unmarshal([]byte(userData), &parsed); err != nil {
+		t.Fatalf("generated userData is not valid YAML: %v\n%s", err, userData)
+	}
+
+	var helper, gitconfig *CloudInitWriteFile
+	for i := range parsed.WriteFiles {
+		switch parsed.WriteFiles[i].Path {
+		case "/usr/local/bin/git-credential-vdi":
+			helper = &parsed.WriteFiles[i]
+		case "/etc/gitconfig":
+			gitconfig = &parsed.WriteFiles[i]
+		}
+	}
+
+	if helper == nil {
+		t.Fatalf("expected a write_files entry for /usr/local/bin/git-credential-vdi, got:\n%s", userData)
+	}
+	if helper.Permissions != "0755" {
+		t.Errorf("expected the helper wrapper to be executable (0755), got %q", helper.Permissions)
+	}
+	if !strings.Contains(helper.Content, agentBinaryPath+" git-credential") {
+		t.Errorf("expected the helper wrapper to exec %q git-credential, got:\n%s", agentBinaryPath, helper.Content)
+	}
+
+	if gitconfig == nil {
+		t.Fatalf("expected a write_files entry for /etc/gitconfig, got:\n%s", userData)
+	}
+	// Review fix: /etc/gitconfig must be APPENDED to (a base image may
+	// already provide one), and the helper declaration must be scoped to
+	// forge URL prefixes rather than global.
+	if !gitconfig.Append {
+		t.Error("expected the /etc/gitconfig write_files entry to use append: true")
+	}
+	if !strings.Contains(gitconfig.Content, "[credential \"https://") {
+		t.Errorf("expected scoped [credential \"https://...\"] sections in /etc/gitconfig, got:\n%s", gitconfig.Content)
+	}
+
+	// Neither file may contain anything that looks like a delivered
+	// credential - they are static, secret-free, and inert without a live
+	// heartbeat-delivered grant.
+	for _, f := range []*CloudInitWriteFile{helper, gitconfig} {
+		if strings.Contains(f.Content, "token") || strings.Contains(f.Content, "password") {
+			t.Errorf("expected %s to carry no secret-shaped content, got:\n%s", f.Path, f.Content)
+		}
+	}
+}
+
 // bootcmd runs at cloud-init's init-network stage, which only waits for a
 // usable link — the DHCP lease is routinely still in flight, so a single
 // "resolvectl dns" attempt comes back empty and the fix writes nothing at all.
@@ -583,6 +646,17 @@ func TestReconcileSession_SecretProjection(t *testing.T) {
 	}
 	if !strings.Contains(userData, "ssh-rsa mock-data") {
 		t.Errorf("Expected cloud-init userData to contain the file secret's content, got:\n%s", userData)
+	}
+
+	// CAP-25 (D4): the git-credential-vdi helper is additive, not a
+	// replacement for the pre-existing user-secrets flow (including an SSH
+	// key delivered exactly the way the file-style secret above is) - both
+	// must be present in the same userData.
+	if !strings.Contains(userData, "path: /usr/local/bin/git-credential-vdi") {
+		t.Errorf("Expected cloud-init userData to still declare git-credential-vdi alongside user secrets, got:\n%s", userData)
+	}
+	if !strings.Contains(userData, "path: /etc/gitconfig") {
+		t.Errorf("Expected cloud-init userData to still declare /etc/gitconfig alongside user secrets, got:\n%s", userData)
 	}
 }
 
