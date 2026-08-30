@@ -231,16 +231,11 @@ func GeneratePortAccessToken(c *gin.Context) {
 	// for the cookie's Secure flag: the production ingress always sets
 	// X-Forwarded-Proto (=> https), while plain-HTTP dev deployments (mock /
 	// k3d, documented in docs/deployment/local.md) get a usable http:// URL.
-	scheme := "https"
+	scheme := "http"
 	if proto := c.GetHeader("X-Forwarded-Proto"); proto == "http" || proto == "https" {
 		scheme = proto
 	} else if c.Request.TLS != nil {
 		scheme = "https"
-	} else {
-		// No proxy hints and no TLS: plain-HTTP dev. The minted URL would be
-		// unusable in https form - and the cookie is issued without Secure on
-		// this path anyway (see proxy.secureCookie).
-		scheme = "http"
 	}
 	accessURL := fmt.Sprintf("%s://%s/__vdi/auth?token=%s&r=%s", scheme, host, token, url.QueryEscape("/"))
 
