@@ -83,7 +83,25 @@ func HasPendingBatchJobOlderThanAt(ctx context.Context, client dynamic.Interface
 	}
 	for _, item := range list.Items {
 		status, _, _ := unstructured.NestedString(item.Object, "status", "status")
-		if status != "Pending" {
+		if status == "Scheduled" {
+			// Exclure les jobs planifiés dont l'échéance est future : ils ne
+			// sont pas encore en attente réelle et ne doivent pas déclencher
+			// la préemption GPU (spec AC).
+			if s, found, _ := unstructured.NestedString(item.Object, "spec", "scheduledAt"); found && s != "" {
+				if t, parseErr := time.Parse(time.RFC3339Nano, s); parseErr == nil {
+					if now.Before(t) {
+						continue
+					}
+				} else if t, parseErr := time.Parse(time.RFC3339, s); parseErr == nil {
+					if now.Before(t) {
+						continue
+					}
+				}
+			} else {
+				// Scheduled sans scheduledAt (état incohérent) : ne pas compter.
+				continue
+			}
+		} else if status != "Pending" {
 			continue
 		}
 		created := item.GetCreationTimestamp().Time

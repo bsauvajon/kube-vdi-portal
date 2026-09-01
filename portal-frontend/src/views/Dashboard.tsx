@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { VdiSession, VdiBatchJob } from '../types/shared';
 import {
   VdiSessionStatusBuilding,
@@ -267,6 +267,9 @@ export default function Dashboard() {
   const [batchCommand, setBatchCommand] = useState('');
   const [batchCustomImage, setBatchCustomImage] = useState('');
   const [batchResourcePreset, setBatchResourcePreset] = useState<string>('standard');
+  const [batchScheduledAt, setBatchScheduledAt] = useState('');
+  // eslint-disable-next-line react-hooks/purity
+  const batchScheduledAtMin = useMemo(() => new Date(Date.now() + 5 * 60 * 1000).toISOString().slice(0, 16), []);
   const [creatingBatch, setCreatingBatch] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchLogJobId, setBatchLogJobId] = useState<string | null>(null);
@@ -987,6 +990,7 @@ export default function Dashboard() {
               customImageName: item.customImageName as string || '',
               command: item.command as string || '',
               resources: (item.resources as { cpu: string; ram: string; gpu?: string }) || { cpu: '4', ram: '16Gi' },
+              scheduledAt: item.scheduledAt as string | undefined,
             },
             status: {
               status: item.status as string || 'Pending',
@@ -1030,6 +1034,16 @@ export default function Dashboard() {
 
     setCreatingBatch(true);
     try {
+      const payload: Record<string, unknown> = {
+          name: batchJobName,
+          displayName: batchDisplayName || batchJobName,
+          command: batchCommand,
+          customImageName: batchCustomImage || undefined,
+          resourceTier: presetObj.name,
+        };
+      if (batchScheduledAt) {
+        payload.scheduledAt = new Date(batchScheduledAt).toISOString();
+      }
       const response = await fetch('/api/v1/batch-jobs', {
         method: 'POST',
         headers: {
@@ -1037,13 +1051,7 @@ export default function Dashboard() {
           'Authorization': `Bearer ${getToken()}`,
           'X-User-Id': currentUser
         },
-        body: JSON.stringify({
-          name: batchJobName,
-          displayName: batchDisplayName || batchJobName,
-          command: batchCommand,
-          customImageName: batchCustomImage || undefined,
-          resourceTier: presetObj.name,
-        }),
+        body: JSON.stringify(payload),
       });
       const res = await response.json().catch(() => ({}));
       if (!response.ok) {
@@ -1055,6 +1063,7 @@ export default function Dashboard() {
       setBatchCommand('');
       setBatchCustomImage('');
       setBatchResourcePreset('standard');
+      setBatchScheduledAt('');
       actionAbortRef.current?.abort();
       actionAbortRef.current = new AbortController();
       await fetchBatchJobs(actionAbortRef.current.signal);
@@ -2223,9 +2232,12 @@ export default function Dashboard() {
                         </td>
                       </tr>
                     ) : batchJobs.map((job, idx) => {
+                      const isScheduled = job.status?.status === 'Scheduled';
+                      const scheduledAt = (job.spec as unknown as { scheduledAt?: string })?.scheduledAt;
                       const statusColor = job.status?.status === 'Running' ? 'var(--warning)'
                         : job.status?.status === 'Completed' ? 'var(--success)'
                         : job.status?.status === 'Failed' ? 'var(--error)'
+                        : isScheduled ? '#3b82f6'
                         : 'var(--info)';
                       const jobId = job.metadata?.name || '';
                       return (
@@ -2249,6 +2261,11 @@ export default function Dashboard() {
                               {(job.status?.status === 'Running' || job.status?.status === 'Pending') && renderSpinner()}
                               <span style={{ color: statusColor, fontWeight: '600', fontSize: '0.82rem' }}>{job.status?.status || 'Pending'}</span>
                             </div>
+                            {isScheduled && scheduledAt && (
+                              <div style={{ fontSize: '0.72rem', color: '#3b82f6', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                                <span>🕒</span> Planifié — {new Date(scheduledAt).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                              </div>
+                            )}
                             {job.status?.logSummary && (
                               <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '4px', fontFamily: 'var(--font-mono)' }}>
                                 {job.status.logSummary}
@@ -2259,6 +2276,7 @@ export default function Dashboard() {
                             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
                               <button
                                 onClick={() => openBatchJobLogs(jobId)}
+                                disabled={isScheduled}
                                 style={{
                                   backgroundColor: 'transparent',
                                   color: batchLogJobId === jobId ? 'var(--primary)' : 'var(--text-muted)',
@@ -2266,7 +2284,8 @@ export default function Dashboard() {
                                   borderRadius: 'var(--radius-sm)',
                                   padding: '4px 10px',
                                   fontSize: '0.75rem',
-                                  cursor: 'pointer',
+                                  cursor: isScheduled ? 'not-allowed' : 'pointer',
+                                  opacity: isScheduled ? 0.5 : 1,
                                 }}
                               >
                                 {batchLogJobId === jobId ? 'Masquer Logs' : 'Logs'}
@@ -3078,6 +3097,19 @@ export default function Dashboard() {
                 </div>
               </div>
 
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <label style={{ fontSize: '0.75rem', fontWeight: '600', color: 'var(--text-muted)' }}>Planifier pour plus tard (optionnel)</label>
+                <input
+                  type="datetime-local"
+                  value={batchScheduledAt}
+                  min={batchScheduledAtMin}
+                  onChange={e => setBatchScheduledAt(e.target.value)}
+                  disabled={creatingBatch}
+                  style={{ backgroundColor: '#121214', border: '1px solid var(--border)', borderRadius: 'var(--radius-md)', padding: '8px 12px', color: 'var(--text)', fontSize: '0.85rem', outline: 'none' }}
+                />
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Laisser vide pour exécution immédiate</span>
+              </div>
+
               <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end', marginTop: '4px' }}>
                 <button
                   type="button"
@@ -3087,6 +3119,7 @@ export default function Dashboard() {
                     setBatchDisplayName('');
                     setBatchCommand('');
                     setBatchCustomImage('');
+                    setBatchScheduledAt('');
                     // Reset to a tier this cluster actually exposes, not a
                     // hard-coded 'standard' the size profiles may not define.
                     setBatchResourcePreset(sizeProfiles[0]?.name ?? '');

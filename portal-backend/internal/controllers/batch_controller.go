@@ -105,6 +105,16 @@ func (c *BatchController) reconcileBatchJobAt(ctx context.Context, namespace, na
 
 	spec := readBatchJobSpec(batchJob)
 
+	// Planification différée : si scheduledAt est dans le futur, ne pas
+	// créer le VMI et maintenir le statut Scheduled.
+	if spec.ScheduledAt != nil && now.Before(*spec.ScheduledAt) {
+		if status != "Scheduled" {
+			_ = unstructured.SetNestedField(batchJob.Object, "Scheduled", "status", "status")
+			_ = updateBatchStatus(ctx, c.DynamicClient, namespace, batchJob)
+		}
+		return nil
+	}
+
 	image, parityGap, err := c.resolveBatchImage(ctx, namespace, spec)
 	if err != nil {
 		if errors.Is(err, errImageStillBuilding) {
@@ -155,6 +165,7 @@ type batchJobSpec struct {
 	ProfileName     string
 	CPU, RAM, GPU   string
 	UID, GID        int64
+	ScheduledAt     *time.Time
 }
 
 func readBatchJobSpec(batchJob *unstructured.Unstructured) batchJobSpec {
@@ -195,6 +206,19 @@ func readBatchJobSpec(batchJob *unstructured.Unstructured) batchJobSpec {
 		gid = 1000
 	}
 
+	var scheduledAt *time.Time
+	if s, found, _ := unstructured.NestedString(batchJob.Object, "spec", "scheduledAt"); found && s != "" {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			tUTC := t.UTC()
+			scheduledAt = &tUTC
+		} else if t, err := time.Parse(time.RFC3339, s); err == nil {
+			tUTC := t.UTC()
+			scheduledAt = &tUTC
+		} else {
+			slog.Warn("Failed to parse spec.scheduledAt, treating as immediate", "value", s)
+		}
+	}
+
 	return batchJobSpec{
 		User:            user,
 		Username:        username,
@@ -206,6 +230,7 @@ func readBatchJobSpec(batchJob *unstructured.Unstructured) batchJobSpec {
 		GPU:             gpu,
 		UID:             uid,
 		GID:             gid,
+		ScheduledAt:     scheduledAt,
 	}
 }
 

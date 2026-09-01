@@ -26,10 +26,10 @@ import (
 
 // CreateBatchJobRequest defines the input payload for submitting a batch job.
 type CreateBatchJobRequest struct {
-	Name            string `json:"name" binding:"required"`
-	DisplayName     string `json:"displayName"`
-	Command         string `json:"command" binding:"required"`
-	CustomImageName string `json:"customImageName"`
+	Name            string  `json:"name" binding:"required"`
+	DisplayName     string  `json:"displayName"`
+	Command         string  `json:"command" binding:"required"`
+	CustomImageName string  `json:"customImageName"`
 	// ProfileName selects the base VdiProfile to boot when no built custom
 	// image is available (D2/AD-3): the batch VMI reuses the same disk
 	// artifact as the interactive session, never an ad-hoc container image.
@@ -41,7 +41,8 @@ type CreateBatchJobRequest struct {
 	// cpu/ram/gpu server-side from the VdiSizeProfile, keeping the client from
 	// sending a hard-coded resource table. The explicit cpu/ram/gpu fields
 	// remain for backward compatibility.
-	ResourceTier string `json:"resourceTier"`
+	ResourceTier string  `json:"resourceTier"`
+	ScheduledAt  *string `json:"scheduledAt"`
 }
 
 // CreateVdiBatchJob handles POST /api/v1/batch-jobs
@@ -129,6 +130,41 @@ func CreateVdiBatchJob(c *gin.Context) {
 		ram = "16Gi"
 	}
 
+	var scheduledAtUTC *time.Time
+	if req.ScheduledAt != nil && *req.ScheduledAt != "" {
+		t, parseErr := time.Parse(time.RFC3339Nano, *req.ScheduledAt)
+		if parseErr != nil {
+			t, parseErr = time.Parse(time.RFC3339, *req.ScheduledAt)
+		}
+		if parseErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+				"code":    "INVALID_PARAMETERS",
+				"message": "Le champ scheduledAt doit être une date RFC3339 valide.",
+			}})
+			return
+		}
+		tUTC := t.UTC()
+		scheduledAtUTC = &tUTC
+		now := time.Now().UTC()
+		// Grace -60s : tolère une horloge client légèrement en retard ; un
+		// passé lointain (>60s) reste rejeté. Si l'AC exige un futur minimal
+		// (+60s), remplacer par : if scheduledAtUTC.Before(now.Add(60*time.Second))
+		if scheduledAtUTC.Before(now.Add(-60 * time.Second)) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+				"code":    "INVALID_PARAMETERS",
+				"message": "La date planifiée doit être dans le futur.",
+			}})
+			return
+		}
+		if scheduledAtUTC.After(now.Add(30 * 24 * time.Hour)) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+				"code":    "INVALID_PARAMETERS",
+				"message": "La date planifiée ne peut pas dépasser 30 jours.",
+			}})
+			return
+		}
+	}
+
 	if DynamicClient != nil {
 		if err := EnsureNamespace(ctx, namespace, userId); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{
@@ -196,7 +232,7 @@ func CreateVdiBatchJob(c *gin.Context) {
 				},
 				"spec": func() map[string]interface{} {
 					uid, gid := security.UserPosixIDs(c)
-					return map[string]interface{}{
+					m := map[string]interface{}{
 						"user":            userId,
 						"username":        ResolveUsername(c),
 						"displayName":     displayName,
@@ -211,10 +247,17 @@ func CreateVdiBatchJob(c *gin.Context) {
 						"posixUid": uid,
 						"posixGid": gid,
 					}
+					if scheduledAtUTC != nil {
+						m["scheduledAt"] = scheduledAtUTC.Format(time.RFC3339Nano)
+					}
+					return m
 				}(),
-				"status": map[string]interface{}{
-					"status": "Pending",
-				},
+				"status": func() map[string]interface{} {
+					if scheduledAtUTC != nil {
+						return map[string]interface{}{"status": "Scheduled"}
+					}
+					return map[string]interface{}{"status": "Pending"}
+				}(),
 			},
 		}
 
@@ -234,7 +277,11 @@ func CreateVdiBatchJob(c *gin.Context) {
 			return
 		}
 
-		c.JSON(http.StatusCreated, gin.H{"data": gin.H{"id": req.Name, "status": "Pending"}})
+		initialStatus := "Pending"
+		if scheduledAtUTC != nil {
+			initialStatus = "Scheduled"
+		}
+		c.JSON(http.StatusCreated, gin.H{"data": gin.H{"id": req.Name, "status": initialStatus}})
 	} else {
 		if req.CustomImageName != "" {
 			store.mu.RLock()
@@ -274,7 +321,11 @@ func CreateVdiBatchJob(c *gin.Context) {
 			}})
 			return
 		}
-		store.batchJobs[key] = map[string]interface{}{
+		initialStatus := "Pending"
+		if scheduledAtUTC != nil {
+			initialStatus = "Scheduled"
+		}
+		job := map[string]interface{}{
 			"id":              req.Name,
 			"user":            userId,
 			"username":        ResolveUsername(c),
@@ -287,10 +338,15 @@ func CreateVdiBatchJob(c *gin.Context) {
 				"ram": ram,
 				"gpu": gpu,
 			},
-			"status": "Pending",
+			"status": initialStatus,
 		}
+		if scheduledAtUTC != nil {
+			// Mock store : flat shape (comme resources) — live stocke spec.scheduledAt.
+			job["scheduledAt"] = scheduledAtUTC.Format(time.RFC3339Nano)
+		}
+		store.batchJobs[key] = job
 		store.mu.Unlock()
-		c.JSON(http.StatusCreated, gin.H{"data": gin.H{"id": req.Name, "status": "Pending"}})
+		c.JSON(http.StatusCreated, gin.H{"data": gin.H{"id": req.Name, "status": initialStatus}})
 	}
 }
 

@@ -185,7 +185,7 @@ func register() {
 
 	PendingBatchJobs = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "vdi_pending_batch_jobs",
-		Help: "Current count of VdiBatchJobs in the Pending state.",
+		Help: "Current count of VdiBatchJobs in the Pending or Scheduled state.",
 	})
 
 	BuildsInProgress = prometheus.NewGauge(prometheus.GaugeOpts{

@@ -188,6 +188,7 @@ export interface VdiBatchJobSpec {
   resources: ResourceAllocation;
   posixUid?: number;
   posixGid?: number;
+  scheduledAt?: string;
 }
 
 export interface BatchJobStatus {

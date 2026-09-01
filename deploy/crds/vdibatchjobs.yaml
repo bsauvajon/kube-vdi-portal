@@ -39,6 +39,10 @@ spec:
                 posixGid:
                   type: integer
                   format: int64
+                scheduledAt:
+                  type: string
+                  format: date-time
+                  nullable: true
                 resources:
                   type: object
                   required:

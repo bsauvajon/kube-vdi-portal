@@ -87,7 +87,7 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 		if s == "Running" {
 			runningBatchNS[bj.GetNamespace()] = true
 		}
-		if s == "" || s == "Pending" {
+		if s == "" || s == "Pending" || s == "Scheduled" {
 			pendingBatchJobs++
 		}
 	}
@@ -127,9 +127,11 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 	}
 
 	// Queued/running batch jobs also hold provisioned capacity.
+	// Note: Scheduled future jobs (scheduledAt >> now) are currently counted
+	// as provisioned too — produit à confirmer (surestimation si horizon 30j).
 	for _, bj := range batchList.Items {
 		s, _, _ := unstructured.NestedString(bj.Object, "status", "status")
-		if s == "" || s == "Pending" || s == "Running" {
+		if s == "" || s == "Pending" || s == "Scheduled" || s == "Running" {
 			cpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "cpu")
 			provisionedCPU += float64(parseCpuCores(cpuStr))
 			if gpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "gpu"); gpuStr != "" {

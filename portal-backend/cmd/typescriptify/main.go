@@ -175,6 +175,8 @@ func getTSType(expr ast.Expr) string {
 			return "number"
 		case "bool":
 			return "boolean"
+		case "Time":
+			return "string"
 		default:
 			return t.Name
 		}
@@ -188,6 +190,9 @@ func getTSType(expr ast.Expr) string {
 		valType := getTSType(t.Value)
 		return fmt.Sprintf("Record<%s, %s>", keyType, valType)
 	case *ast.SelectorExpr:
+		if t.Sel.Name == "Time" {
+			return "string"
+		}
 		return t.Sel.Name
 	case *ast.StarExpr:
 		return getTSType(t.X)
