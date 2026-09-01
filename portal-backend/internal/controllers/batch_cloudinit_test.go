@@ -105,11 +105,18 @@ func TestBuildBatchCloudInitUserData_IsHeadless(t *testing.T) {
 		"VDI_BATCH_LOG_PATH",
 		"jobs/train-job",
 		"nfs4",
-		"User=1500",
-		"Group=1600",
+		"runuser -u #1500",
+		"ExecStartPost=/bin/systemctl poweroff",
 	} {
 		if !strings.Contains(userData, want) {
 			t.Errorf("expected rendered userData to contain %q, got:\n%s", want, userData)
+		}
+	}
+
+	// User=/Group= must not be on the service itself - privileges are via runuser
+	for _, unwanted := range []string{"\nUser=1500", "\nGroup=1600"} {
+		if strings.Contains(userData, unwanted) {
+			t.Errorf("did not expect service-level %q in headless userData (should use runuser), got:\n%s", unwanted, userData)
 		}
 	}
 
@@ -117,5 +124,35 @@ func TestBuildBatchCloudInitUserData_IsHeadless(t *testing.T) {
 		if strings.Contains(userData, unwanted) {
 			t.Errorf("did not expect desktop-only marker %q in headless userData", unwanted)
 		}
+	}
+}
+
+func TestBatchSystemdUnit_PoweroffAsRoot(t *testing.T) {
+	unit := batchSystemdUnit("/home/brice", 1500, 1600)
+
+	if !strings.Contains(unit, "ExecStart=/usr/sbin/runuser -u #1500 -- "+batchEntrypointPath) {
+		t.Errorf("expected ExecStart via runuser -u #1500, got:\n%s", unit)
+	}
+	if !strings.Contains(unit, "ExecStartPost=/bin/systemctl poweroff") {
+		t.Errorf("expected ExecStartPost poweroff (root), got:\n%s", unit)
+	}
+	if strings.Contains(unit, "\nUser=") {
+		t.Errorf("did not expect User= directive in service (should be via runuser), got:\n%s", unit)
+	}
+	if strings.Contains(unit, "\nGroup=") {
+		t.Errorf("did not expect Group= directive in service, got:\n%s", unit)
+	}
+	if !strings.Contains(unit, "RequiresMountsFor=/home/brice") {
+		t.Errorf("expected RequiresMountsFor, got:\n%s", unit)
+	}
+}
+
+func TestBatchEntrypoint_NoPoweroff(t *testing.T) {
+	script := batchEntrypoint("/home/brice/jobs/train-job", DefaultBatchLogPath, batchExitCodeFile)
+	if strings.Contains(script, "systemctl poweroff") {
+		t.Errorf("expected entrypoint to NOT contain systemctl poweroff (handled by ExecStartPost), got:\n%s", script)
+	}
+	if !strings.Contains(script, `printf '%s' "$rc" > "$EXITCODEFILE"`) {
+		t.Errorf("expected entrypoint to still write exit code sentinel, got:\n%s", script)
 	}
 }

@@ -448,8 +448,11 @@ func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
 
 	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
 
-	if !strings.Contains(userData, "User=1500") || !strings.Contains(userData, "Group=1600") {
-		t.Errorf("Expected the job's systemd unit to run under uid 1500 / gid 1600, got:\n%s", userData)
+	if !strings.Contains(userData, "runuser -u #1500") || !strings.Contains(userData, "ExecStartPost=/bin/systemctl poweroff") {
+		t.Errorf("Expected the job's systemd unit to run via runuser -u #1500 with ExecStartPost poweroff, got:\n%s", userData)
+	}
+	if strings.Contains(userData, "\nUser=1500") || strings.Contains(userData, "\nGroup=1600") {
+		t.Errorf("Did not expect User=/Group= at service level (should be via runuser), got:\n%s", userData)
 	}
 }
 
