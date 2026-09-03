@@ -150,9 +150,9 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 // directory and log file. It redirects the verbatim user command's stdout/
 // stderr to LOG, writes its exit status to the sentinel file (D6 - KubeVirt
 // only reports whether the guest domain shut down cleanly, never the guest
-// process's real exit code), then powers off: a bare VMI has no restartPolicy
-// field to set (D3), so shutting the guest down is what moves the VMI to
-// phase Succeeded.
+// process's real exit code). Poweroff is handled by the systemd unit's
+// ExecStartPost (running as root) - not from the unprivileged entrypoint
+// (issue #16: poweroff under User=uid fails silently).
 //
 // EXITCODEFILE is purged before the command runs: JOBDIR lives on the user's
 // NFS home, keyed by job name, and a job deleted then recreated under the
@@ -173,15 +173,26 @@ rc=$?
 printf '%%s' "$rc" > "$EXITCODEFILE"
 echo "[kube-vdi] job terminé, code de sortie $rc" >> "$LOG"
 sync
-systemctl poweroff
 exit "$rc"
 `, jobDir, logPath, exitCodeFile, batchCommandPath)
 }
 
 // batchSystemdUnit runs the entrypoint under the job's own uid/gid (there is
 // no VMI-level securityContext to carry it - D3/point 4 of the plan) once the
-// NFS home is mounted and the agent's logstream listener is up.
+// NFS home is mounted and the agent's logstream listener is up. The service
+// itself runs as root so ExecStartPost can poweroff the guest with privileges;
+// the user command is executed via runuser (Option A - issue #16).
+//
+// Dependency note: ExecStart shells out to runuser(1) from util-linux, which
+// is a Debian/Ubuntu essential package — the packer base image must keep
+// util-linux installed (packer/scripts/provision.sh pins it explicitly) or
+// ExecStart will fail and the VMI will never power off.
 func batchSystemdUnit(homeMountPath string, uid, gid int64) string {
+	// gid is deliberately unused: runuser -u drops to the uid's primary
+	// group from /etc/passwd, so the explicit GID cannot be applied here.
+	// It is kept in the signature only for API compatibility with the
+	// VdiBatchJob spec (posixGid is still validated and stored).
+	_ = gid
 	return fmt.Sprintf(`[Unit]
 Description=kube-vdi headless batch job
 After=network-online.target cloud-init.service kube-vdi-agent.service
@@ -190,13 +201,12 @@ RequiresMountsFor=%s
 
 [Service]
 Type=oneshot
-User=%d
-Group=%d
 EnvironmentFile=-/etc/vdi-env
-ExecStart=%s
+ExecStart=/usr/sbin/runuser -u #%d -- %s
+ExecStartPost=/bin/systemctl poweroff
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
-`, homeMountPath, uid, gid, batchEntrypointPath)
+`, homeMountPath, uid, batchEntrypointPath)
 }
