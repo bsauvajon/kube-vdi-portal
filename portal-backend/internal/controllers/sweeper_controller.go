@@ -87,7 +87,7 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 		if s == "Running" {
 			runningBatchNS[bj.GetNamespace()] = true
 		}
-		if s == "" || s == "Pending" {
+		if s == "" || s == "Pending" || s == "Scheduled" {
 			pendingBatchJobs++
 		}
 	}
@@ -127,15 +127,40 @@ func (c *SweepingController) reconcile(ctx context.Context, now time.Time) {
 	}
 
 	// Queued/running batch jobs also hold provisioned capacity.
+	// Scheduled jobs only count once their scheduledAt deadline has passed:
+	// a job planned weeks ahead must not reserve GPU capacity today and
+	// block immediate jobs (review CAP-10). A Scheduled job whose deadline
+	// has passed but that BatchController has not reclassified yet is about
+	// to start, so it still holds capacity.
 	for _, bj := range batchList.Items {
 		s, _, _ := unstructured.NestedString(bj.Object, "status", "status")
-		if s == "" || s == "Pending" || s == "Running" {
-			cpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "cpu")
-			provisionedCPU += float64(parseCpuCores(cpuStr))
-			if gpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "gpu"); gpuStr != "" {
-				if gpuCores, err := strconv.Atoi(strings.TrimSpace(gpuStr)); err == nil && gpuCores > 0 {
-					provisionedGPU += float64(gpuCores)
-				}
+		switch s {
+		case "", "Pending", "Running":
+			// Falls through to capacity accounting below.
+		case "Scheduled":
+			at, found, _ := unstructured.NestedString(bj.Object, "spec", "scheduledAt")
+			if !found || at == "" {
+				// Scheduled sans scheduledAt (état incohérent) : ne pas compter.
+				continue
+			}
+			t, err := ParseScheduledAt(at)
+			if err != nil {
+				// scheduledAt illisible (état incohérent) : ne pas compter.
+				continue
+			}
+			if now.Before(t) {
+				// Échéance future : pas encore de capacité réservée.
+				continue
+			}
+			// Échéance passée : le job va démarrer, il compte.
+		default:
+			continue
+		}
+		cpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "cpu")
+		provisionedCPU += float64(parseCpuCores(cpuStr))
+		if gpuStr, _, _ := unstructured.NestedString(bj.Object, "spec", "resources", "gpu"); gpuStr != "" {
+			if gpuCores, err := strconv.Atoi(strings.TrimSpace(gpuStr)); err == nil && gpuCores > 0 {
+				provisionedGPU += float64(gpuCores)
 			}
 		}
 	}

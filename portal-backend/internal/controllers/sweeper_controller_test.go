@@ -365,6 +365,43 @@ func TestSweeper_ReconcileSkipsAccrualBeyond24hReclaimWindow(t *testing.T) {
 	}
 }
 
+// TestSweeper_ReconcileProvisionedCapacity_ExcludesFutureScheduledJobs
+// pins the review CAP-10 decision: a batch job Scheduled far in the future
+// (scheduledAt >> now) must NOT count toward provisionedCPU/provisionedGPU —
+// it would reserve GPU capacity today and block immediate jobs. A Scheduled
+// job whose deadline already passed (about to start) still counts.
+func TestSweeper_ReconcileProvisionedCapacity_ExcludesFutureScheduledJobs(t *testing.T) {
+	metrics.Reset()
+	scheme := runtime.NewScheme()
+	now := time.Now()
+
+	// Scheduled 30 days ahead with heavy GPU — must not reserve capacity now.
+	future := newUnstructuredBatchJob("vdi-brice", "future-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(future.Object, "Scheduled", "status", "status")
+	_ = unstructured.SetNestedField(future.Object, now.Add(30*24*time.Hour).Format(time.RFC3339), "spec", "scheduledAt")
+	_ = unstructured.SetNestedField(future.Object, "8", "spec", "resources", "cpu")
+	_ = unstructured.SetNestedField(future.Object, "2", "spec", "resources", "gpu")
+
+	// Scheduled, deadline already passed — about to start, holds capacity.
+	elapsed := newUnstructuredBatchJob("vdi-brice", "elapsed-job", "brice", "echo hi")
+	_ = unstructured.SetNestedField(elapsed.Object, "Scheduled", "status", "status")
+	_ = unstructured.SetNestedField(elapsed.Object, now.Add(-time.Minute).Format(time.RFC3339), "spec", "scheduledAt")
+	_ = unstructured.SetNestedField(elapsed.Object, "4", "spec", "resources", "cpu")
+	_ = unstructured.SetNestedField(elapsed.Object, "1", "spec", "resources", "gpu")
+
+	client := newTestFakeClient(scheme, future, elapsed)
+	ctrl := NewSweepingController(client)
+	ctrl.reconcile(context.Background(), now)
+
+	// Only the elapsed job counts: 4 CPU / 1 GPU, not 12 CPU / 3 GPU.
+	if got := testutil.ToFloat64(metrics.ProvisionedCPUCores); got != 4 {
+		t.Errorf("expected vdi_provisioned_cpu_cores=4 (future Scheduled excluded), got %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.ProvisionedGPUCores); got != 1 {
+		t.Errorf("expected vdi_provisioned_gpu_cores=1 (future Scheduled excluded), got %v", got)
+	}
+}
+
 func TestSweeper_ReconcileSetsActiveSessionsAndPendingBatchJobsGauges(t *testing.T) {
 	metrics.Reset()
 	scheme := runtime.NewScheme()

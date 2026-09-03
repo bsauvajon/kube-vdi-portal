@@ -227,10 +227,13 @@ type VdiBatchJobSpec struct {
 	Resources   ResourceAllocation `json:"resources"`
 	PosixUID    *int64             `json:"posixUid,omitempty"`
 	PosixGID    *int64             `json:"posixGid,omitempty"`
+	ScheduledAt *metav1.Time       `json:"scheduledAt,omitempty"`
 }
 
+const BatchJobStatusScheduled = "Scheduled"
+
 type BatchJobStatus struct {
-	Status         string `json:"status"` // "Pending" | "Running" | "Completed" | "Failed"
+	Status         string `json:"status"` // "Pending" | "Scheduled" | "Running" | "Completed" | "Failed"
 	ExecutionID    string `json:"executionId,omitempty"` // VMI UID
 	IP             string `json:"ip,omitempty"`
 	StartTime      string `json:"startTime,omitempty"`

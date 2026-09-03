@@ -246,6 +246,16 @@ func TestEnsurePriorityClasses_IdempotentWhenAlreadyExist(t *testing.T) {
 	}
 }
 
+// newScheduledBatchJob builds a VdiBatchJob in Scheduled status with an
+// explicit spec.scheduledAt (plus the optional creation timestamp passed to
+// newBatchJob). It mirrors what POST /api/v1/batch-jobs with a scheduledAt
+// produces in live mode.
+func newScheduledBatchJob(namespace, name string, created, scheduledAt time.Time) *unstructured.Unstructured {
+	job := newBatchJob(namespace, name, "Scheduled", created)
+	_ = unstructured.SetNestedField(job.Object, scheduledAt.UTC().Format(time.RFC3339), "spec", "scheduledAt")
+	return job
+}
+
 func TestHasPendingBatchJobOlderThan_TrueWhenOldPendingJobExists(t *testing.T) {
 	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
 	old := newBatchJob("vdi-alice", "job-1", "Pending", now.Add(-2*pendingBatchThreshold))
@@ -257,6 +267,56 @@ func TestHasPendingBatchJobOlderThan_TrueWhenOldPendingJobExists(t *testing.T) {
 	}
 	if !got {
 		t.Error("expected true for a Pending job older than the threshold")
+	}
+}
+
+func TestHasPendingBatchJobOlderThan_SkipsFutureScheduledJobs(t *testing.T) {
+	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
+	// Created 30 days ago but scheduled 1 hour in the future: it must not
+	// count as pending (the deadline has not arrived yet).
+	future := newScheduledBatchJob("vdi-alice", "job-future", now.Add(-30*24*time.Hour), now.Add(time.Hour))
+	client := newSchedulingFakeClient(future)
+
+	got, err := HasPendingBatchJobOlderThanAt(t.Context(), client, pendingBatchThreshold, now)
+	if err != nil {
+		t.Fatalf("HasPendingBatchJobOlderThanAt returned error: %v", err)
+	}
+	if got {
+		t.Error("expected false: a Scheduled job with a future deadline must not trigger GPU preemption")
+	}
+}
+
+func TestHasPendingBatchJobOlderThan_ScheduledElapsedMeasuresFromDeadlineNotCreation(t *testing.T) {
+	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
+	// Created 30 days ago, deadline passed only `pendingBatchThreshold/2`
+	// ago and still not reclassified: it is pending since the deadline, not
+	// since the CRD creation — the review CAP-10 semantics. Otherwise the
+	// creation age (30 days) would instantly trigger preemption.
+	recent := newScheduledBatchJob("vdi-alice", "job-recent", now.Add(-30*24*time.Hour), now.Add(-pendingBatchThreshold/2))
+	client := newSchedulingFakeClient(recent)
+
+	got, err := HasPendingBatchJobOlderThanAt(t.Context(), client, pendingBatchThreshold, now)
+	if err != nil {
+		t.Fatalf("HasPendingBatchJobOlderThanAt returned error: %v", err)
+	}
+	if got {
+		t.Error("expected false: elapsed Scheduled job pending less than the threshold since its deadline")
+	}
+}
+
+func TestHasPendingBatchJobOlderThan_ScheduledElapsedBeyoundThreshold(t *testing.T) {
+	now := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
+	// Deadline passed more than 2× the threshold ago and still not
+	// reclassified: it must trigger preemption, measured from the deadline.
+	old := newScheduledBatchJob("vdi-alice", "job-old", now.Add(-30*24*time.Hour), now.Add(-2*pendingBatchThreshold))
+	client := newSchedulingFakeClient(old)
+
+	got, err := HasPendingBatchJobOlderThanAt(t.Context(), client, pendingBatchThreshold, now)
+	if err != nil {
+		t.Fatalf("HasPendingBatchJobOlderThanAt returned error: %v", err)
+	}
+	if !got {
+		t.Error("expected true: elapsed Scheduled job pending more than the threshold since its deadline")
 	}
 }
 
