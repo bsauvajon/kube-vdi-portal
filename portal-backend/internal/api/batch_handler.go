@@ -132,10 +132,7 @@ func CreateVdiBatchJob(c *gin.Context) {
 
 	var scheduledAtUTC *time.Time
 	if req.ScheduledAt != nil && *req.ScheduledAt != "" {
-		t, parseErr := time.Parse(time.RFC3339Nano, *req.ScheduledAt)
-		if parseErr != nil {
-			t, parseErr = time.Parse(time.RFC3339, *req.ScheduledAt)
-		}
+		t, parseErr := controllers.ParseScheduledAt(*req.ScheduledAt)
 		if parseErr != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
 				"code":    "INVALID_PARAMETERS",

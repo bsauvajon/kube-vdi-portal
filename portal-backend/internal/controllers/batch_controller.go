@@ -208,12 +208,8 @@ func readBatchJobSpec(batchJob *unstructured.Unstructured) batchJobSpec {
 
 	var scheduledAt *time.Time
 	if s, found, _ := unstructured.NestedString(batchJob.Object, "spec", "scheduledAt"); found && s != "" {
-		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			tUTC := t.UTC()
-			scheduledAt = &tUTC
-		} else if t, err := time.Parse(time.RFC3339, s); err == nil {
-			tUTC := t.UTC()
-			scheduledAt = &tUTC
+		if t, err := ParseScheduledAt(s); err == nil {
+			scheduledAt = &t
 		} else {
 			slog.Warn("Failed to parse spec.scheduledAt, treating as immediate", "value", s)
 		}

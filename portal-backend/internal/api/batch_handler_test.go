@@ -74,6 +74,43 @@ func TestCreateVdiBatchJob_InvalidDNSName(t *testing.T) {
 	}
 }
 
+// TestCreateVdiBatchJob_AcceptsRFC3339ZSuffix proves the review CAP-10
+// warning about time.Parse(time.RFC3339) rejecting the 'Z' suffix was a
+// false positive: Go's RFC3339/RFC3339Nano layouts accept 'Z' natively.
+// The client sends a fully RFC3339-compliant timestamp with a Z suffix and
+// must receive 201, not 400.
+func TestCreateVdiBatchJob_AcceptsRFC3339ZSuffix(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	body := map[string]string{
+		"name":        "train-z-suffix",
+		"command":     "python train.py",
+		"scheduledAt": time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339), // ends with "Z"
+	}
+	b, _ := json.Marshal(body)
+
+	req, _ := http.NewRequest("POST", "/api/v1/batch-jobs", bytes.NewBuffer(b))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "test-user")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201 with Z-suffixed scheduledAt, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if data, ok := resp["data"].(map[string]interface{}); ok {
+		if data["status"] != "Scheduled" {
+			t.Errorf("Expected status 'Scheduled' for a future scheduledAt, got %v", data["status"])
+		}
+	} else {
+		t.Fatalf("Missing 'data' field: %s", w.Body.String())
+	}
+}
+
 func TestCreateVdiBatchJob_Conflict(t *testing.T) {
 	ClearMockStore()
 	r := SetupRouter()

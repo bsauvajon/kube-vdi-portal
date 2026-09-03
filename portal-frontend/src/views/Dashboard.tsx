@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import type { VdiSession, VdiBatchJob } from '../types/shared';
 import {
   VdiSessionStatusBuilding,
@@ -268,8 +268,11 @@ export default function Dashboard() {
   const [batchCustomImage, setBatchCustomImage] = useState('');
   const [batchResourcePreset, setBatchResourcePreset] = useState<string>('standard');
   const [batchScheduledAt, setBatchScheduledAt] = useState('');
-  // eslint-disable-next-line react-hooks/purity
-  const batchScheduledAtMin = useMemo(() => new Date(Date.now() + 5 * 60 * 1000).toISOString().slice(0, 16), []);
+  // La borne min du picker (maintenant + 5 min) est recalculée à chaque
+  // ouverture de la modale : une valeur figée au montage du composant
+  // deviendrait obsolète si l'onglet reste ouvert longtemps (review CAP-10).
+  const [batchScheduledAtMin, setBatchScheduledAtMin] = useState(() => new Date(Date.now() + 5 * 60 * 1000).toISOString().slice(0, 16));
+  const refreshBatchScheduledAtMin = () => setBatchScheduledAtMin(new Date(Date.now() + 5 * 60 * 1000).toISOString().slice(0, 16));
   const [creatingBatch, setCreatingBatch] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchLogJobId, setBatchLogJobId] = useState<string | null>(null);
@@ -2196,7 +2199,7 @@ export default function Dashboard() {
                   Lancez des tâches asynchrones répliquant exactement votre environnement VDI.
                 </span>
                 <button
-                  onClick={() => { setBatchError(null); setShowBatchModal(true); }}
+                  onClick={() => { setBatchError(null); refreshBatchScheduledAtMin(); setShowBatchModal(true); }}
                   style={{
                     backgroundColor: 'var(--primary)',
                     color: 'var(--primary-foreground)',

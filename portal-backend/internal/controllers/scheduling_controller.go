@@ -83,33 +83,44 @@ func HasPendingBatchJobOlderThanAt(ctx context.Context, client dynamic.Interface
 	}
 	for _, item := range list.Items {
 		status, _, _ := unstructured.NestedString(item.Object, "status", "status")
-		if status == "Scheduled" {
+
+		// ref est l'horodatage à partir duquel l'attente du job est mesurée
+		// pour la préemption GPU.
+		var ref time.Time
+		switch status {
+		case "Scheduled":
 			// Exclure les jobs planifiés dont l'échéance est future : ils ne
 			// sont pas encore en attente réelle et ne doivent pas déclencher
 			// la préemption GPU (spec AC).
-			if s, found, _ := unstructured.NestedString(item.Object, "spec", "scheduledAt"); found && s != "" {
-				if t, parseErr := time.Parse(time.RFC3339Nano, s); parseErr == nil {
-					if now.Before(t) {
-						continue
-					}
-				} else if t, parseErr := time.Parse(time.RFC3339, s); parseErr == nil {
-					if now.Before(t) {
-						continue
-					}
-				}
-			} else {
+			s, found, _ := unstructured.NestedString(item.Object, "spec", "scheduledAt")
+			if !found || s == "" {
 				// Scheduled sans scheduledAt (état incohérent) : ne pas compter.
 				continue
 			}
-		} else if status != "Pending" {
+			t, err := ParseScheduledAt(s)
+			if err != nil {
+				// scheduledAt illisible (état incohérent) : ne pas compter.
+				continue
+			}
+			if now.Before(t) {
+				// Échéance future : pas encore en attente réelle.
+				continue
+			}
+			// Échu mais pas encore reclassé par BatchController : l'attente
+			// démarre à l'échéance, pas à la création du CRD — un job planifié
+			// 30 j plus tôt ne doit pas déclencher la préemption via l'âge de
+			// création.
+			ref = t
+		case "Pending":
+			ref = item.GetCreationTimestamp().Time
+		default:
 			continue
 		}
-		created := item.GetCreationTimestamp().Time
 		// P7: skip jobs with a zero timestamp (mock mode / missing metadata)
-		if created.IsZero() {
+		if ref.IsZero() {
 			continue
 		}
-		if now.Sub(created) > threshold {
+		if now.Sub(ref) > threshold {
 			return true, nil
 		}
 	}
