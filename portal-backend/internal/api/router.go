@@ -156,6 +156,7 @@ func SetupRouter() *gin.Engine {
 	// counted as 200 (or not at all).
 	r := gin.New()
 	r.Use(metricsMiddleware())
+	r.Use(auditMiddleware(GetAuditWriter()))
 	// Redact the single-use /__vdi/auth token from the access log (CAP-14
 	// review fix, follow-up of the follow-up): gin.Logger snapshots
 	// c.Request.URL.RawQuery BEFORE c.Next(), so this middleware MUST be
