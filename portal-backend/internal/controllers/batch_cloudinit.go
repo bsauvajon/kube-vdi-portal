@@ -182,8 +182,17 @@ exit "$rc"
 // NFS home is mounted and the agent's logstream listener is up. The service
 // itself runs as root so ExecStartPost can poweroff the guest with privileges;
 // the user command is executed via runuser (Option A - issue #16).
+//
+// Dependency note: ExecStart shells out to runuser(1) from util-linux, which
+// is a Debian/Ubuntu essential package — the packer base image must keep
+// util-linux installed (packer/scripts/provision.sh pins it explicitly) or
+// ExecStart will fail and the VMI will never power off.
 func batchSystemdUnit(homeMountPath string, uid, gid int64) string {
-	_ = gid // GID inherited via runuser -u primary group; kept for API compat
+	// gid is deliberately unused: runuser -u drops to the uid's primary
+	// group from /etc/passwd, so the explicit GID cannot be applied here.
+	// It is kept in the signature only for API compatibility with the
+	// VdiBatchJob spec (posixGid is still validated and stored).
+	_ = gid
 	return fmt.Sprintf(`[Unit]
 Description=kube-vdi headless batch job
 After=network-online.target cloud-init.service kube-vdi-agent.service

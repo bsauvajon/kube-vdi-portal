@@ -23,7 +23,8 @@ apt-get install -y \
   dbus-x11 \
   qemu-guest-agent \
   nfs-common \
-  xprintidle
+  xprintidle \
+  util-linux
 
 # xprintidle above is what kube-vdi-agent's activity leg (internal/agent/
 # activity) shells out to for the visual-idle signal. Without it the detector
