@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"net/http"
@@ -838,6 +839,18 @@ func StreamBuildLogs(c *gin.Context) {
 	namespace := HashUserNamespace(userId)
 	id := c.Param("id")
 
+	h := sha256Hash()
+	var volume int64
+	defer func() {
+		if volume > 0 {
+			result := "success"
+			if c.Request.Context().Err() != nil {
+				result = "partial"
+			}
+			emitExport(c, userId, fmt.Sprintf("custom-images/%s/logs", id), volume, hashHex(h), result, "")
+		}
+	}()
+
 	// Set headers for Server-Sent Events (SSE)
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
@@ -953,15 +966,21 @@ func StreamBuildLogs(c *gin.Context) {
 					continue
 				}
 				if !follow {
-					c.SSEvent("log", "[INFO] Build logs are unavailable (the build pod may have been cleaned up).")
+					line := "[INFO] Build logs are unavailable (the build pod may have been cleaned up)."
+					c.SSEvent("log", line)
+					_, _ = h.Write([]byte(line))
+					volume += int64(len(line))
 				} else {
-					c.SSEvent("log", "[INFO] Waiting for build pod container to boot...")
+					line := "[INFO] Waiting for build pod container to boot..."
+					c.SSEvent("log", line)
+					_, _ = h.Write([]byte(line))
+					volume += int64(len(line))
 				}
 				c.Writer.Flush()
 				return
 			}
 
-			stop := streamContainerLogs(c, ctx, stream)
+			stop := streamContainerLogs(c, ctx, stream, h, &volume)
 			stream.Close()
 			if stop {
 				return
@@ -1036,14 +1055,20 @@ func StreamBuildLogs(c *gin.Context) {
 					maxLogs = 1
 				}
 				for logIdx < maxLogs && logIdx < len(simulatedLogs) {
-					c.SSEvent("log", simulatedLogs[logIdx])
+					line := simulatedLogs[logIdx]
+					c.SSEvent("log", line)
+					_, _ = h.Write([]byte(line))
+					volume += int64(len(line))
 					c.Writer.Flush()
 					logIdx++
 				}
 
 				if status == "Completed" || status == "Failed" {
 					for logIdx < len(simulatedLogs) {
-						c.SSEvent("log", simulatedLogs[logIdx])
+						line := simulatedLogs[logIdx]
+						c.SSEvent("log", line)
+						_, _ = h.Write([]byte(line))
+						volume += int64(len(line))
 						c.Writer.Flush()
 						logIdx++
 					}
@@ -1058,7 +1083,7 @@ func StreamBuildLogs(c *gin.Context) {
 // events until the stream ends. Returns true if the caller should stop
 // entirely (request context cancelled), or false if the stream simply ended
 // (EOF/error) and the next container's logs, if any, should be tried.
-func streamContainerLogs(c *gin.Context, ctx context.Context, stream io.ReadCloser) bool {
+func streamContainerLogs(c *gin.Context, ctx context.Context, stream io.ReadCloser, h hash.Hash, volume *int64) bool {
 	linesChan := make(chan string, 1)
 	errChan := make(chan error, 1)
 
@@ -1093,6 +1118,12 @@ func streamContainerLogs(c *gin.Context, ctx context.Context, stream io.ReadClos
 		case line := <-linesChan:
 			line = strings.TrimSpace(line)
 			if line != "" {
+				if h != nil {
+					_, _ = h.Write([]byte(line))
+				}
+				if volume != nil {
+					*volume += int64(len(line))
+				}
 				c.SSEvent("log", line)
 				c.Writer.Flush()
 			}

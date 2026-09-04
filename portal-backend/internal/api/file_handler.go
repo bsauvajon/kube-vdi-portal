@@ -1016,9 +1016,31 @@ func StreamTransferDownload(c *gin.Context) {
 	if size > 0 {
 		c.Header("Content-Length", strconv.FormatInt(size, 10))
 	}
-	if err := ExecInPodStdin(ctx, namespace, fileExplorerPodName, fileExplorerContainer,
-		[]string{"cat", quarantinePath}, nil, c.Writer); err != nil {
-		slog.Error("failed to stream quarantined file to client", "error", err)
+	// SNDS §7 export trace: tee hash + volume counting in streaming mode
+	// without buffering the whole file (D2). Result is success / partial /
+	// error based on whether the exec failed and how many bytes were sent.
+	h := sha256Hash()
+	var volume int64
+	cw := newCountingHashWriter(c.Writer, h, &volume)
+	var streamErr error
+	defer func() {
+		result := "success"
+		if streamErr != nil {
+			if volume > 0 && size > 0 && volume < size {
+				result = "partial"
+			} else if volume == 0 {
+				result = "error"
+			} else {
+				result = "partial"
+			}
+		} else if size > 0 && volume > 0 && volume < size {
+			result = "partial"
+		}
+		emitExport(c, userId, fmt.Sprintf("transfers/%s/download", id), volume, hashHex(h), result, "")
+	}()
+	if streamErr = ExecInPodStdin(ctx, namespace, fileExplorerPodName, fileExplorerContainer,
+		[]string{"cat", quarantinePath}, nil, cw); streamErr != nil {
+		slog.Error("failed to stream quarantined file to client", "error", streamErr)
 		if rejectErr := rejectTransferCaseWithError(ctx, namespace, id, "Échec du téléchargement en cours de streaming."); rejectErr != nil {
 			slog.Error("failed to patch failed-stream transfer case", "name", id, "error", rejectErr)
 		}
@@ -1274,11 +1296,28 @@ func streamTransferDownloadMock(c *gin.Context, userId, id string) {
 	if size > 0 {
 		c.Header("Content-Length", strconv.FormatInt(size, 10))
 	}
-	if _, err := io.Copy(c.Writer, quarantined); err != nil {
-		slog.Error("failed to stream quarantined file to client", "error", err)
+	h := sha256Hash()
+	var volume int64
+	cw := newCountingHashWriter(c.Writer, h, &volume)
+	copyErr := func() error {
+		_, err := io.Copy(cw, quarantined)
+		return err
+	}()
+	if copyErr != nil {
+		slog.Error("failed to stream quarantined file to client", "error", copyErr)
 		rejectTransferCaseMockWithError(namespace, id, "Échec du téléchargement en cours de streaming.")
+		result := "partial"
+		if volume == 0 {
+			result = "error"
+		}
+		emitExport(c, userId, fmt.Sprintf("transfers/%s/download", id), volume, hashHex(h), result, "")
 	} else {
 		patchTransferCaseApprovedMock(namespace, id, size)
+		result := "success"
+		if size > 0 && volume > 0 && volume < size {
+			result = "partial"
+		}
+		emitExport(c, userId, fmt.Sprintf("transfers/%s/download", id), volume, hashHex(h), result, "")
 	}
 	_ = quarantined.Close()
 	os.Remove(quarantinePath)
