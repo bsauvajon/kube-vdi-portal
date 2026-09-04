@@ -123,7 +123,5 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Fatalf("Graceful shutdown failed: %v", err)
 	}
-	api.CloseAuditWriter()
-	api.CloseExportWriter()
 	log.Println("Server shut down cleanly.")
 }

@@ -27,17 +27,17 @@ import (
 
 // CreateBatchJobRequest defines the input payload for submitting a batch job.
 type CreateBatchJobRequest struct {
-	Name            string  `json:"name" binding:"required"`
-	DisplayName     string  `json:"displayName"`
-	Command         string  `json:"command" binding:"required"`
-	CustomImageName string  `json:"customImageName"`
+	Name            string `json:"name" binding:"required"`
+	DisplayName     string `json:"displayName"`
+	Command         string `json:"command" binding:"required"`
+	CustomImageName string `json:"customImageName"`
 	// ProfileName selects the base VdiProfile to boot when no built custom
 	// image is available (D2/AD-3): the batch VMI reuses the same disk
 	// artifact as the interactive session, never an ad-hoc container image.
 	ProfileName string `json:"profileName"`
 	CPU         string `json:"cpu"`
-	RAM             string `json:"ram"`
-	GPU             string `json:"gpu"`
+	RAM         string `json:"ram"`
+	GPU         string `json:"gpu"`
 	// ResourceTier is optional (Story 7.4): when present the backend resolves
 	// cpu/ram/gpu server-side from the VdiSizeProfile, keeping the client from
 	// sending a hard-coded resource table. The explicit cpu/ram/gpu fields

@@ -1026,9 +1026,7 @@ func StreamTransferDownload(c *gin.Context) {
 	defer func() {
 		result := "success"
 		if streamErr != nil {
-			if volume > 0 && size > 0 && volume < size {
-				result = "partial"
-			} else if volume == 0 {
+			if volume == 0 {
 				result = "error"
 			} else {
 				result = "partial"
