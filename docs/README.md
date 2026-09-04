@@ -15,6 +15,7 @@ dans un cluster Kubernetes, adossé à KubeVirt.
 | [Déploiement local](deployment/local.md) | Mise en place d'un environnement de développement local (k3d / k3s) |
 | [Utilisation](usage/usage.md) | Guide d'utilisation du portail (sessions, jobs, images) |
 | [Observabilité](observability.md) | Métriques Prometheus `/metrics`, KPIs SPEC, scraping et alerting |
+| [Audit SNDS §7](audit.md) | Journal d'audit/export, horodatage NTP, pipeline SIEM, rétention 6 mois, intégrité |
 
 ## Références rapides
 

@@ -196,6 +196,10 @@ dans le runbook de déploiement (`docs/deployment/production.md`, section
 « Observabilité NFS »). Le quota utilisateur reste consultable côté
 applicatif via `GET /nfs-quota`.
 
+## Journaux d'audit SNDS §7
+
+Les événements d'accès aux données et d'actions sensibles (SNDS §7, palier 3) ne sont **pas** exposés via `/metrics` : ils sont nominatifs (`userId`, `ip`, `sessionId`) et soumis à rétention 6 mois. Voir `docs/audit.md` (socle #24) : horodatage NTP (7.4), pipeline SIEM (index `kube-vdi-audit-*` / `kube-vdi-export-*`), ILM 180 j et posture d'intégrité. En bref : le backend émet deux flux JSON Lines (`type: audit` et `type: export`) sur `stdout` par défaut, collectés par Fluent Bit/Vector vers le SIEM/ELK — `/metrics` reste anonyme par design.
+
 ## Latence visuelle KasmVNC (hors instrumentation automatique)
 
 Le signal SPEC « latence visuelle : réponse clavier/souris KasmVNC ≥

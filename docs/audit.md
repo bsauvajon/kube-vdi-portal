@@ -1,20 +1,21 @@
-# Audit SNDS §7 — Journal d'événements
+# Audit SNDS §7 — Journal d'événements et socle de conformité
 
-Conformité **SNDS §7 Traçabilité (palier 3)** — Epic #20. Ce document décrit
-le journal d'audit du backend (phase 1, issue #21), son périmètre, son schéma,
-son exploitation et ses limites.
+> **Epic #20 — Traçabilité des sessions**. Ce document est le socle transverse SNDS §7 (issue #24) : référence de temps commune (7.4), pipeline SIEM, rétention 6 mois (7.2) et posture d'intégrité. Il couvre aussi le périmètre du journal d'audit (phase 1, issue #21) et du journal d'export dédié (issue #22) pour que la configuration SIEM soit cohérente de bout en bout.
 
 ## Contexte
 
-Le référentiel SNDS exige une traçabilité imputable, horodatée et conservée
-6 mois des accès aux données et des actions sensibles. Kube-VDI n'avait aucun
-journal d'audit avant ce chantier ; les métriques Prometheus (`docs/observability.md`)
+Le référentiel SNDS (arrêté du 6 mai 2024) exige, section 7 « Traçabilité », une traçabilité imputable, horodatée et conservée 6 mois des accès aux données et des actions sensibles :
+
+- **7.4 Horodatage** : référence de temps commune et cohérente (NTP).
+- **7.2 Journaux de traces** : dispositif de journalisation des événements de sécurité, conservation **6 mois**.
+- **7.5 Incidents / 8 Contrôle** : caractère probant des journaux (intégrité, imputabilité palier 3).
+
+Kube-VDI n'avait aucun journal d'audit nominatif avant ce chantier ; les métriques Prometheus (`docs/observability.md`)
 sont anonymisées par design et ne couvrent pas cette exigence.
 
-Le backend émet désormais un flux **audit** structuré (JSON Lines) pour chaque
-action des catégories A/B/C/D ci-dessous. Un futur journal **export** dédié
-(issue #22 — volume, hash SHA-256, destinataire) complétera ce socle pour les
-sorties de données à fort risque.
+Le backend émet désormais deux flux **audit** et **export** structurés (JSON Lines) : `audit` (accès et actions sensibles, catégories A/B/C/D) et `export` (sorties de données avec volumétrie/hash).
+
+Collecte existante : logs K8s sur `stdout` des conteneurs, SIEM/ELK cible déjà en place. Ce socle documente comment ces flux s'y branchent.
 
 ## Périmètre — matrice routes → catégories
 
@@ -90,7 +91,7 @@ Chaque ligne du journal est un objet JSON (JSON Lines, une ligne = un événemen
 | `result` | `c.Writer.Status()` | Code HTTP en string (`"200"`, `"404"`, `"500"`). Pour les routes streaming/hijackées (VNC, logs SSE, download), un **second événement d'ouverture** (`"started"`, émis avant traitement) précède l'événement de fermeture — voir §Sécurité. Pour un upgrade WebSocket, la fermeture porte le status Gin par défaut (`200`), pas `101`. |
 | `ip` | `c.ClientIP()` | IP du pair (`RemoteAddr`) par défaut ; `X-Forwarded-For` / `X-Real-IP` uniquement si le proxy est déclaré via `TRUSTED_PROXIES` (voir §Sécurité). |
 | `category` | Table `auditRouteCategory` | `A`|`B`|`C`|`D`. |
-| `type` | Constante | Toujours `"audit"` (distingué du futur `type: "export"`). |
+| `type` | Constante | Toujours `"audit"` (distingué du `type: "export"`). |
 
 **Garanties** : aucun header `Authorization` / `Cookie`, aucun query `?token=`,
 aucun body (secrets, contenu de fichiers) n'est journalisé. Le flux contient
@@ -132,37 +133,188 @@ En Kubernetes, monter `AUDIT_LOG_PATH` sur un volume `emptyDir` ou `hostPath`
 et configurer la collecte (Fluent Bit sidecar ou DaemonSet) avec un parser
 JSON Lines et un label dédié `stream: audit`.
 
-## Horodatage et référence de temps (SNDS 7.4)
+## Horodatage et référence de temps — SNDS 7.4
 
-- Le champ `timestamp` est produit par l'horloge système du pod backend en
-  **UTC** (`time.Now().UTC()`). La cohérence inter-nœuds dépend du **NTP**
-  du cluster : en production les nœuds Debian synchronisent via
-  `systemd-timesyncd` ou `chrony` sur la source NTP de l'infra (à documenter
-  dans `docs/deployment/production.md`). Un écart NTP entre nœuds se traduit
-  par un décalage des timestamps d'événements selon le nœud d'exécution.
-- Format `RFC3339Nano` (`2006-01-02T15:04:05.999999999Z`) — triable
-  lexicographiquement et parsable par tout SIEM.
-- La **preuve d'intégrité** (caractère probant) est déléguée à l'export SIEM
-  hors périmètre de l'attaquant (stockage WORM / append-only côté SIEM) — voir
-  § Rétention. Si le SIEM ne garantit pas intégrité + rétention par écrit,
-  compléter par un chaînage local (hash chaîné) — chantier socle #24.
+### Source de temps
 
-## Rétention 6 mois et export SIEM (SNDS 7.2)
+- Le champ `timestamp` est produit par l'horloge système du **pod backend** en UTC (`time.Now().UTC()`). Le pod hérite de l'horloge du **nœud K8s** : l'image `gcr.io/distroless/static-debian12:nonroot` n'embarque **aucun** démon NTP.
+- La cohérence inter-nœuds dépend donc du **NTP au niveau OS des nœuds**.
 
-- Exigence SNDS : conservation **6 mois** des journaux de traces.
-- Le journal local (`stdout` ou `AUDIT_LOG_PATH`) n'est pas la conservation
-  de référence : il est **exporté vers le SIEM/ELK existant** via la collecte
-  K8s (Fluent Bit / Vector / Promtail selon la stack du cluster).
-- Configurer côté SIEM deux index/streams séparés : `audit` (ce flux) et
-  `export` (futur journal d'export #22). Appliquer une **rétention 6 mois**
-  stricte (ni plus, ni moins — contrainte RGPD) et un contrôle d'accès
-  restreint aux seuls auditeurs/RSSI.
-- La rotation locale du fichier `AUDIT_LOG_PATH` est laissée à la plateforme
-  (`logrotate`, retention du volume) — le backend ne ré-ouvre pas le fichier
-  sur `SIGHUP` (phase 1).
-- Le traitement « journaux nominatifs » doit être inscrit au **registre RGPD**
-  (finalité : sécurité/traçabilité SNDS, base légale : obligation légale /
-  intérêt légitime, durée : 6 mois) — à faire valider DPO.
+### Configuration recommandée (nœuds Debian 12)
+
+Deux options selon l'infra, **une seule source par cluster** :
+
+**Option A — `systemd-timesyncd`** (défaut cloud-init Debian 12) :
+
+```ini
+# /etc/systemd/timesyncd.conf
+[Time]
+NTP=ntp.infra.corp.internal
+FallbackNTP=time.google.com
+```
+
+```bash
+systemctl enable --now systemd-timesyncd
+timedatectl status          # doit afficher "System clock synchronized: yes" et "NTP service: active"
+timedatectl timesync-status # offset, serveur, poll
+```
+
+**Option B — `chrony`** (si infra chrony déjà en place) :
+
+```ini
+# /etc/chrony/chrony.conf
+pool ntp.infra.corp.internal iburst
+makestep 1.0 3
+```
+
+```bash
+chronyc sources -v   # sources NTP, état ^*
+chronyc tracking     # offset système, stratum, leap status
+chronyc sourcestats -v
+```
+
+**Exigence** : tous les nœuds du cluster pointent la **même source NTP infra** (`ntp.infra.corp.internal` — à substituer par la source réelle). Un écart NTP entre nœuds se traduit par un décalage des `timestamp` selon le nœud d'exécution (2 réplicas backend possibles).
+
+### Vérification et preuve
+
+```bash
+# Sur chaque nœud (ou via DaemonSet debug)
+timedatectl status
+chronyc tracking 2>/dev/null || timedatectl timesync-status
+# Attendu : offset < 100 ms, même source, "synchronized: yes"
+```
+
+- Archiver les captures `timedatectl` / `chronyc` de chaque nœud dans le dossier d'exploitation.
+- Alerte recommandée : `node_timex_sync_status != 1` ou `abs(node_timex_offset_seconds) > 0.1` via `node_exporter` (`kube-prometheus`).
+- Cluster managé (EKS/GKE/AKS) : NTP géré par le provider (ex. AWS `169.254.169.254`) — documenter la référence provider au lieu de la config OS.
+
+### Format et tri
+
+`RFC3339Nano` (`2006-01-02T15:04:05.999999999Z`) — triable lexicographiquement, parsable par tout SIEM. La nano-précision préserve l'ordre même sous pic.
+
+## Pipeline SIEM — collecte et index (SNDS 7.2)
+
+### Architecture
+
+```
+Pod backend (stdout JSON Lines audit+export)
+        │
+        │  stdout conteneur (JSON Lines, label stream)
+        ▼
+DaemonSet Fluent Bit (ou Vector/Promtail selon stack existante)
+  parser JSON + filter kubernetes + RewriteTag par $type
+        │
+        ▼
+SIEM / ELK cible
+  index kube-vdi-audit-YYYY.MM.DD   (type audit)
+  index kube-vdi-export-YYYY.MM.DD  (type export)
+  index kube-vdi-app-YYYY.MM.DD     (lignes backend non-audit, repli)
+  ILM 180j, WORM, RBAC auditeurs
+```
+
+- **Mode recommandé** : `AUDIT_LOG_PATH=""` et `AUDIT_EXPORT_PATH=""` → `stdout` (12-factor). Aucun volume K8s, collecte K8s standard (`kubectl logs` = JSON Lines). Le mode fichier reste supporté pour debug on-prem.
+- **Stack de collecte** : réutiliser la stack existante du cluster (Fluent Bit DaemonSet le plus courant en ELK K8s ; alternative Vector avec `kubernetes_logs` source + `remap` ; Promtail/Loki possible avec `pipeline_stages` JSON). À identifier via `kubectl -n kube-system get ds` / `kubectl -n logging get pods` — le manifest fourni (`deploy/production/fluentbit-config.yaml`) est un exemple Fluent Bit prêt à adapter : changer `Host`/`Port`/`Index` selon l'ELK réel.
+- Les flux sont **distingués** dès la collecte par la règle `RewriteTag` sur le champ `type` :
+
+  - `type: audit`  → tag `es.audit`  → index `kube-vdi-audit-*`
+  - `type: export` → tag `es.export` → index `kube-vdi-export-*`
+  - toute autre ligne backend (logs Go/Gin, panics) → tag d'origine → index de repli `kube-vdi-app-*` (filet §7.5/incident, sinon perdues en silence)
+
+### Configuration Fluent Bit (exemple)
+
+Voir `deploy/production/fluentbit-config.yaml` : ConfigMap avec `fluent-bit.conf` + `parsers.conf` (parser `audit_json`, `Time_Key timestamp` en `%N` nanos, `RewriteTag` par `$type`, sorties `es` vers `elasticsearch.logging.svc.cluster.local:9200` avec `Logstash_Prefix kube-vdi-audit` / `kube-vdi-export` / `kube-vdi-app`). Adapter `Host` à l'ELK réel. La Kustomization l'inclut en `resources:`.
+
+Vector (alternative) : source `kubernetes_logs`, transform `remap` avec `if .type == "export"`, sinks `elasticsearch` distincts.
+
+### Runbook — vérifier le pipeline < 1 min
+
+```bash
+# 1. Émettre un événement d'audit (mock-token en VDI_LOCAL_MODE, ou vrai OIDC)
+VDI_LOCAL_MODE=true go run ./cmd/server &
+curl -s -H "Authorization: Bearer mock-token-alice" -X POST localhost:8080/api/v1/vdi-sessions \
+  -H "Content-Type: application/json" -d '{"name":"sess-test","profileName":"demo"}' -i
+
+# → une ligne JSON apparaît sur stdout du backend (type audit, category B)
+
+# 2. Vérifier l'absence hors périmètre
+curl -s -H "Authorization: Bearer mock-token-alice" localhost:8080/api/v1/whoami
+curl -s localhost:8080/api/v1/health
+# → aucune ligne audit
+
+# 3. Vérifier le SIEM (Kibana Discover)
+# Index kube-vdi-audit-* → l'événement apparaît en < 60 s (champ timestamp vs @timestamp ingestion)
+# Index kube-vdi-export-* → après un GET /transfers/:id/download, ligne type export avec volume/hash
+```
+
+Dépannage pipeline :
+
+| Symptôme | Cause probable | Action |
+|----------|----------------|--------|
+| Rien dans Kibana | Stack collecte non identifiée / NetworkPolicy bloque ELK | Vérifier `fluentbit` DaemonSet + `ciliumnetworkpolicy.yaml` egress vers SIEM |
+| `@timestamp` ≠ `timestamp` | Parse `Time_Format` en échec | Valider `%N` avec un enregistrement réel (cf. commentaire `parsers.conf`) |
+
+## Rétention 6 mois et conformité RGPD — SNDS 7.2
+
+- **Exigence SNDS** : conservation **6 mois (180 jours)** stricts — ni plus (minimisation RGPD), ni moins (traçabilité).
+- Le journal **local** (`stdout` ou `AUDIT_LOG_PATH`) n'est **pas** la conservation de référence : il est éphémère (rotation du runtime conteneur, `emptyDir` vidé au redémarrage pod). La rétention de référence est **côté SIEM**.
+- **Côté SIEM/ELK** : Index Lifecycle Management (ILM) Elasticsearch :
+
+  ```json
+  PUT _ilm/policy/kube-vdi-audit
+  {
+    "policy": {
+      "phases": {
+        "hot": { "actions": {} },
+        "delete": { "min_age": "180d", "actions": { "delete": {} } }
+      }
+    }
+  }
+  PUT _ilm/policy/kube-vdi-export
+  { "policy": { "phases": { "hot": { "actions": {} }, "delete": { "min_age": "180d", "actions": { "delete": {} } } } } }
+  ```
+
+  Appliquer aux index templates `kube-vdi-audit-*` et `kube-vdi-export-*`. Équivalent OpenSearch : Index State Management (ISM) avec `min_index_age: 180d`.
+
+- **Côté local** : si `AUDIT_*_PATH` fichier, rotation `logrotate` ou rétention volume **7 jours max** puis suppression après acquittement SIEM — jamais 6 mois en local.
+- **Preuve** : captures `GET _ilm/policy/kube-vdi-audit,GET _ilm/policy/kube-vdi-export` + `GET _cat/indices/kube-vdi-*?v` + screenshot Kibana → Stack Management → Index Lifecycle Policies (policy `180d` visible). Archiver dans le dossier d'exploitation.
+- **Registre RGPD** : le traitement « journaux nominatifs d'audit/export » doit être inscrit au registre (voir § Registre).
+- La rotation locale du fichier `AUDIT_LOG_PATH` est laissée à la plateforme (`logrotate`, retention du volume) — le backend ne ré-ouvre pas le fichier sur `SIGHUP` (phase 1).
+
+## Intégrité / caractère probant — posture D1
+
+### Décision
+
+**Recommandation validée** : déléguer le caractère probant à l'export **hors périmètre de l'attaquant** (SIEM), **si** l'exploitant SIEM atteste par écrit rétention + horodatage + contrôle d'accès + append-only. Sinon, compléter par un chaînage local (hash chaîné).
+
+*Alternative rejetée* : fichier local seul rotatif — insuffisant (attaquant compromettant le pod peut l'effacer).
+
+### Option 1 — Délégation SIEM (recommandée si attestation obtenue)
+
+Le SIEM garantit :
+
+1. Stockage **append-only / WORM** (pas de `DELETE` hors ILM).
+2. Horodatage d'ingestion indépendant (horloge SIEM synchronisée NTP, distincte du backend).
+3. Contrôle d'accès **RBAC** restreint aux seuls auditeurs/RSSI, journalisé.
+4. Rétention **180 j** automatique.
+5. Intégrité (pas de modification manuelle).
+
+L'attaquant compromettant le pod backend ne peut altérer le SIEM. C'est la posture par défaut documentée ici.
+
+**Template d'attestation à faire signer par l'exploitant SIEM :**
+
+> L'exploitant du SIEM/ELK [nom infra] atteste que :
+> 1. Les index `kube-vdi-audit-*` et `kube-vdi-export-*` sont en stockage append-only (WORM ou équivalent, pas de DELETE hors ILM).
+> 2. L'horodatage d'ingestion est produit par l'horloge SIEM synchronisée NTP [source], indépendante de l'horloge applicative.
+> 3. Le contrôle d'accès restreint la lecture/écriture aux seuls rôles [auditeurs/RSSI], journalisé.
+> 4. La rétention est configurée à 180 jours (ILM `delete.min_age: 180d`), ni plus ni moins, avec suppression automatique.
+> 5. L'intégrité est garantie (pas de modification/suppression manuelle hors ILM).
+> Date, signature, cachet.
+
+Archiver l'attestation signée dans le dossier d'exploitation. Sans elle, basculer sur l'option 2.
+
+### Option 2 — Chaînage local complémentaire (si SIEM non attesté)
+
+Hash chaîné : chaque ligne `H_n = SHA256(H_{n-1} || canonical_json_n)` avec champ additionnel `chainHash`/`prevHash` hex. Vérification offline par replay du fichier : recalcul de la chaîne, détection d'altération/suppression. Implémentation possible dans `portal-backend/internal/api/audit_chain.go` (wrapper autour de `AuditWriter`/`ExportWriter`, `sync.Mutex` sur `prev`). Ne pas implémenter si l'attestation SIEM est obtenue — documenter le choix et le fallback.
 
 ## Sécurité
 
@@ -227,34 +379,17 @@ Dépannage :
 | Symptôme | Cause probable | Action |
 |----------|----------------|--------|
 | Aucune ligne sur `stdout` | Route hors périmètre (`GET` config) | Vérifier `auditRouteCategory` |
-| `userId: "anonymous"` sur route OIDC | Token invalide / `VDI_LOCAL_MODE` sans `X-User-Id` | Vérifier `Authorization: Bearer mock-token-…` ou `X-User-Id` |
+| `userId: "anonymous"` sur route OIDC | Token invalide / `VDI_LOCAL_MODE` sans `X-User-Id` | Vérifier `Authorization: Bearer mock-token-alice` ou `X-User-Id` |
 | `audit: dropped event …` dans les logs | `AUDIT_BUFFER_SIZE` trop petit sous pic | Augmenter `AUDIT_BUFFER_SIZE` ou accélérer la collecte SIEM |
 | Fichier vide malgré `AUDIT_LOG_PATH` | Permissions / volume non monté | Vérifier `0640` et mount K8s |
 
-## Limites phase 1 / suites
+## Limites et suites
 
-- **Phase 1 export (issue #22) — LIVRÉ** : journal `type: "export"` distingué
-  (`portal-backend/internal/api/export_log.go`) avec `volume_octets` (comptage
-  streaming), `hash_sha256` (Tee SHA-256 sans buffer complet), `destinataire`
-  (`userId` + `ip` + `sessionId`), `operatorId` (décisions admin),
-  `result` (`success`/`partial`/`error`/`denied`) et `resource`.
-  Couvre : `GET /transfers/:id/download` (live + mock, Tee sur `c.Writer`),
-  `GET /batch-jobs/:id/logs` et `GET /custom-images/:id/logs`
-  (live tunnel / mock ticker, hash sur payloads SSE), et
-  `POST /operator/transfer-cases/:namespace/:name/approve`/`reject`
-  (live + mock, `operatorId` = `operatorReviewer(c)`).
-  Flux distingué : writer asynchrone dédié `ExportWriter` (channel 1024,
-  drop non-bloquant) vers `AUDIT_EXPORT_PATH`/`AUDIT_EXPORT_TARGET` ou
-  `stdout`, configurable indépendamment du journal `audit` (`AUDIT_LOG_PATH`),
-  pour un index/streams SIEM séparé et une rétention/contrôle d'accès
-  spécifique.
-  Dépend du socle audit #21 (réutilise le pattern `AuditWriter`).
-- **Phase 2 in-VM (issue #23)** : clipboard KasmVNC DLP, `auditd`/historique
-  shell, transferts CAP-22 — remontée via jambe heartbeat sortante de l'agent
-  invité, preuve = journal backend, indices = sources in-VM contournables si
-  root.
-- **Socle transverse (issue #24)** : validation NTP, pipeline SIEM
-  `audit`/`export` séparés, rétention 6 mois prouvée, attestation d'intégrité.
+- **Phase 1 audit (issue #21) — LIVRÉ** : middleware `auditMiddleware` + writer async — 32 routes A/B/C/D, `FullPath` template, `anonymous` pour routes publiques, `AUDIT_LOG_PATH`/`AUDIT_BUFFER_SIZE`, `TRUSTED_PROXIES`, paire ouverture/fermeture `"started"` pour routes streaming (PR #25).
+- **Phase 1 export (issue #22) — LIVRÉ** : journal `type: "export"` distingué (`portal-backend/internal/api/export_log.go`) avec `volume_octets` (comptage streaming), `hash_sha256` (Tee SHA-256 sans buffer complet), `destinataire` (`userId` + `ip` + `sessionId`), `operatorId` (décisions admin), `result` (`success`/`partial`/`error`/`denied`) et `resource` (PR #26).
+- **Socle transverse (issue #24) — LIVRÉ (ce document)** : validation NTP, pipeline SIEM `audit`/`export` (+ repli `app`), rétention 6 mois prouvée, attestation d'intégrité.
+- **Phase 2 in-VM (issue #23)** : clipboard KasmVNC DLP, `auditd`/historique shell, transferts CAP-22 — remontée via jambe heartbeat sortante de l'agent invité, preuve = journal backend, indices = sources in-VM contournables si root.
+- **Kill criteria socle** : si aucune cible SIEM ne garantit l'intégrité → basculer sur chaînage local + stockage WORM.
 
 ## Journal d'export — schéma et exploitation (Phase 1, issue #22)
 
@@ -301,7 +436,7 @@ les échecs sans octets `result: "error"` ; les refus opérateur `result: "denie
 | `resource` | Template ci-dessus | Jamais path brut. |
 | `volume_octets` | Compteur streaming (`countingHashWriter.n`) ou somme `len(line)` | Réel, jamais taille annoncée. |
 | `hash_sha256` | `hex(sha256(payloads))` en streaming (Tee, jamais `ReadAll`) | Vide pour décisions opérateur ; hash partiel si `partial`. |
-| `destinataire` | `{userId, ip, sessionId}` via `c.ClientIP()` | IP respecte `X-Forwarded-For` (cf. limites audit). |
+| `destinataire` | `{userId, ip, sessionId}` via `c.ClientIP()` | IP : `RemoteAddr` par défaut, `X-Forwarded-For` si `TRUSTED_PROXIES` (cf. §Sécurité). |
 | `result` | `success`/`partial`/`error`/`denied` | `partial` = interrompu après `volume>0`, `denied` = `reject`. |
 | `ip` | `c.ClientIP()` | Idem `destinataire.ip`. |
 
@@ -326,7 +461,7 @@ tail -f /tmp/export.jsonl | jq 'select(.type=="export")'
 AUDIT_EXPORT_TARGET=/tmp/export2.jsonl ./bin/server &
 
 # 4. Décision opérateur
-curl -X POST -H "Authorization: Bearer $OP_TOKEN" \
+curl -X POST -H "Authorization: Bearer mock-token-alice" \
   http://localhost:8080/api/v1/operator/transfer-cases/vdi-.../case42/approve
 # → {"type":"export","resource":"operator/transfer-cases/.../approve","operatorId":"admin",...}
 
@@ -335,10 +470,30 @@ AUDIT_EXPORT_BUFFER_SIZE=1 ./bin/server &
 # → sous pic : "export: dropped event resource=..."
 ```
 
+## Registre RGPD — entrée traitement
+
+| Champ registre | Valeur |
+|----------------|--------|
+| Traitement | Journaux d'audit et d'export SNDS §7 (traçabilité des accès aux données) |
+| Responsable | [Organisation] — DPO [nom] |
+| Finalité | Sécurité, traçabilité imputable, conformité SNDS §7, investigation incident |
+| Base légale | Obligation légale (SNDS) + intérêt légitime (sécurité SI) — à valider DPO |
+| Catégories de données | `userId` (sub OIDC/pseudonyme), `ip`, `sessionId`/`resource` (IDs techniques), `action`/`result`/`category` ; **pas de** contenu fichier, body, Authorization |
+| Catégories de personnes | Utilisateurs portail, opérateurs, destinataires transferts |
+| Destinataires | Équipe SIEM/RSSI (RBAC index ELK), auditeurs |
+| Durée de conservation | **6 mois (180 j)** à compter de l'événement, suppression automatique ILM |
+| Mesures de sécurité | Export hors périmètre attaquant (SIEM WORM), RBAC, TLS, pseudonymisation `userId` = sub OIDC, NTP synchronisé |
+| Transfert hors UE | Non (SIEM en UE) |
+
+À faire valider par le DPO et archiver la validation.
+
 ## Références
 
+- Epic #20, issues #24 (socle), #21 (audit), #22 (export), #23 (phase 2 in-VM).
 - `portal-backend/internal/api/audit_middleware.go` — audit générique
 - `portal-backend/internal/api/export_log.go` — journal d'export distingué (issue #22)
-- `portal-backend/internal/api/audit_middleware_test.go` — tests audit
-- `portal-backend/internal/api/router.go:157` — point d'insertion
-- `docs/observability.md` — métriques Prometheus (anonymes, distinctes de l'audit nominatif)
+- `portal-backend/internal/api/router.go` — `configureTrustedProxies`, points d'insertion
+- `docs/observability.md` — métriques Prometheus (anonymisées, hors audit).
+- `docs/deployment/production.md` § Journalisation & SIEM (SNDS §7) — runbook NTP + SIEM.
+- `deploy/production/fluentbit-config.yaml` — exemple de collecte Fluent Bit.
+- `deploy/production/configmap.yaml` — variables `AUDIT_*`.

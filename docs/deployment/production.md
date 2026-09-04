@@ -293,6 +293,46 @@ satisfaire :
    tourne en connaissance de cause sur le repli d'émulation logicielle lente
    (`useEmulation: true` sur la CR `KubeVirt`).
 
+## Journalisation & SIEM — SNDS §7 (socle)
+
+Voir `docs/audit.md` pour le détail complet (schéma, variables `AUDIT_*`, runbook). Ce § résume les prérequis infra à régler côté cluster avant `kubectl apply -k deploy/production`.
+
+### Horodatage NTP (7.4)
+
+Tous les nœuds Debian du cluster doivent pointer la **même source NTP** :
+
+- `systemd-timesyncd` (`/etc/systemd/timesyncd.conf` → `NTP=ntp.infra.corp.internal`) : vérifier `timedatectl status` → `System clock synchronized: yes`, `timedatectl timesync-status` (offset < 100 ms).
+- ou `chrony` (`/etc/chrony/chrony.conf` → `pool ntp.infra.corp.internal iburst`) : `chronyc sources -v` / `chronyc tracking` (offset < 100 ms).
+
+Archiver les captures de chaque nœud. Alerte recommandée : `node_timex_sync_status != 1` via `node_exporter`.
+
+### Collecte SIEM
+
+Le backend émet les journaux `audit` et `export` en JSON Lines sur `stdout` par défaut (`AUDIT_LOG_PATH=""`, `AUDIT_EXPORT_PATH=""` — 12-factor). La collecte K8s existante (Fluent Bit DaemonSet le plus courant, sinon Vector/Promtail) doit :
+
+1. Parser JSON Lines (`Time_Key timestamp`, `Time_Format %Y-%m-%dT%H:%M:%S.%L%z`).
+2. Distinguer les flux par `RewriteTag` sur `$type` → `es.audit` / `es.export`.
+3. Forwarder vers deux index ELK séparés : `kube-vdi-audit-*` et `kube-vdi-export-*`.
+
+Un exemple est fourni dans `deploy/production/fluentbit-config.yaml` (ConfigMap `fluent-bit-audit-config`) — adapter `Host`/`Port` à l'ELK réel et l'inclure dans `kustomization.yaml` (déjà référencé, à activer selon la stack). Si le SIEM est hors cluster, ajouter son FQDN en egress dans `ciliumnetworkpolicy.yaml` (`toFQDNs`).
+
+Vérification : `curl POST /api/v1/vdi-sessions` doit apparaître dans Kibana `kube-vdi-audit-*` en < 1 min ; `GET /transfers/:id/download` dans `kube-vdi-export-*`.
+
+### Rétention 6 mois (7.2)
+
+ILM Elasticsearch 180 j sur les deux index (voir `docs/audit.md` § Rétention) :
+
+```json
+PUT _ilm/policy/kube-vdi-audit {"policy":{"phases":{"hot":{"actions":{}},"delete":{"min_age":"180d","actions":{"delete":{}}}}}}
+PUT _ilm/policy/kube-vdi-export {"policy":{"phases":{"hot":{"actions":{}},"delete":{"min_age":"180d","actions":{"delete":{}}}}}}
+```
+
+Preuve : `GET _ilm/policy/kube-vdi-*` + `GET _cat/indices/kube-vdi-*?v` + screenshot Kibana. Pas de conservation 6 mois en local (stdout éphémère).
+
+### Intégrité
+
+Posture par défaut : délégation au SIEM (WORM, horodatage ingestion indépendant, RBAC). Faire signer l'attestation de l'exploitant SIEM (template dans `docs/audit.md` § Intégrité) avant mise en production. Sans attestation, prévoir le chaînage local (`audit_chain.go`).
+
 **Note de compatibilité :** KubeVirt v1.8 (GA 2026-03-25) est construit/testé
 contre Kubernetes v1.35 plus les deux versions mineures précédentes. Le
 `client-go`/`apimachinery` de ce dépôt sont épinglés en v0.36.2 (~Kubernetes 1.36)

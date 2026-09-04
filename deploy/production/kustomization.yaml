@@ -15,6 +15,7 @@ resources:
   - juicefs.yaml
   - clamav.yaml
   - configmap.yaml
+  - fluentbit-config.yaml
   - backend-deployment.yaml
   - backend-service.yaml
   - frontend-deployment.yaml

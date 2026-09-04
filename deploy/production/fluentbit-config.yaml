@@ -1,0 +1,104 @@
+# Collecte SIEM pour les journaux d'audit/export SNDS §7 (socle #24).
+# Exemple Fluent Bit — à adapter à l'ELK réel (Host, Port, Index, credentials).
+# Voir docs/audit.md § Pipeline SIEM et docs/deployment/production.md § Journalisation & SIEM.
+# Activer en ajoutant cette ConfigMap aux resources de kustomization.yaml
+# et en déployant un DaemonSet Fluent Bit qui la monte, OU en réutilisant
+# le DaemonSet Fluent Bit déjà présent dans le cluster (ne pas dupliquer).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluent-bit-audit-config
+  namespace: kube-vdi
+  labels:
+    app.kubernetes.io/name: fluent-bit-audit
+    app.kubernetes.io/part-of: kube-vdi
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Parsers_File parsers.conf
+        Log_Level info
+
+    [INPUT]
+        Name              tail
+        Path              /var/log/containers/*portal-backend*.log
+        Tag               kube.portal.backend
+        Parser            docker
+        Refresh_Interval  5
+        Skip_Long_Lines   On
+        DB                /tail-db/portal-backend.db
+        DB.Sync           Normal
+
+    [FILTER]
+        Name                kubernetes
+        Match               kube.*
+        Kube_URL            https://kubernetes.default.svc:443
+        Merge_Log           On
+        Keep_Log            Off
+        K8S-Logging.Parser  On
+        K8S-Logging.Exclude On
+        Annotations         Off
+        Labels              Off
+
+    # Le backend émet déjà du JSON Lines ; ce parser extrait timestamp/type/...
+    [FILTER]
+        Name        parser
+        Match       kube.*
+        Key_Name    log
+        Parser      audit_json
+        Reserve_Data On
+        Preserve_Key On
+
+    # Distingue audit vs export par le champ $type → tag dédié → index séparé
+    [FILTER]
+        Name         rewrite_tag
+        Match        kube.*
+        Rule         $type ^audit$  es.audit true
+        Emitter_Name es.audit
+        Emitter_Storage_type memory
+
+    [FILTER]
+        Name         rewrite_tag
+        Match        kube.*
+        Rule         $type ^export$ es.export true
+        Emitter_Name es.export
+        Emitter_Storage_type memory
+
+    [OUTPUT]
+        Name              es
+        Match             es.audit
+        Host              elasticsearch.logging.svc.cluster.local
+        Port              9200
+        # Logstash_Format On => Index ignoré, Logstash_Prefix + date utilisé
+        Logstash_Format   On
+        Logstash_Prefix   kube-vdi-audit
+        Replace_Dots      On
+        Suppress_Type_Name On
+        # TLS / credentials à ajouter selon l'ELK réel :
+        # tls On
+        # tls.verify Off
+        # HTTP_User <ELK_USER>
+        # HTTP_Passwd <ELK_PASS>
+
+    [OUTPUT]
+        Name              es
+        Match             es.export
+        Host              elasticsearch.logging.svc.cluster.local
+        Port              9200
+        # Logstash_Format On => Index ignoré, Logstash_Prefix + date utilisé
+        Logstash_Format   On
+        Logstash_Prefix   kube-vdi-export
+        Replace_Dots      On
+        Suppress_Type_Name On
+
+  parsers.conf: |
+    [PARSER]
+        Name        audit_json
+        Format      json
+        Time_Key    timestamp
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+        # Note: Go RFC3339Nano émet 2026-09-03T08:12:33.123456789Z (Z + nanos).
+        # %L lit les millis, Z est mappé à +0000 via %z (Fluent Bit >=1.9).
+        # Si la précision nano est critique, passer à %Y-%m-%dT%H:%M:%S.%N%z
+        # et vérifier avec un enregistrement de test.
+        Time_Keep   On
+        Time_Offset 0
