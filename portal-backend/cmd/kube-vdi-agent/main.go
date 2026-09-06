@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"kube-vdi/backend/internal/agent/activity"
+	"kube-vdi/backend/internal/agent/audit"
 	"kube-vdi/backend/internal/agent/clipboard"
 	"kube-vdi/backend/internal/agent/gitcred"
 	"kube-vdi/backend/internal/agent/heartbeat"
@@ -325,6 +326,17 @@ func loadConfig() (Config, error) {
 				Token:     ga.Token,
 				ExpiresAt: ga.ExpiresAt,
 			})
+		}
+		// SNDS §7 phase 2: best-effort in-VM traces (clipboard metadata,
+		// execve audit, shell fallback) drained into the heartbeat body.
+		// Desktop VMIs only — batch VMIs already stream via logstream.
+		traceBuffer := &audit.Buffer{}
+		traceCollector := &audit.Collector{HomeDir: homeDir, AuditLogPath: os.Getenv("VDI_AUDIT_LOG_PATH")}
+		cfg.Heartbeat.EventsSource = func() []audit.InVmEvent {
+			for _, e := range traceCollector.Collect(time.Now()) {
+				traceBuffer.Add(e)
+			}
+			return traceBuffer.Drain()
 		}
 		cfg.BootstrapKasmConfig = &bootstrapKasmConfig
 	}

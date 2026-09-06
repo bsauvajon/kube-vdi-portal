@@ -245,3 +245,68 @@ func TestApply_RejectsMalformedResolution(t *testing.T) {
 }
 
 var errRestartFailed = errors.New("systemctl restart kasmvnc failed")
+
+// --- SNDS §7 phase 2 (#23): DLP logging activation ---
+
+func TestEnsureDLPLogging_AppendsWhenAbsent(t *testing.T) {
+	lines := []string{"desktop:", "  resolution:", "    width: 1920"}
+	got := ensureDLPLogging(lines)
+	joined := strings.Join(got, "\n")
+	if !strings.Contains(joined, "data_loss_prevention:\n  logging:\n    level: \"info\"") {
+		t.Fatalf("DLP block not appended:\n%s", joined)
+	}
+}
+
+func TestEnsureDLPLogging_UpgradesOffToInfo(t *testing.T) {
+	lines := []string{
+		"data_loss_prevention:",
+		"  clipboard:",
+		"    delay_between_operations: none",
+		"  logging:",
+		"    # verbose would log private content",
+		"    level: off",
+		"  keyboard:",
+		"    enabled: true",
+		"encoding:",
+		"  max_frame_rate: 60",
+	}
+	got := ensureDLPLogging(lines)
+	joined := strings.Join(got, "\n")
+	if strings.Count(joined, "data_loss_prevention:") != 1 {
+		t.Fatalf("duplicate DLP section:\n%s", joined)
+	}
+	if !strings.Contains(joined, "    level: \"info\"") || strings.Contains(joined, "level: off") {
+		t.Fatalf("level not upgraded:\n%s", joined)
+	}
+	if !strings.Contains(joined, "encoding:") {
+		t.Fatalf("trailing section lost:\n%s", joined)
+	}
+}
+
+func TestEnsureDLPLogging_DowngradesVerbose(t *testing.T) {
+	lines := []string{"data_loss_prevention:", "  logging:", "    level: verbose"}
+	got := ensureDLPLogging(lines)
+	if strings.Join(got, "\n") != "data_loss_prevention:\n  logging:\n    level: \"info\"" {
+		t.Fatalf("verbose not downgraded: %q", got)
+	}
+}
+
+func TestEnsureDLPLogging_Idempotent(t *testing.T) {
+	lines := []string{"data_loss_prevention:", "  logging:", `    level: "info"`}
+	once := strings.Join(ensureDLPLogging(lines), "\n")
+	twice := strings.Join(ensureDLPLogging(strings.Split(once, "\n")), "\n")
+	if once != twice {
+		t.Fatalf("not idempotent:\n%s\n---\n%s", once, twice)
+	}
+}
+
+func TestRenderKasmVncYAML_ContainsDLPLogging(t *testing.T) {
+	cfg := Config{PosixUID: 1000, PosixGID: 1000, VncPassword: "pw", Resolution: "1920x1080", HomeDir: "/home/u"}
+	out, err := renderKasmVncYAML(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `level: "info"`) {
+		t.Fatalf("rendered YAML lacks DLP info level:\n%s", out)
+	}
+}

@@ -1,0 +1,84 @@
+# Traçabilité in-VM — SNDS §7 phase 2
+
+Sous-chantier de l'Epic SNDS §7 (issue #23), en complément du journal
+backend (phase 1). **Le journal backend reste la preuve** (hors de portée
+d'une VM compromise) ; les sources in-VM décrites ici sont des **indices**
+riches mais contournables si l'attaquant obtient root dans la VM.
+
+Principe : l'agent invité (`kube-vdi-agent`, root) collecte des
+**métadonnées uniquement** et les remonte via la jambe sortante existante
+(body du `POST /api/v1/internal/agent/heartbeat`, 30 s). **Aucune écoute
+réseau entrante n'est ajoutée dans la VM** (contrainte SPEC).
+
+## Ce qui est tracé
+
+| Source | Event `type` | Contenu | Fiabilité |
+|---|---|---|---|
+| Log DLP KasmVNC (`data_loss_prevention.logging.level: "info"`) | `clipboard` | `direction` (`in`/`out`), `bytes` (sortie), `mimes` (entrée) | Opposable à kasm-user non-root ; jamais de contenu |
+| auditd `execve` (`/var/log/audit/audit.log`, clé `vdi-exec`) | `exec` | `binary`, `argv` (tronqué 512), `uid`, `cwd` | Opposable à kasm-user non-root |
+| `~/.bash_history` de kasm-user (fallback si auditd absent) | `shell_fallback` (`source: bash_history`) | `command` (tronqué 512) | Indicatif seulement (contournable) |
+| Pipeline CAP-22 (`internal/api/file_handler.go`, décisions opérateur) | ligne `transfer_audit` | `transfer_action` (`upload`/`download`/`review`), `result`, `caseId`, `filename` (basename), `sizeBytes`, `verdict`/motif, `reviewer` | Backend : preuve |
+
+D1 (clipboard) : le niveau `info` loggue direction + taille ; `verbose`
+logguerait contenu + frappes clavier (URL-encodés) et **ne doit jamais
+être activé** — l'agent ignore de toute façon toute ligne non-métadonnée,
+et le type d'event n'a aucun champ contenu (garde-fou compilation + test).
+Pas de point bloquant DPO : seul le niveau `info` est déployé.
+
+D2 (commandes) : modèle de privilèges vérifié — l'agent tourne en root
+(`kasmconfig.go`), l'utilisateur desktop `kasm-user` est uid/gid 1000
+(non-root, `packer/scripts/provision.sh`, défaut `resolveKasmConfig`).
+auditd voit donc tout `execve` de kasm-user ; l'historique shell n'est
+qu'un dégradé documenté.
+
+D4 (transport) : `internal/agent/audit/` (collecte) → `Buffer` borné
+(500, drop-oldest + compteur) → `EventsSource` du heartbeat → validation
+stricte backend (`internal/api/audit_events.go` : whitelist de types,
+100 events/POST max, champs 512 car., `ts` ±24 h, identité
+namespace/session/userId **injectée serveur**, jamais crue du guest) →
+`in_vm_event` sur stdout. Le heartbeat ne peut jamais échouer à cause des
+traces (décodage tolérant, envoi best-effort).
+
+## Format SIEM (JSONL sur stdout)
+
+```json
+{"level":"INFO","msg":"in_vm_event","namespace":"vdi-abc","session":"sess-1","userId":"user-1","type":"clipboard","ts":"2026-09-06T...Z","direction":"out","bytes":482,"mimes":0,"binary":"","argv":"","uid":0,"cwd":"","command":"","source":""}
+{"level":"INFO","msg":"transfer_audit","userId":"user-1","namespace":"vdi-abc","transfer_action":"upload","caseId":"<uuid>","filename":"report.pdf","sizeBytes":1234,"result":"approved","reviewer":"","detail":""}
+```
+
+Exemples de requêtes (Loki/Jq) :
+
+```bash
+# Copies sortantes par utilisateur (egress clipboard)
+jq 'select(.msg=="in_vm_event" and .type=="clipboard" and .direction=="out") | {userId, bytes, ts}'
+
+# Exécutions sudo invitées
+jq 'select(.msg=="in_vm_event" and .type=="exec" and .binary=="sudo")'
+
+# Transferts refusés (malware / opérateur)
+jq 'select(.msg=="transfer_audit" and .result=="rejected")'
+```
+
+## Contournabilité (à reprendre dans l'AARR)
+
+- Un root dans la VM peut falsifier/couper toutes ces sources : ce sont
+  des **indices**, la **preuve** reste le journal backend/SIEM.
+- `shell_fallback` est contournable sans root (`HISTFILE=`, autre shell,
+  espace préfixe) : chaque event porte sa `source`, le SIEM ne doit
+  jamais le traiter comme opposable.
+- `clipboard`/`exec` sont opposables à kasm-user **non-root** uniquement.
+- Le guest ne peut pas forger `userId`/`sessionId` (écrasés serveur,
+  testé) mais peut inonder : bornes + drop + compteur `dropped`.
+
+## Prérequis image
+
+```bash
+# Règle auditd (au build de l'image, sinon seuls clipboard + shell remontent)
+auditctl -a always,exit -F arch=b64 -S execve -k vdi-exec
+# Vérification manuelle sur VM : en kasm-user, `ls`, puis `ausearch -k vdi-exec`
+```
+
+Kill criteria (issue) : si l'utilisateur devenait root sans mitigation →
+D2 réduit à l'historique shell, assumé « indice » ; si une version
+KasmVNC renomme les clés DLP → retirer le bloc (le collecteur dégrade en
+silence, jamais d'échec), documenter ici.

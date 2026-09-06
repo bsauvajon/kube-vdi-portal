@@ -1,0 +1,11 @@
+type=SYSCALL msg=audit(1725638400.123:45): arch=c000003e syscall=59 success=yes exit=0 a0=7ffd001 a1=7ffd002 a2=7ffd003 a3=0 items=2 ppid=1000 pid=2000 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=1 comm="ls" exe="/usr/bin/ls" key="vdi-exec"
+type=CWD msg=audit(1725638400.123:45): cwd="/home/kasm-user"
+type=EXECVE msg=audit(1725638400.123:45): argc=3 a0="ls" a1="-la" a2="/tmp"
+type=SYSCALL msg=audit(1725638401.000:46): arch=c000003e syscall=59 success=yes exit=0 a0=1 a1=2 a2=3 a3=0 items=2 ppid=1000 pid=2001 auid=1000 uid=1000 gid=1000 euid=1000 suid=1000 fsuid=1000 egid=1000 sgid=1000 fsgid=1000 tty=pts0 ses=1 comm="sudo" exe="/usr/bin/sudo" key="vdi-exec"
+type=CWD msg=audit(1725638401.000:46): cwd="/root"
+type=EXECVE msg=audit(1725638401.000:46): argc=2 a0="/usr/bin/sudo" a1="apt update"
+type=PROCTITLE msg=audit(1725638401.000:46): proctitle=7375646F
+this line has no audit envelope and must be skipped
+type=EXECVE msg=audit(1725638402.000:47): argc=1
+type=SYSCALL msg=audit(1725638403.000:48): arch=c000003e syscall=59 success=yes exit=0 a0=1 ppid=1 pid=2 auid=1000 uid=1001 gid=1001 euid=1001 suid=1001 fsuid=1001 egid=1001 sgid=1001 fsgid=1001 tty=(none) ses=1 comm="bash" exe="/bin/bash" key="vdi-exec"
+type=EXECVE msg=audit(1725638403.000:48): argc=2 a0="/bin/echo" a1="hello \"world\""

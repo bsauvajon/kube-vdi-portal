@@ -1429,3 +1429,95 @@ func TestHandleAgentHeartbeat_GitAccess_InactiveForBatchJob(t *testing.T) {
 		t.Errorf("headless batch VMIs never have a git grant, got gitAccess=%v", gitAccess)
 	}
 }
+
+// --- HandleAgentHeartbeat: in-VM trace events (SNDS §7 phase 2, #23) ---
+
+func heartbeatWithBody(t *testing.T, r interface {
+	ServeHTTP(http.ResponseWriter, *http.Request)
+}, token string, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *strings.Reader
+	if body == "" {
+		reader = strings.NewReader("")
+	} else {
+		reader = strings.NewReader(body)
+	}
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", reader)
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func seedAgentSession(namespace, sessionName string) {
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "golang-dev-standard",
+		"user":        "user-123",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.profiles["golang-dev-standard"] = map[string]interface{}{
+		"clipboardEnabled": false,
+	}
+	store.mu.Unlock()
+}
+
+func TestHandleAgentHeartbeat_EventsAccepted(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+	namespace, sessionName := "vdi-ev1", "session-1"
+	seedAgentSession(namespace, sessionName)
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	body := `{"appliedPolicyHash":"` + strings.Repeat("a", 64) + `","events":[
+	  {"type":"clipboard","direction":"out","bytes":482},
+	  {"type":"exec","binary":"ls","argv":"ls -la","uid":1000},
+	  {"type":"shell_fallback","command":"git status","source":"bash_history"}
+	]}`
+	w := heartbeatWithBody(t, r, token, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHandleAgentHeartbeat_HostileEventsStill200(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+	namespace, sessionName := "vdi-ev2", "session-1"
+	seedAgentSession(namespace, sessionName)
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	big := strings.Repeat("x", 10000)
+	var items []string
+	for i := 0; i < 150; i++ {
+		items = append(items, `{"type":"exec","binary":"`+big+`"}`)
+	}
+	body := `{"events":[` + strings.Join(items, ",") + `]}`
+	w := heartbeatWithBody(t, r, token, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Wrong-shaped events value: tolerated, heartbeat unaffected.
+	w = heartbeatWithBody(t, r, token, `{"events":"boom"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Forged identity inside events: tolerated (server values win).
+	w = heartbeatWithBody(t, r, token, `{"events":[{"type":"exec","binary":"ls","userId":"victim"}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}

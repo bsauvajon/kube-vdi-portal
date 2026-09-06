@@ -556,6 +556,33 @@ func decideOperatorTransferCase(c *gin.Context, approve bool) {
 		}
 		emitExport(c, owner, resource, sizeBytes, "", result, reviewer)
 	}
+	auditTransfer(targetUser, namespace, transferActionReview, name, transferCaseFileName(claimed), transferCaseSize(claimed), operatorDecisionResult(approve), reviewer, reason)
+}
+
+// transferCaseFileName extracts the stored basename for the audit trail,
+// falling back to the destination subPath's base.
+func transferCaseFileName(obj *unstructured.Unstructured) string {
+	if fileName, _, _ := unstructured.NestedString(obj.Object, "spec", "fileName"); fileName != "" {
+		return fileName
+	}
+	subPath, _, _ := unstructured.NestedString(obj.Object, "spec", "subPath")
+	return path.Base(subPath)
+}
+
+// transferCaseSize extracts the recorded size, 0 when unknown.
+func transferCaseSize(obj *unstructured.Unstructured) int64 {
+	size, _, _ := unstructured.NestedInt64(obj.Object, "status", "sizeBytes")
+	if size < 0 {
+		return 0
+	}
+	return size
+}
+
+func operatorDecisionResult(approve bool) string {
+	if approve {
+		return transferResultApproved
+	}
+	return transferResultRejected
 }
 
 // claimOperatorTransferCase reserves a pending case for one operator by writing
@@ -839,7 +866,10 @@ func decideOperatorTransferCaseMock(c *gin.Context, namespace, name string, appr
 		tc["message"] = operatorRejectionMessage(reason)
 	}
 	row := flattenMockTransferCase(namespace, name, tc)
+	fileName, _ := tc["fileName"].(string)
+	size, _ := tc["sizeBytes"].(int64)
 	store.mu.Unlock()
+	auditTransfer(targetUser, namespace, transferActionReview, name, fileName, size, operatorDecisionResult(approve), reviewer, reason)
 
 	c.JSON(http.StatusOK, gin.H{"data": row})
 	// SNDS §7 export trace mock mirror of live path

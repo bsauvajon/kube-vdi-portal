@@ -17,6 +17,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"kube-vdi/backend/internal/agent/audit"
 )
 
 const (
@@ -87,6 +89,13 @@ type Config struct {
 	// still-valid cached credential. May be nil (no-op).
 	ApplyGitAccess func(GitAccess) error
 
+	// EventsSource supplies best-effort in-VM trace events (SNDS §7
+	// phase 2) piggybacked on each heartbeat POST. It is drained once per
+	// tick; a nil source, a panic, or an error-free empty return all mean
+	// "no events this tick". Collection must never fail the heartbeat, so
+	// callers should keep it cheap and non-blocking.
+	EventsSource func() []audit.InVmEvent
+
 	Client *http.Client
 
 	// interval overrides Interval; zero-value means "use Interval". Exists
@@ -124,7 +133,7 @@ func Run(ctx context.Context, cfg Config) {
 			backoff = minBackoff
 		}
 
-		result, err := sendHeartbeat(ctx, client, cfg.APIBase, token, appliedPolicyHash)
+		result, err := sendHeartbeat(ctx, client, cfg.APIBase, token, appliedPolicyHash, collectEvents(cfg.EventsSource))
 		if err != nil {
 			if errors.Is(err, errUnauthorized) {
 				slog.Warn("agent heartbeat unauthorized, recovering credential")
@@ -268,8 +277,27 @@ type heartbeatResponse struct {
 // heartbeatRequest carries the previous cycle's successfully-applied
 // clipboard policy hash back to the backend (Story 7.5's sync-state), so it
 // is only ever sent once ApplyClipboard has confirmed the policy is live.
+// Events carries best-effort in-VM trace events (SNDS §7 phase 2) for the
+// backend to validate and forward to the SIEM.
 type heartbeatRequest struct {
-	AppliedPolicyHash string `json:"appliedPolicyHash"`
+	AppliedPolicyHash string            `json:"appliedPolicyHash,omitempty"`
+	Events            []audit.InVmEvent `json:"events,omitempty"`
+}
+
+// collectEvents drains the trace source defensively: nil-safe, panic-safe
+// and capped, so a misbehaving collector can never break the heartbeat
+// tick (SNDS §7 phase 2, D4).
+func collectEvents(source func() []audit.InVmEvent) (events []audit.InVmEvent) {
+	if source == nil {
+		return nil
+	}
+	defer func() {
+		_ = recover()
+		if len(events) > audit.MaxEventsPerHeartbeat {
+			events = events[:audit.MaxEventsPerHeartbeat]
+		}
+	}()
+	return source()
 }
 
 // heartbeatResult is sendHeartbeat's decoded response, grouped into a struct
@@ -288,10 +316,12 @@ type heartbeatResult struct {
 // clipboard and, per AD-4, KasmVNC config) from the response body.
 // appliedPolicyHash reports the last policy hash ApplyClipboard successfully
 // applied; empty (cold start, or last apply failed) sends no body.
-func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, appliedPolicyHash string) (heartbeatResult, error) {
+// events piggybacks best-effort in-VM traces (SNDS §7 phase 2); an empty
+// slice sends no events field, keeping legacy payloads byte-identical.
+func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, appliedPolicyHash string, events []audit.InVmEvent) (heartbeatResult, error) {
 	var body io.Reader
-	if appliedPolicyHash != "" {
-		b, err := json.Marshal(heartbeatRequest{AppliedPolicyHash: appliedPolicyHash})
+	if appliedPolicyHash != "" || len(events) > 0 {
+		b, err := json.Marshal(heartbeatRequest{AppliedPolicyHash: appliedPolicyHash, Events: events})
 		if err != nil {
 			return heartbeatResult{}, err
 		}
