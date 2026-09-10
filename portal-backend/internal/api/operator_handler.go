@@ -535,6 +535,27 @@ func decideOperatorTransferCase(c *gin.Context, approve bool) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"data": flattenTransferCase(*updated)})
+	// SNDS §7 export trace for operator decisions (palier 3 admin): distinct
+	// flux from audit, with operatorId, volume and result.
+	{
+		sizeBytes, _, _ := unstructured.NestedInt64(updated.Object, "status", "sizeBytes")
+		if sizeBytes == 0 {
+			sizeBytes, _, _ = unstructured.NestedInt64(current.Object, "status", "sizeBytes")
+		}
+		action := "approve"
+		result := "success"
+		if !approve {
+			action = "reject"
+			result = "denied"
+		}
+		resource := fmt.Sprintf("operator/transfer-cases/%s/%s/%s", namespace, name, action)
+		// UserID is the data owner (targetUser); operatorId is the reviewer.
+		owner := targetUser
+		if owner == "" {
+			owner = reviewer
+		}
+		emitExport(c, owner, resource, sizeBytes, "", result, reviewer)
+	}
 }
 
 // claimOperatorTransferCase reserves a pending case for one operator by writing
@@ -809,6 +830,7 @@ func decideOperatorTransferCaseMock(c *gin.Context, namespace, name string, appr
 	if reason != "" {
 		tc["reviewDecisionReason"] = reason
 	}
+	sizeBytes, _ := tc["sizeBytes"].(int64)
 	if approve {
 		tc["state"] = transferCaseStateApproved
 		tc["message"] = operatorApprovalMessage(direction)
@@ -820,6 +842,21 @@ func decideOperatorTransferCaseMock(c *gin.Context, namespace, name string, appr
 	store.mu.Unlock()
 
 	c.JSON(http.StatusOK, gin.H{"data": row})
+	// SNDS §7 export trace mock mirror of live path
+	{
+		action := "approve"
+		result := "success"
+		if !approve {
+			action = "reject"
+			result = "denied"
+		}
+		resource := fmt.Sprintf("operator/transfer-cases/%s/%s/%s", namespace, name, action)
+		owner := targetUser
+		if owner == "" {
+			owner = reviewer
+		}
+		emitExport(c, owner, resource, sizeBytes, "", result, reviewer)
+	}
 }
 
 // releaseMockOperatorClaim is the mock-store counterpart of

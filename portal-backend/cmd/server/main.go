@@ -99,6 +99,7 @@ func main() {
 	// 2. Setup REST API Router
 	r := api.SetupRouter()
 	defer api.CloseAuditWriter()
+	defer api.CloseExportWriter()
 
 	srv := &http.Server{
 		Addr:              ":8080",
@@ -122,6 +123,5 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Fatalf("Graceful shutdown failed: %v", err)
 	}
-	api.CloseAuditWriter()
 	log.Println("Server shut down cleanly.")
 }

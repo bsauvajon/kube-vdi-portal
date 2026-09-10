@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log/slog"
 	"net/http"
@@ -26,17 +27,17 @@ import (
 
 // CreateBatchJobRequest defines the input payload for submitting a batch job.
 type CreateBatchJobRequest struct {
-	Name            string  `json:"name" binding:"required"`
-	DisplayName     string  `json:"displayName"`
-	Command         string  `json:"command" binding:"required"`
-	CustomImageName string  `json:"customImageName"`
+	Name            string `json:"name" binding:"required"`
+	DisplayName     string `json:"displayName"`
+	Command         string `json:"command" binding:"required"`
+	CustomImageName string `json:"customImageName"`
 	// ProfileName selects the base VdiProfile to boot when no built custom
 	// image is available (D2/AD-3): the batch VMI reuses the same disk
 	// artifact as the interactive session, never an ad-hoc container image.
 	ProfileName string `json:"profileName"`
 	CPU         string `json:"cpu"`
-	RAM             string `json:"ram"`
-	GPU             string `json:"gpu"`
+	RAM         string `json:"ram"`
+	GPU         string `json:"gpu"`
 	// ResourceTier is optional (Story 7.4): when present the backend resolves
 	// cpu/ram/gpu server-side from the VdiSizeProfile, keeping the client from
 	// sending a hard-coded resource table. The explicit cpu/ram/gpu fields
@@ -434,6 +435,23 @@ func StreamBatchJobLogs(c *gin.Context) {
 		return
 	}
 
+	// SNDS §7 export trace for log streams (palier 3): volume+hash of streamed log
+	// bytes in streaming mode, flux distingué from audit. Hash is hex(sha256)
+	// over the raw log payloads (not SSE framing).
+	h := sha256Hash()
+	var volume int64
+	defer func() {
+		// Only emit when we actually streamed bytes; avoids polluting export
+		// with 404/malformed-id attempts (volume stays 0).
+		if volume > 0 {
+			result := "success"
+			if c.Request.Context().Err() != nil {
+				result = "partial"
+			}
+			emitExport(c, userId, fmt.Sprintf("batch-jobs/%s/logs", id), volume, hashHex(h), result, "")
+		}
+	}()
+
 	if DynamicClient != nil {
 		ctx, cancel := context.WithCancel(c.Request.Context())
 		defer cancel()
@@ -465,16 +483,22 @@ func StreamBatchJobLogs(c *gin.Context) {
 		ip, found, _ := unstructured.NestedString(obj.Object, "status", "ip")
 		if !found || ip == "" {
 			if jobStatus == "Completed" || jobStatus == "Failed" {
-				c.SSEvent("log", "[INFO] Aucune unité d'exécution active (job terminé ou nettoyé).")
+				line := "[INFO] Aucune unité d'exécution active (job terminé ou nettoyé)."
+				c.SSEvent("log", line)
+				_, _ = h.Write([]byte(line))
+				volume += int64(len(line))
 			} else {
-				c.SSEvent("log", "[INFO] En attente du démarrage de la VM...")
+				line := "[INFO] En attente du démarrage de la VM..."
+				c.SSEvent("log", line)
+				_, _ = h.Write([]byte(line))
+				volume += int64(len(line))
 			}
 			c.Writer.Flush()
 			time.Sleep(2 * time.Second)
 			return
 		}
 
-		streamBatchJobLogsViaTunnel(c, ctx, id, ip)
+		streamBatchJobLogsViaTunnel(c, ctx, id, ip, h, &volume)
 	} else {
 		store.mu.RLock()
 		job, exists := store.batchJobs[namespace+"/"+id]
@@ -500,6 +524,8 @@ func StreamBatchJobLogs(c *gin.Context) {
 			"[INFO] Exécution terminée avec succès (simulation)",
 		} {
 			c.SSEvent("log", line)
+			_, _ = h.Write([]byte(line))
+			volume += int64(len(line))
 			c.Writer.Flush()
 		}
 	}
@@ -510,7 +536,7 @@ func StreamBatchJobLogs(c *gin.Context) {
 // cluster direct dial or DIAL_REQ tunnel, mirroring the VNC proxy's own
 // same-cluster/cross-cluster split (websocket_hijack.go) — and re-emits each
 // line as a "log" SSE event.
-func streamBatchJobLogsViaTunnel(c *gin.Context, ctx context.Context, jobID, ip string) {
+func streamBatchJobLogsViaTunnel(c *gin.Context, ctx context.Context, jobID, ip string, h hash.Hash, volume *int64) {
 	tunnelSessionID := newBatchLogTunnelSessionID(jobID)
 	stream, err := proxy.DialBatchLog(tunnelSessionID, ip, int64(logstream.DefaultPort))
 	if err != nil {
@@ -554,6 +580,12 @@ func streamBatchJobLogsViaTunnel(c *gin.Context, ctx context.Context, jobID, ip 
 					slog.Error("Error reading batch log tunnel stream", "error", readErr)
 				}
 				return
+			}
+			if h != nil {
+				_, _ = h.Write([]byte(line))
+			}
+			if volume != nil {
+				*volume += int64(len(line))
 			}
 			c.SSEvent("log", line)
 			c.Writer.Flush()
