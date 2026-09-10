@@ -292,7 +292,11 @@ func collectEvents(source func() []audit.InVmEvent) (events []audit.InVmEvent) {
 		return nil
 	}
 	defer func() {
-		_ = recover()
+		// A panicking collector must stay visible: swallow nothing silently
+		// (a silent drop would be undebuggable), but never break the tick.
+		if r := recover(); r != nil {
+			slog.Warn("heartbeat: trace source panicked, events dropped", "panic", r)
+		}
 		if len(events) > audit.MaxEventsPerHeartbeat {
 			events = events[:audit.MaxEventsPerHeartbeat]
 		}

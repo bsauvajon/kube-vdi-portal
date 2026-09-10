@@ -69,6 +69,13 @@ jq 'select(.msg=="transfer_audit" and .result=="rejected")'
 - `clipboard`/`exec` sont opposables à kasm-user **non-root** uniquement.
 - Le guest ne peut pas forger `userId`/`sessionId` (écrasés serveur,
   testé) mais peut inonder : bornes + drop + compteur `dropped`.
+- Côté backend, le `userId` propriétaire (lecture VdiSession) n'est résolu
+  que si le heartbeat contient effectivement des events candidats — un
+  heartbeat vide ne coûte aucune lecture API.
+- Champs texte bornés à 512 octets avec troncature rune-safe (pas d'UTF-8
+  invalide dans la ligne SIEM) ; corps heartbeat plafonné à 64 KiB
+  (garde-fou mémoire, pas dimensionné pour un batch complet forgé —
+  voir commentaire dans `agent_handler.go`).
 
 ## Prérequis image
 

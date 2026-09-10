@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // The event type must never grow a content-carrying field: assert the
@@ -35,6 +36,21 @@ func TestTruncateFields_CapsAtMaxFieldLen(t *testing.T) {
 	for _, f := range []string{e.Binary, e.Argv, e.CWD, e.Command, e.Source, e.Direction} {
 		if len(f) != MaxFieldLen {
 			t.Fatalf("field not truncated to %d, got %d", MaxFieldLen, len(f))
+		}
+	}
+}
+
+func TestTruncateFields_RuneSafe(t *testing.T) {
+	// "€" is 3 bytes: the cut lands mid-rune by construction, so the old
+	// byte-cut emitted invalid UTF-8 into the heartbeat payload.
+	long := strings.Repeat("a", MaxFieldLen-1) + strings.Repeat("€", 100)
+	e := InVmEvent{Type: EventExec, Binary: long, Argv: long, CWD: long, Command: long, Source: long}.TruncateFields()
+	for _, f := range []string{e.Binary, e.Argv, e.CWD, e.Command, e.Source} {
+		if !utf8.ValidString(f) {
+			t.Fatalf("truncate produced invalid UTF-8: %q", f)
+		}
+		if len(f) > MaxFieldLen {
+			t.Fatalf("field len = %d, want <= %d", len(f), MaxFieldLen)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestValidateInVmEvents_Empty(t *testing.T) {
@@ -98,5 +99,42 @@ func TestValidateInVmEvents_ZeroTsBecomesNow(t *testing.T) {
 	}
 	if !valid[0].Ts.Equal(now) {
 		t.Fatalf("ts = %v, want %v", valid[0].Ts, now)
+	}
+}
+
+func TestHasCandidateInVmEvents(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"":                                false,
+		"   ":                             false,
+		"null":                            false,
+		"[]":                              false,
+		"[ ]":                             true, // non-canonical but non-empty: validation decides (== nil,0)
+		`[{"type":"exec","binary":"ls"}]`: true,
+		`"boom"`:                          true, // malformed: validation drops+warns
+	} {
+		if got := hasCandidateInVmEvents(json.RawMessage(raw)); got != want {
+			t.Errorf("hasCandidateInVmEvents(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+func TestTruncInVm_RuneSafe(t *testing.T) {
+	// "é" is 2 bytes in UTF-8: 511 ASCII bytes + "é…" splits the first é
+	// exactly at the byte limit — the old byte-cut left a dangling lead
+	// byte (invalid UTF-8) in the SIEM line.
+	s := strings.Repeat("a", maxInVmFieldLen-1) + strings.Repeat("é", 100)
+	got := truncInVm(s)
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncInVm produced invalid UTF-8: %q", got)
+	}
+	if len(got) > maxInVmFieldLen {
+		t.Fatalf("truncInVm len = %d, want <= %d", len(got), maxInVmFieldLen)
+	}
+	if got != strings.Repeat("a", maxInVmFieldLen-1) {
+		t.Fatalf("truncInVm should drop only the split rune, got %q", got)
+	}
+	// Short strings pass through untouched.
+	if truncInVm("héllo") != "héllo" {
+		t.Fatalf("short string altered: %q", truncInVm("héllo"))
 	}
 }

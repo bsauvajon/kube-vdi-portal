@@ -9,7 +9,10 @@
 // journal remains the authoritative record. See docs/audit-in-vm.md.
 package audit
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
 	// EventClipboard is a clipboard operation observed via KasmVNC's DLP
@@ -80,5 +83,8 @@ func truncate(s string) string {
 	if len(s) <= MaxFieldLen {
 		return s
 	}
-	return s[:MaxFieldLen]
+	// Byte-cut can split a multi-byte rune mid-sequence — drop the
+	// incomplete tail so guest argv/cwd/command never produce invalid
+	// UTF-8 in the SIEM line.
+	return strings.ToValidUTF8(s[:MaxFieldLen], "")
 }

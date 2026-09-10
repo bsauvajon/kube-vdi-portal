@@ -73,6 +73,15 @@ type rawInVmEvent struct {
 	Source    string    `json:"source"`
 }
 
+// hasCandidateInVmEvents reports whether the raw guest payload is worth
+// validating (and worth resolving the owning userId for — a VdiSession GET).
+// Empty, "null" and "[]" payloads validate to (nil, 0) anyway, so skipping
+// them is behavior-preserving while saving one API read per idle heartbeat.
+func hasCandidateInVmEvents(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != "[]"
+}
+
 // ValidateInVmEvents parses and sanitizes the guest-supplied events array.
 // It never returns an error: malformed input yields drops, and identity
 // always comes from the server arguments.
@@ -158,7 +167,9 @@ func truncInVm(s string) string {
 	if len(s) <= maxInVmFieldLen {
 		return s
 	}
-	return s[:maxInVmFieldLen]
+	// Byte-cut can split a multi-byte rune mid-sequence and emit invalid
+	// UTF-8 into the SIEM line — drop the incomplete tail instead.
+	return strings.ToValidUTF8(s[:maxInVmFieldLen], "")
 }
 
 // resolveAgentUserID returns the owning user's id for the session, best

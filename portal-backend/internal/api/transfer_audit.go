@@ -3,6 +3,7 @@ package api
 import (
 	"log/slog"
 	"path"
+	"strings"
 )
 
 // Transfer audit trail (SNDS §7 phase 2, issue #23, D3): one structured
@@ -39,10 +40,11 @@ func auditTransfer(userID, namespace, action, caseID, fileName string, sizeBytes
 // directory structure into the trail.
 func transferAuditArgs(userID, namespace, action, caseID, fileName string, sizeBytes int64, result, reviewer, detail string) []any {
 	if len(fileName) > maxTransferFileNameLen {
-		fileName = fileName[:maxTransferFileNameLen]
+		// Byte-cut can split a multi-byte rune — drop the incomplete tail.
+		fileName = strings.ToValidUTF8(fileName[:maxTransferFileNameLen], "")
 	}
 	if len(detail) > maxTransferDetailLen {
-		detail = detail[:maxTransferDetailLen]
+		detail = strings.ToValidUTF8(detail[:maxTransferDetailLen], "")
 	}
 	if sizeBytes < 0 {
 		sizeBytes = 0

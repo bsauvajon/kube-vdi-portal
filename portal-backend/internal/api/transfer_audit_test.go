@@ -1,7 +1,9 @@
 package api
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func auditArg(args []any, key string) (any, bool) {
@@ -45,5 +47,31 @@ func TestTransferAuditArgs_BasenameAndCaps(t *testing.T) {
 	detail, _ := auditArg(args, "detail")
 	if s, ok := detail.(string); !ok || len(s) != maxTransferDetailLen {
 		t.Fatalf("detail len = %d, want %d", len(s), maxTransferDetailLen)
+	}
+}
+
+func TestTransferAuditArgs_RuneSafeTruncation(t *testing.T) {
+	// Multi-byte runes split by the byte-cut must not leak invalid UTF-8
+	// into the trail (review PR #28).
+	fileName := "™" + "document-résumé-final-v2.pdf"
+	for i := 0; i < 20; i++ {
+		fileName += "-annexe"
+	}
+	// "€" is 3 bytes in UTF-8: the cut lands mid-rune by construction
+	// ((512-7) mod 3 != 0), so the old byte-cut emitted invalid UTF-8.
+	detail := "détail-" + strings.Repeat("€", 200)
+	args := transferAuditArgs("u", "ns", "download", "c", fileName, 10, "streamed", "", detail)
+	name, _ := auditArg(args, "filename")
+	ns, ok := name.(string)
+	if !ok || !utf8.ValidString(ns) {
+		t.Fatalf("filename invalid UTF-8: %q", name)
+	}
+	d, _ := auditArg(args, "detail")
+	ds, ok := d.(string)
+	if !ok || !utf8.ValidString(ds) {
+		t.Fatalf("detail invalid UTF-8: %q", d)
+	}
+	if len(ds) > maxTransferDetailLen {
+		t.Fatalf("detail len = %d, want <= %d", len(ds), maxTransferDetailLen)
 	}
 }
