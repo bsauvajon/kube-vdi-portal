@@ -1,8 +1,8 @@
 # Collecte SIEM pour les journaux d'audit/export SNDS §7 (socle #24).
 # Exemple Fluent Bit — à adapter à l'ELK réel (Host, Port, Index, credentials).
 # Voir docs/audit.md § Pipeline SIEM et docs/deployment/production.md § Journalisation & SIEM.
-# Activer en ajoutant cette ConfigMap aux resources de kustomization.yaml
-# et en déployant un DaemonSet Fluent Bit qui la monte, OU en réutilisant
+# Cette ConfigMap est déjà référencée dans kustomization.yaml : la collecte
+# s'active en déployant un DaemonSet Fluent Bit qui la monte, OU en réutilisant
 # le DaemonSet Fluent Bit déjà présent dans le cluster (ne pas dupliquer).
 apiVersion: v1
 kind: ConfigMap
@@ -33,7 +33,7 @@ data:
         Match               kube.*
         Kube_URL            https://kubernetes.default.svc:443
         Merge_Log           On
-        Keep_Log            Off
+        Keep_Log            On
         K8S-Logging.Parser  On
         K8S-Logging.Exclude On
         Annotations         Off
@@ -90,15 +90,33 @@ data:
         Replace_Dots      On
         Suppress_Type_Name On
 
+    # Filet de sécurité SNDS §7.5/incident : toute ligne backend non-audit
+    # (logs Go/Gin, panics, startup, le warning "audit: dropped event…" lui-même)
+    # garde le tag kube.portal.backend après les rewrite_tag ci-dessus et
+    # serait sinon supprimée en silence (aucun OUTPUT ne matcherait).
+    # Note : les règles rewrite_tag gardent l'original (keep=true), donc une
+    # ligne audit atterrit aussi ici en copie — l'index kube-vdi-audit-* reste
+    # la référence (requêter par champ `type` pour dédupliquer côté SIEM).
+    [OUTPUT]
+        Name              es
+        Match             kube.portal.backend
+        Host              elasticsearch.logging.svc.cluster.local
+        Port              9200
+        Logstash_Format   On
+        Logstash_Prefix   kube-vdi-app
+        Replace_Dots      On
+        Suppress_Type_Name On
+
   parsers.conf: |
     [PARSER]
         Name        audit_json
         Format      json
         Time_Key    timestamp
-        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
-        # Note: Go RFC3339Nano émet 2026-09-03T08:12:33.123456789Z (Z + nanos).
-        # %L lit les millis, Z est mappé à +0000 via %z (Fluent Bit >=1.9).
-        # Si la précision nano est critique, passer à %Y-%m-%dT%H:%M:%S.%N%z
-        # et vérifier avec un enregistrement de test.
+        Time_Format %Y-%m-%dT%H:%M:%S.%N%z
+        # Note: Go RFC3339Nano émet 2026-09-03T08:12:33.123456789Z (Z + nanos,
+        # trailing zeros rognés). %N lit les nanosecondes (Fluent Bit >= 1.9),
+        # Z est mappé à +0000 via %z. Valider avec un enregistrement réel
+        # (fluent-bit -c ... --dry-run ou un event de test) : Time_Keep On
+        # conserve la chaîne d'origine même si le parse échoue.
         Time_Keep   On
         Time_Offset 0

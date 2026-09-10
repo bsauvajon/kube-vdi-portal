@@ -19,6 +19,11 @@ Collecte existante : logs K8s sur `stdout` des conteneurs, SIEM/ELK cible déjà
 
 ## Périmètre — matrice routes → catégories
 
+> La liste faisant foi côté code est `auditRouteCategory` dans
+> `portal-backend/internal/api/audit_middleware.go` — toute évolution du
+> périmètre doit modifier cette table et ce document conjointement, puis
+> être validée RSSI/DPO via l'AARR.
+
 | Cat. | Signification | Routes (template `c.FullPath()`) | Méthode |
 |------|---------------|----------------------------------|---------|
 | **A — Accès données** | Consultation ou sortie de données SNDS | `/api/v1/vdi-sessions/:id/vnc` , `/api/v1/vdi-sessions/:id/vnc/*any` | GET |

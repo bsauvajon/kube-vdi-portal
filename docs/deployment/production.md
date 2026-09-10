@@ -310,9 +310,9 @@ Archiver les captures de chaque nœud. Alerte recommandée : `node_timex_sync_st
 
 Le backend émet les journaux `audit` et `export` en JSON Lines sur `stdout` par défaut (`AUDIT_LOG_PATH=""`, `AUDIT_EXPORT_PATH=""` — 12-factor). La collecte K8s existante (Fluent Bit DaemonSet le plus courant, sinon Vector/Promtail) doit :
 
-1. Parser JSON Lines (`Time_Key timestamp`, `Time_Format %Y-%m-%dT%H:%M:%S.%L%z`).
+1. Parser JSON Lines (`Time_Key timestamp`, `Time_Format %Y-%m-%dT%H:%M:%S.%N%z` — nanos Go RFC3339Nano, cf. `deploy/production/fluentbit-config.yaml`).
 2. Distinguer les flux par `RewriteTag` sur `$type` → `es.audit` / `es.export`.
-3. Forwarder vers deux index ELK séparés : `kube-vdi-audit-*` et `kube-vdi-export-*`.
+3. Forwarder vers deux index ELK séparés : `kube-vdi-audit-*` et `kube-vdi-export-*`, plus un index de repli `kube-vdi-app-*` pour les lignes backend non-audit (logs Go/Gin, panics — indispensable §7.5/incident, sinon perdues).
 
 Un exemple est fourni dans `deploy/production/fluentbit-config.yaml` (ConfigMap `fluent-bit-audit-config`) — adapter `Host`/`Port` à l'ELK réel et l'inclure dans `kustomization.yaml` (déjà référencé, à activer selon la stack). Si le SIEM est hors cluster, ajouter son FQDN en egress dans `ciliumnetworkpolicy.yaml` (`toFQDNs`).
 
