@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 // syncBuffer reused from audit_middleware_test.go — thread-safe for race detector.
@@ -370,3 +372,83 @@ func TestOperatorApprove_ExportHasOperatorId(t *testing.T) {
 
 // Verify that the mock lock file rotation does not break: importer must not be missing
 var _ = sync.Mutex{}
+
+func TestExportWriter_EmitCloseConcurrentNoPanic(t *testing.T) {
+	// Regression test for the Emit/Close TOCTOU (review PR #26, same pattern
+	// as AuditWriter): concurrent Close must never cause "send on closed
+	// channel". Run with -race for confidence.
+	for i := 0; i < 30; i++ {
+		w := NewExportWriter(&syncBuffer{}, 8)
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for k := 0; k < 50; k++ {
+					w.Emit(ExportEvent{Type: "export", Resource: "x", Result: "success"})
+				}
+			}()
+		}
+		go w.Close()
+		wg.Wait()
+		w.Close() // idempotent — must not panic either
+	}
+}
+
+func newExportTestContext(method, target string, params gin.Params) *gin.Context {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request, _ = http.NewRequest(method, target, nil)
+	c.Params = params
+	return c
+}
+
+func TestExportRequestIDs_SessionFallbackCoherent(t *testing.T) {
+	// Review PR #26: for a visual-token download (no session context, no
+	// header), SessionID falls back to :id — and Destinataire.SessionID must
+	// carry the SAME value, not stay empty.
+	c := newExportTestContext("GET", "/api/v1/transfers/case-42/download",
+		gin.Params{{Key: "id", Value: "case-42"}})
+	ip, sid := exportRequestIDs(c)
+	if sid != "case-42" {
+		t.Fatalf("sessionId fallback = %q, want case-42", sid)
+	}
+	d := exportDestinataire(c, "alice")
+	if d.SessionID != sid {
+		t.Errorf("Destinataire.SessionID = %q, want top-level %q", d.SessionID, sid)
+	}
+	if d.IP != ip {
+		t.Errorf("Destinataire.IP = %q, want top-level %q", d.IP, ip)
+	}
+
+	// Operator :namespace/:name routes must NOT reuse :id as session.
+	cOp := newExportTestContext("POST", "/api/v1/operator/transfer-cases/ns1/case1/approve",
+		gin.Params{{Key: "namespace", Value: "ns1"}, {Key: "name", Value: "case1"}, {Key: "id", Value: "case1"}})
+	if _, sidOp := exportRequestIDs(cOp); sidOp != "" {
+		t.Errorf("operator route sessionId = %q, want empty", sidOp)
+	}
+
+	// Context value takes precedence over the :id fallback.
+	cCtx := newExportTestContext("GET", "/api/v1/transfers/case-42/download",
+		gin.Params{{Key: "id", Value: "case-42"}})
+	cCtx.Set("sessionId", "sess-ctx-1")
+	if _, sidCtx := exportRequestIDs(cCtx); sidCtx != "sess-ctx-1" {
+		t.Errorf("context sessionId = %q, want sess-ctx-1", sidCtx)
+	}
+
+	// emitExport end-to-end: top-level and nested sessionId agree.
+	buf, _ := setupExportTest(t, 64)
+	emitExport(c, "alice", "transfers/case-42/download", 10, "deadbeef", "success", "")
+	events := waitForExportEvents(t, buf, 1)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 export event, got %d: %q", len(events), buf.String())
+	}
+	if events[0].SessionID != "case-42" {
+		t.Errorf("event SessionID = %q, want case-42", events[0].SessionID)
+	}
+	if events[0].Destinataire.SessionID != events[0].SessionID {
+		t.Errorf("Destinataire.SessionID = %q diverges from top-level %q",
+			events[0].Destinataire.SessionID, events[0].SessionID)
+	}
+}

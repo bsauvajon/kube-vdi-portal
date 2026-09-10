@@ -124,14 +124,17 @@ func (w *ExportWriter) run() {
 }
 
 // Emit enqueues an event without blocking. Returns false if dropped.
+// The mutex is held across check-and-send so a concurrent Close cannot
+// close the channel in between (TOCTOU "send on closed channel" panic —
+// same pattern as AuditWriter). The send is non-blocking, so the lock
+// cannot stall request handlers.
 func (w *ExportWriter) Emit(e ExportEvent) bool {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.closed {
-		w.mu.Unlock()
 		w.dropped.Add(1)
 		return false
 	}
-	w.mu.Unlock()
 	select {
 	case w.ch <- e:
 		return true
@@ -222,33 +225,19 @@ func (c *countingHashWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// exportDestinataire builds a Destinataire from the Gin context and resolved userId.
-func exportDestinataire(c *gin.Context, userID string) Destinataire {
-	ip := c.ClientIP()
+// exportRequestIDs extracts the (ip, sessionId) pair once per request so the
+// top-level ExportEvent fields and the nested Destinataire can never diverge
+// (review PR #26: the duplicated extraction let SessionID fall back to
+// c.Param("id") while Destinataire.SessionID stayed empty). Precedence:
+// sessionId/sid context values (auth middleware) > X-Session-Id header >
+// :id param (transfer id for visual-token downloads; cleared again for
+// operator :namespace/:name routes to avoid misusing the transfer id).
+func exportRequestIDs(c *gin.Context) (ip, sessionID string) {
+	ip = c.ClientIP()
 	if ip == "" {
 		ip = "127.0.0.1"
 	}
-	sessionID := c.GetString("sessionId")
-	if sessionID == "" {
-		sessionID = c.GetString("sid")
-	}
-	if sessionID == "" {
-		sessionID = c.GetHeader("X-Session-Id")
-	}
-	return Destinataire{UserID: userID, IP: ip, SessionID: sessionID}
-}
-
-// emitExport is a convenience to build and emit an ExportEvent from a handler.
-// It extracts IP/sessionId via exportDestinataire and timestamps in UTC RFC3339Nano.
-func emitExport(c *gin.Context, userID, resource string, volume int64, hashHex, result, operatorID string) {
-	if userID == "" {
-		userID = "anonymous"
-	}
-	ip := c.ClientIP()
-	if ip == "" {
-		ip = "127.0.0.1"
-	}
-	sessionID := c.GetString("sessionId")
+	sessionID = c.GetString("sessionId")
 	if sessionID == "" {
 		sessionID = c.GetString("sid")
 	}
@@ -264,6 +253,22 @@ func emitExport(c *gin.Context, userID, resource string, volume int64, hashHex, 
 			sessionID = ""
 		}
 	}
+	return ip, sessionID
+}
+
+// exportDestinataire builds a Destinataire from the Gin context and resolved userId.
+func exportDestinataire(c *gin.Context, userID string) Destinataire {
+	ip, sessionID := exportRequestIDs(c)
+	return Destinataire{UserID: userID, IP: ip, SessionID: sessionID}
+}
+
+// emitExport is a convenience to build and emit an ExportEvent from a handler.
+// It extracts IP/sessionId once via exportRequestIDs and timestamps in UTC RFC3339Nano.
+func emitExport(c *gin.Context, userID, resource string, volume int64, hashHex, result, operatorID string) {
+	if userID == "" {
+		userID = "anonymous"
+	}
+	ip, sessionID := exportRequestIDs(c)
 	ev := ExportEvent{
 		Timestamp:    time.Now().UTC().Format(time.RFC3339Nano),
 		Type:         "export",
@@ -273,7 +278,7 @@ func emitExport(c *gin.Context, userID, resource string, volume int64, hashHex, 
 		Resource:     resource,
 		VolumeOctets: volume,
 		HashSHA256:   hashHex,
-		Destinataire: exportDestinataire(c, userID),
+		Destinataire: Destinataire{UserID: userID, IP: ip, SessionID: sessionID},
 		Result:       result,
 		IP:           ip,
 	}
