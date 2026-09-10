@@ -211,15 +211,27 @@ func TestAuditMiddleware_EmitsOnCategoryA_Vnc(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer mock-token-alice")
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	events := waitForEvents(t, buf, 1)
-	if len(events) != 1 {
-		t.Fatalf("expected 1 audit event for VNC, got %d: %q", len(events), buf.String())
+	// Hijacked/streaming routes emit an opening event ("started") pre-Next
+	// plus the closing event post-Next, so a long VNC session is traced even
+	// if the connection never closes cleanly.
+	events := waitForEvents(t, buf, 2)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 audit events for VNC (open + close), got %d: %q", len(events), buf.String())
 	}
 	if events[0].Category != "A" {
 		t.Errorf("expected category A, got %q", events[0].Category)
 	}
 	if events[0].Action != "GET /api/v1/vdi-sessions/:id/vnc" {
 		t.Errorf("unexpected action %q", events[0].Action)
+	}
+	if events[0].Result != "started" {
+		t.Errorf("expected opening event result started, got %q", events[0].Result)
+	}
+	if events[1].Result == "started" || events[1].Result == "" {
+		t.Errorf("expected closing event with HTTP status, got %q", events[1].Result)
+	}
+	if events[0].SessionID != "audit-a-vnc" || events[1].SessionID != "audit-a-vnc" {
+		t.Errorf("open/close events must share sessionId, got %q / %q", events[0].SessionID, events[1].SessionID)
 	}
 }
 
@@ -270,15 +282,20 @@ func TestAuditMiddleware_UserIdAnonymousWhenNoOIDC(t *testing.T) {
 	req, _ := http.NewRequest("GET", "/api/v1/transfers/case-42/download", nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
-	events := waitForEvents(t, buf, 1)
-	if len(events) != 1 {
-		t.Fatalf("expected 1 event for public download, got %d: %q", len(events), buf.String())
+	// Streaming download emits open ("started") + close events, both anonymous
+	// on this public route.
+	events := waitForEvents(t, buf, 2)
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events for public download (open + close), got %d: %q", len(events), buf.String())
 	}
 	if events[0].UserID != "anonymous" {
 		t.Errorf("expected userId anonymous for public route, got %q", events[0].UserID)
 	}
 	if events[0].Category != "A" {
 		t.Errorf("expected category A, got %q", events[0].Category)
+	}
+	if events[0].Result != "started" {
+		t.Errorf("expected opening event result started, got %q", events[0].Result)
 	}
 }
 
@@ -545,5 +562,85 @@ func TestAuditRouteCategory_Completeness(t *testing.T) {
 		if _, ok := auditRouteCategory[k]; ok {
 			t.Errorf("route %q must NOT be in audit perimeter", k)
 		}
+	}
+}
+
+func TestAuditWriter_EmitCloseConcurrentNoPanic(t *testing.T) {
+	// Regression test for the Emit/Close TOCTOU (review PR #25): with the
+	// check-then-send split across an unlocked window, a concurrent Close
+	// could close the channel mid-send ("send on closed channel" panic).
+	// Emit now holds the mutex across check AND send, so this must never
+	// panic. Run with -race and -count>1 for confidence.
+	for i := 0; i < 30; i++ {
+		w := NewAuditWriter(&syncBuffer{}, 8)
+		var wg sync.WaitGroup
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for k := 0; k < 50; k++ {
+					w.Emit(AuditEvent{Action: "POST /api/v1/vdi-sessions", Category: "B", Type: "audit"})
+				}
+			}()
+		}
+		go w.Close()
+		wg.Wait()
+		w.Close() // idempotent — must not panic either
+	}
+}
+
+func TestAuditMiddleware_ClientIPSpoofSafeByDefault(t *testing.T) {
+	// SNDS imputability (review PR #25): with TRUSTED_PROXIES unset, Gin must
+	// trust NO proxy, so a forged X-Forwarded-For is ignored and the logged
+	// ip is the connecting peer (RemoteAddr), never the spoofed value.
+	ClearMockStore()
+	buf, _ := setupAuditTest(t, 64)
+	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("TRUSTED_PROXIES", "")
+	r := SetupRouter()
+
+	body := `{"name":"spoof-test","profileName":"golang-dev-standard","resourceTier":"Standard"}`
+	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "alice")
+	req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	req.RemoteAddr = "198.51.100.7:1234"
+	r.ServeHTTP(httptest.NewRecorder(), req)
+
+	events := waitForEvents(t, buf, 1)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 audit event, got %d: %q", len(events), buf.String())
+	}
+	if events[0].IP == "203.0.113.99" {
+		t.Errorf("spoofed X-Forwarded-For was trusted — ip must not be forgeable by the client")
+	}
+	if events[0].IP != "198.51.100.7" {
+		t.Errorf("expected ip = RemoteAddr peer 198.51.100.7, got %q", events[0].IP)
+	}
+}
+
+func TestAuditMiddleware_TrustedProxiesHonoredWhenConfigured(t *testing.T) {
+	// Deployments behind a known LB set TRUSTED_PROXIES so the real client IP
+	// from X-Forwarded-For is logged instead of the LB address.
+	ClearMockStore()
+	buf, _ := setupAuditTest(t, 64)
+	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("TRUSTED_PROXIES", "198.51.100.7")
+	r := SetupRouter()
+
+	body := `{"name":"proxy-test","profileName":"golang-dev-standard","resourceTier":"Standard"}`
+	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "alice")
+	req.Header.Set("X-Forwarded-For", "203.0.113.99")
+	req.RemoteAddr = "198.51.100.7:1234"
+	r.ServeHTTP(httptest.NewRecorder(), req)
+
+	events := waitForEvents(t, buf, 1)
+	if len(events) != 1 {
+		t.Fatalf("expected 1 audit event, got %d: %q", len(events), buf.String())
+	}
+	if events[0].IP != "203.0.113.99" {
+		t.Errorf("expected trusted-proxy client ip 203.0.113.99, got %q", events[0].IP)
 	}
 }

@@ -108,15 +108,18 @@ func (w *AuditWriter) run() {
 }
 
 // Emit enqueues an event without blocking the caller. It returns false when
-// the buffer is full and the event was dropped.
+// the buffer is full and the event was dropped. The mutex is held for the
+// whole check-and-send so that a concurrent Close cannot close the channel
+// between the two (TOCTOU "send on closed channel" panic). The send itself
+// is non-blocking (select/default), so holding the lock cannot stall the
+// HTTP hot path — Close just waits for in-flight Emits to finish.
 func (w *AuditWriter) Emit(e AuditEvent) bool {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.closed {
-		w.mu.Unlock()
 		w.dropped.Add(1)
 		return false
 	}
-	w.mu.Unlock()
 	select {
 	case w.ch <- e:
 		return true
@@ -277,6 +280,51 @@ func auditSessionID(c *gin.Context) string {
 	return c.Param("id")
 }
 
+// auditOpenEmitRoutes lists the audited route templates whose handler
+// hijacks or streams the connection (VNC WebSocket upgrade, SSE log streams,
+// file download stream). For these, the post-Next() event only fires when the
+// connection closes: a long session — or a pod killed mid-session — would
+// leave no trace of the access. The middleware therefore emits a second,
+// opening event (result "started") BEFORE c.Next() for these routes, so the
+// access is traced even if the closing event never comes. The pair shares
+// action/sessionId/resource/ip and is correlated downstream by (action,
+// sessionId, ip) with result "started" → "<status>".
+// Caveat: the opening event is emitted before the downstream OIDC middleware
+// runs, so userId may still be "anonymous" there even for authenticated
+// routes — the closing event carries the resolved userId.
+var auditOpenEmitRoutes = map[string]bool{
+	"GET /api/v1/vdi-sessions/:id/vnc":      true,
+	"GET /api/v1/vdi-sessions/:id/vnc/*any": true,
+	"GET /api/v1/transfers/:id/download":    true,
+	"GET /api/v1/custom-images/:id/logs":    true,
+	"GET /api/v1/batch-jobs/:id/logs":       true,
+}
+
+// buildAuditEvent snapshots the request context into an AuditEvent with the
+// given result. userId falls back to "anonymous" when no auth context exists
+// (public routes, or the pre-Next opening event before OIDC runs).
+func buildAuditEvent(c *gin.Context, fullPath, category, result string) AuditEvent {
+	userID := c.GetString("userId")
+	if userID == "" {
+		userID = "anonymous"
+	}
+	ip := c.ClientIP()
+	if ip == "" {
+		ip = "127.0.0.1"
+	}
+	return AuditEvent{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		UserID:    userID,
+		SessionID: auditSessionID(c),
+		Action:    c.Request.Method + " " + fullPath,
+		Resource:  auditResource(c),
+		Result:    result,
+		IP:        ip,
+		Category:  category,
+		Type:      "audit",
+	}
+}
+
 // auditMiddleware returns a Gin middleware that emits a structured AuditEvent
 // for every request whose METHOD + FullPath() is in the audit perimeter.
 // It runs post-Next() so that the measured HTTP status and the authenticated
@@ -285,6 +333,8 @@ func auditSessionID(c *gin.Context) string {
 // and set the 500 status before c.Next() returns — this inline post-Next
 // block runs even after a panic, mirroring the guarantee metricsMiddleware
 // gets via defer but through Recovery's position in the chain.
+// For hijacked/streaming routes (auditOpenEmitRoutes) an opening event with
+// result "started" is also emitted pre-Next (see above).
 func auditMiddleware(writer *AuditWriter) gin.HandlerFunc {
 	if writer == nil {
 		// Fail-open for misconfiguration: no writer means no audit, but the
@@ -293,43 +343,25 @@ func auditMiddleware(writer *AuditWriter) gin.HandlerFunc {
 		return func(c *gin.Context) { c.Next() }
 	}
 	return func(c *gin.Context) {
-		c.Next()
-
 		fullPath := c.FullPath()
 		if fullPath == "" {
+			c.Next()
 			return
 		}
 		// Self-scrape and health exclusions are implicit: they are not in
 		// the allowlist, so they return "" and are skipped.
 		category := getAuditCategory(c.Request.Method, fullPath)
 		if category == "" {
+			c.Next()
 			return
 		}
 
-		// userId is deposited by OIDCAuthMiddleware as c.Set("userId", sub).
-		// For public-sensitive routes (e.g. GET /transfers/:id/download) no
-		// auth context exists, so we emit "anonymous" rather than an empty
-		// string — the field is always populated for downstream SIEM parsing.
-		userID := c.GetString("userId")
-		if userID == "" {
-			userID = "anonymous"
+		if auditOpenEmitRoutes[c.Request.Method+" "+fullPath] {
+			writer.Emit(buildAuditEvent(c, fullPath, category, "started"))
 		}
 
-		ip := c.ClientIP()
-		if ip == "" {
-			ip = "127.0.0.1"
-		}
-		ev := AuditEvent{
-			Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-			UserID:    userID,
-			SessionID: auditSessionID(c),
-			Action:    c.Request.Method + " " + fullPath,
-			Resource:  auditResource(c),
-			Result:    strconv.Itoa(c.Writer.Status()),
-			IP:        ip,
-			Category:  category,
-			Type:      "audit",
-		}
-		writer.Emit(ev)
+		c.Next()
+
+		writer.Emit(buildAuditEvent(c, fullPath, category, strconv.Itoa(c.Writer.Status())))
 	}
 }

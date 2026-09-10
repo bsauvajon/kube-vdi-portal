@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -30,6 +31,37 @@ func parseAllowedOrigins(raw string) map[string]bool {
 		}
 	}
 	return origins
+}
+
+// configureTrustedProxies sets Gin's trusted-proxy list from TRUSTED_PROXIES
+// (comma-separated IPs/CIDRs of the ingress/LB in front of the backend).
+// SNDS imputability requires the logged `ip` to be unforgeable: with Gin's
+// default (trust all) any client reaching the backend directly can spoof its
+// IP via X-Forwarded-For. Fail-safe default: when TRUSTED_PROXIES is unset,
+// trust NO proxy (ClientIP returns RemoteAddr — the connecting peer, never
+// spoofable, but the LB address when behind one). Deployments behind an LB
+// MUST set TRUSTED_PROXIES so the real client IP is logged. An invalid value
+// falls back to trust-none rather than trust-all.
+func configureTrustedProxies(r *gin.Engine) {
+	raw := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES"))
+	if raw == "" {
+		if err := r.SetTrustedProxies(nil); err != nil {
+			log.Printf("audit: failed to disable trusted proxies: %v", err)
+		}
+		return
+	}
+	var proxies []string
+	for _, p := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(p); s != "" {
+			proxies = append(proxies, s)
+		}
+	}
+	if err := r.SetTrustedProxies(proxies); err != nil {
+		log.Printf("audit: invalid TRUSTED_PROXIES %q: %v — trusting no proxy (spoof-safe, RemoteAddr)", raw, err)
+		if err2 := r.SetTrustedProxies(nil); err2 != nil {
+			log.Printf("audit: failed to disable trusted proxies: %v", err2)
+		}
+	}
 }
 
 // TokenVerifier holds the OIDC token verifier instance.
@@ -155,6 +187,9 @@ func SetupRouter() *gin.Engine {
 	// post-Next() block reads it - otherwise panicked requests would be
 	// counted as 200 (or not at all).
 	r := gin.New()
+	// SNDS imputability: the audited `ip` must not be spoofable via
+	// X-Forwarded-For — trust only the configured ingress/LB (or none).
+	configureTrustedProxies(r)
 	r.Use(metricsMiddleware())
 	r.Use(auditMiddleware(GetAuditWriter()))
 	// Redact the single-use /__vdi/auth token from the access log (CAP-14

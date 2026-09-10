@@ -87,8 +87,8 @@ Chaque ligne du journal est un objet JSON (JSON Lines, une ligne = un événemen
 | `sessionId` | `c.Param("id")` si présent et non-opérateur | Vide pour les routes opérateur `operator/transfer-cases` (clé composite). |
 | `action` | `METHOD + " " + c.FullPath()` | **Template** de route Gin, jamais le path brut — évite fuite d'IDs et cardinalité infinie (même règle que `metricsMiddleware`). |
 | `resource` | `c.Param("id")` / `:name` / `:namespace/:name` | Identifiant de la ressource cible, jamais query/body. |
-| `result` | `c.Writer.Status()` | Code HTTP en string (`"200"`, `"404"`, `"500"`). |
-| `ip` | `c.ClientIP()` | Respecte `X-Forwarded-For` / `X-Real-IP` (Gin `ForwardedByClientIP`). |
+| `result` | `c.Writer.Status()` | Code HTTP en string (`"200"`, `"404"`, `"500"`). Pour les routes streaming/hijackées (VNC, logs SSE, download), un **second événement d'ouverture** (`"started"`, émis avant traitement) précède l'événement de fermeture — voir §Sécurité. Pour un upgrade WebSocket, la fermeture porte le status Gin par défaut (`200`), pas `101`. |
+| `ip` | `c.ClientIP()` | IP du pair (`RemoteAddr`) par défaut ; `X-Forwarded-For` / `X-Real-IP` uniquement si le proxy est déclaré via `TRUSTED_PROXIES` (voir §Sécurité). |
 | `category` | Table `auditRouteCategory` | `A`|`B`|`C`|`D`. |
 | `type` | Constante | Toujours `"audit"` (distingué du futur `type: "export"`). |
 
@@ -114,6 +114,7 @@ Exemple route publique (anonyme) :
 |----------|--------|-------------|
 | `AUDIT_LOG_PATH` | *(stdout)* | Chemin fichier append-only pour le journal. Si vide, JSON Lines sur `stdout` (collecte K8s / SIEM). Fichier ouvert en `O_APPEND\|O_CREATE\|O_WRONLY 0640`. |
 | `AUDIT_BUFFER_SIZE` | `1024` | Taille du canal bufferisé. Un buffer plein déclenche un drop non-bloquant (log `audit: dropped event …`). |
+| `TRUSTED_PROXIES` | *(aucun — aucun proxy de confiance)* | IPs/CIDRs de l'ingress/LB frontal, séparés par virgules (ex. `10.0.0.4,10.0.0.5` ou `10.0.0.0/8`). Seuls ces pairs autorisent `X-Forwarded-For`/`X-Real-IP` pour le champ `ip`. **À renseigner en production derrière un LB**, sinon `ip` = adresse du LB. Valeur invalide → repli « aucun proxy » (fail-safe). |
 
 Exemples :
 
@@ -166,6 +167,26 @@ JSON Lines et un label dédié `stream: audit`.
 - **Aucune donnée sensible** dans les événements (cf. critères issue #21) :
   pas de `Authorization`, `Cookie`, `X-User-Id` brut, body ou query. Vérifié
   par test `TestAuditMiddleware_NoSensitiveDataLeak`.
+- **Imputabilité de l'IP (`ip`)** : par défaut Gin fait confiance à
+  `X-Forwarded-For` (mode « trust all »), ce qui permet à un client joignant
+  le backend hors LB de forger son IP. Le routeur appelle donc
+  `configureTrustedProxies` : sans `TRUSTED_PROXIES`, **aucun proxy n'est
+  approuvé** et `ip` = pair TCP (`RemoteAddr`, non forgeable) ; derrière un
+  ingress/LB, déclarer ses IPs/CIDRs via `TRUSTED_PROXIES` pour journaliser la
+  vraie IP cliente. Vérifié par
+  `TestAuditMiddleware_ClientIPSpoofSafeByDefault` et
+  `TestAuditMiddleware_TrustedProxiesHonoredWhenConfigured`.
+- **Routes hijackées/streaming (VNC WebSocket, logs SSE, download)** :
+  l'événement post-traitement n'est émis qu'à la **fermeture** de la connexion
+  — une session longue ou un pod tué en cours de session ne laisserait aucune
+  trace. Le middleware émet donc aussi un événement d'**ouverture**
+  (`result: "started"`) avant traitement pour ces routes
+  (`auditOpenEmitRoutes`). La paire ouverture/fermeture partage
+  `action`/`sessionId`/`resource`/`ip` (corrélation SIEM : `"started"` →
+  `"<status>"`). Limites assumées : l'ouverture précède le middleware OIDC,
+  donc `userId` peut y valoir `"anonymous"` (la fermeture porte le `userId`
+  résolu) ; pour un upgrade WebSocket la fermeture porte le status Gin par
+  défaut (`200`), pas `101`.
 - Utilisation systématique de `c.FullPath()` (template) — jamais `c.Request.URL.Path`.
   Les IDs apparaissent uniquement dans `resource`/`sessionId`, pas dans `action`.
 - `json.Marshal` échappe automatiquement les CRLF/injectés dans `userId`/`resource`
