@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"kube-vdi/backend/internal/agent/audit"
 )
 
 func TestRun_RecoversTokenSendsHeartbeatAndAppliesClipboardAndKasmConfig(t *testing.T) {
@@ -629,4 +631,174 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("condition not met within timeout")
+}
+
+// --- SNDS §7 phase 2 (#23): trace events piggyback ---
+
+func runHeartbeatWithEvents(t *testing.T, cfg Config, capture *[]heartbeatRequest) (tokenCalls, heartbeatCalls *atomic.Int32) {
+	t.Helper()
+	tokenCalls = &atomic.Int32{}
+	heartbeatCalls = &atomic.Int32{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			tokenCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			heartbeatCalls.Add(1)
+			var req heartbeatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			*capture = append(*capture, req)
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg.APIBase = srv.URL
+	cfg.Namespace = "vdi-ev"
+	cfg.Name = "sess"
+	cfg.Secret = "s3cr3t"
+	cfg.interval = 10 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return heartbeatCalls.Load() >= 2 })
+	cancel()
+	<-done
+	return tokenCalls, heartbeatCalls
+}
+
+func TestRun_SendsCollectedEvents(t *testing.T) {
+	var captured []heartbeatRequest
+	runHeartbeatWithEvents(t, Config{
+		EventsSource: func() []audit.InVmEvent {
+			return []audit.InVmEvent{{Type: audit.EventExec, Binary: "ls"}}
+		},
+	}, &captured)
+	found := false
+	for _, req := range captured {
+		for _, e := range req.Events {
+			if e.Type == audit.EventExec && e.Binary == "ls" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no heartbeat carried the exec event: %+v", captured)
+	}
+}
+
+func TestRun_NilSourceSendsNoEventsField(t *testing.T) {
+	var captured []heartbeatRequest
+	runHeartbeatWithEvents(t, Config{}, &captured)
+	if len(captured) == 0 {
+		t.Fatal("no heartbeat captured")
+	}
+	for _, req := range captured {
+		if len(req.Events) != 0 {
+			t.Fatalf("nil source produced events: %+v", req.Events)
+		}
+	}
+}
+
+func TestRun_PanickingSourceNeverBreaksTick(t *testing.T) {
+	var captured []heartbeatRequest
+	_, hb := runHeartbeatWithEvents(t, Config{
+		EventsSource: func() []audit.InVmEvent { panic("collector boom") },
+	}, &captured)
+	if hb.Load() < 2 {
+		t.Fatalf("heartbeats stopped after source panic: %d", hb.Load())
+	}
+}
+
+func TestCollectEvents_CapsAtMax(t *testing.T) {
+	var big []audit.InVmEvent
+	for i := 0; i < audit.MaxEventsPerHeartbeat+50; i++ {
+		big = append(big, audit.InVmEvent{Type: audit.EventExec})
+	}
+	if got := collectEvents(func() []audit.InVmEvent { return big }); len(got) != audit.MaxEventsPerHeartbeat {
+		t.Fatalf("len = %d, want %d", len(got), audit.MaxEventsPerHeartbeat)
+	}
+	if got := collectEvents(nil); len(got) != 0 {
+		t.Fatalf("nil source = %d events, want 0", len(got))
+	}
+}
+
+// End-to-end canal test (§3.4): a pre-filled audit.Buffer drains through
+// the heartbeat leg to a backend-like server, exactly once.
+func TestHeartbeatCarriesBufferedAuditEvents(t *testing.T) {
+	var mu sync.Mutex
+	var received [][]audit.InVmEvent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			var req heartbeatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			received = append(received, req.Events)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(heartbeatResponse{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var buf audit.Buffer
+	buf.Add(audit.InVmEvent{Type: audit.EventClipboard, Direction: "out", Bytes: 7})
+	buf.Add(audit.InVmEvent{Type: audit.EventExec, Binary: "ls"})
+
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-ev",
+		Name:      "sess",
+		Secret:    "s3cr3t",
+		EventsSource: func() []audit.InVmEvent {
+			return buf.Drain()
+		},
+		interval: 10 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(received) >= 3
+	})
+	cancel()
+	<-done
+
+	total := 0
+	for _, batch := range received {
+		total += len(batch)
+	}
+	if total != 2 {
+		t.Fatalf("server received %d events total, want exactly 2 (drained once): %+v", total, received)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("buffer not drained, len=%d", buf.Len())
+	}
 }

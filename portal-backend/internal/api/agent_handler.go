@@ -383,20 +383,45 @@ func HandleAgentHeartbeat(c *gin.Context) {
 	}
 
 	// The agent reports the hash of the policy it last successfully applied
-	// in an optional request body (Story 7.5 AC3). Older agents send no body
+	// in an optional request body (Story 7.5 AC3), plus best-effort in-VM
+	// trace events (SNDS §7 phase 2, issue #23). Older agents send no body
 	// at all, and a malformed or unknown-field body must never fail the
 	// heartbeat - an agent that cannot heartbeat loses its token and falls
-	// into recovery - so decode errors are silently ignored here.
+	// into recovery - so decode errors are silently ignored here. The 64KiB
+	// cap bounds memory/CPU per heartbeat, NOT a full batch: 100 forged
+	// events with 512-char text fields exceed it (~360KiB worst case), so an
+	// over-long body fails json.Unmarshal and the whole body — including
+	// appliedPolicyHash — is ignored. Guest agents must keep batches within
+	// the documented limits (see docs/audit-in-vm.md); the cap only
+	// guarantees the backend never buffers unbounded input.
 	var reportedPolicy struct {
-		AppliedPolicyHash string `json:"appliedPolicyHash"`
+		AppliedPolicyHash string          `json:"appliedPolicyHash"`
+		Events            json.RawMessage `json:"events"`
 	}
 	if c.Request.Body != nil {
-		if raw, readErr := io.ReadAll(io.LimitReader(c.Request.Body, 4096)); readErr == nil && len(raw) > 0 {
+		if raw, readErr := io.ReadAll(io.LimitReader(c.Request.Body, 65536)); readErr == nil && len(raw) > 0 {
 			_ = json.Unmarshal(raw, &reportedPolicy)
 		}
 	}
 	if reportedPolicy.AppliedPolicyHash != "" {
 		recordAppliedPolicyHash(ctx, namespace, name, reportedPolicy.AppliedPolicyHash)
+	}
+
+	// In-VM traces are untrusted guest input: validate strictly, log what
+	// survives, and never let them affect the heartbeat outcome.
+	// resolveAgentUserID costs a VdiSession GET per heartbeat, so it is only
+	// resolved when the agent actually sent candidate events — the empty
+	// heartbeat (the quasi-systematic case: clipboard/exec are sporadic)
+	// skips both lookup and validation with identical observable behavior
+	// (ValidateInVmEvents on empty input returns no events, no drops).
+	if hasCandidateInVmEvents(reportedPolicy.Events) {
+		valid, dropped := ValidateInVmEvents(reportedPolicy.Events, namespace, name, resolveAgentUserID(ctx, namespace, name), time.Now())
+		if dropped > 0 {
+			slog.Warn("in_vm_event: dropped invalid guest events", "namespace", namespace, "name", name, "dropped", dropped)
+		}
+		for _, v := range valid {
+			logInVmEvent(v)
+		}
 	}
 
 	kasmConfig, err := resolveKasmConfig(ctx, namespace, name)

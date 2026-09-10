@@ -738,6 +738,7 @@ func UploadFile(c *gin.Context) {
 			slog.Error("failed to patch rejected transfer case", "name", quarantineName, "error", err)
 		}
 		slog.Warn("malware detected on upload", "user", userId, "signature", verdict.Signature)
+		auditTransfer(userId, namespace, transferActionUpload, quarantineName, fileName, 0, transferResultRejected, "", "malware:"+verdict.Signature)
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": gin.H{"code": "MALWARE_DETECTED", "message": "Fichier bloqué : une menace a été détectée par l'analyse antivirus."}})
 		return
 	}
@@ -774,6 +775,7 @@ func UploadFile(c *gin.Context) {
 		if err := patchTransferCasePendingReview(ctx, namespace, quarantineName, size, reviewReason); err != nil {
 			slog.Error("failed to patch pending-review transfer case", "name", quarantineName, "error", err)
 		}
+		auditTransfer(userId, namespace, transferActionUpload, quarantineName, fileName, size, transferResultPending, "", reviewReason)
 		c.JSON(http.StatusAccepted, gin.H{"data": gin.H{
 			"name": fileName, "sizeBytes": size, "status": "ATTENTE VALIDATION",
 			"reviewReason": reviewReason, "transferCaseId": quarantineName,
@@ -795,6 +797,7 @@ func UploadFile(c *gin.Context) {
 	if err := patchTransferCaseApproved(ctx, namespace, quarantineName, size); err != nil {
 		slog.Error("failed to patch approved transfer case", "name", quarantineName, "error", err)
 	}
+	auditTransfer(userId, namespace, transferActionUpload, quarantineName, fileName, size, transferResultApproved, "", "")
 	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
 		"name": fileName, "sizeBytes": size, "status": "APPROUVÉ", "transferCaseId": quarantineName,
 	}})
@@ -1039,6 +1042,7 @@ func StreamTransferDownload(c *gin.Context) {
 	if streamErr = ExecInPodStdin(ctx, namespace, fileExplorerPodName, fileExplorerContainer,
 		[]string{"cat", quarantinePath}, nil, cw); streamErr != nil {
 		slog.Error("failed to stream quarantined file to client", "error", streamErr)
+		auditTransfer(userId, namespace, transferActionDownload, id, fileName, size, transferResultError, "", "stream_failed")
 		if rejectErr := rejectTransferCaseWithError(ctx, namespace, id, "Échec du téléchargement en cours de streaming."); rejectErr != nil {
 			slog.Error("failed to patch failed-stream transfer case", "name", id, "error", rejectErr)
 		}
@@ -1046,6 +1050,7 @@ func StreamTransferDownload(c *gin.Context) {
 		if err := patchTransferCaseApproved(ctx, namespace, id, size); err != nil {
 			slog.Error("failed to patch approved transfer case", "name", id, "error", err)
 		}
+		auditTransfer(userId, namespace, transferActionDownload, id, fileName, size, transferResultStreamed, "", "")
 	}
 	removePodFile(namespace, quarantinePath)
 }
@@ -1095,6 +1100,7 @@ func uploadFileMock(c *gin.Context, userId, subPath, quarantineName string) {
 		os.Remove(quarantinePath)
 		rejectTransferCaseMock(namespace, quarantineName, verdict)
 		slog.Warn("malware detected on upload", "user", userId, "signature", verdict.Signature)
+		auditTransfer(userId, namespace, transferActionUpload, quarantineName, fileName, 0, transferResultRejected, "", "malware:"+verdict.Signature)
 		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": gin.H{"code": "MALWARE_DETECTED", "message": "Fichier bloqué : une menace a été détectée par l'analyse antivirus."}})
 		return
 	}
@@ -1117,6 +1123,7 @@ func uploadFileMock(c *gin.Context, userId, subPath, quarantineName string) {
 	}
 	if reviewReason := reviewReasonFor(fileName, size, maxSizeBytes, patterns); reviewReason != "" {
 		patchTransferCasePendingReviewMock(namespace, quarantineName, size, reviewReason)
+		auditTransfer(userId, namespace, transferActionUpload, quarantineName, fileName, size, transferResultPending, "", reviewReason)
 		c.JSON(http.StatusAccepted, gin.H{"data": gin.H{
 			"name": fileName, "sizeBytes": size, "status": "ATTENTE VALIDATION",
 			"reviewReason": reviewReason, "transferCaseId": quarantineName,
@@ -1139,6 +1146,7 @@ func uploadFileMock(c *gin.Context, userId, subPath, quarantineName string) {
 	}
 
 	patchTransferCaseApprovedMock(namespace, quarantineName, size)
+	auditTransfer(userId, namespace, transferActionUpload, quarantineName, fileName, size, transferResultApproved, "", "")
 	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
 		"name": filepath.Base(destinationPath), "sizeBytes": size, "status": "APPROUVÉ", "transferCaseId": quarantineName,
 	}})
@@ -1303,6 +1311,7 @@ func streamTransferDownloadMock(c *gin.Context, userId, id string) {
 	}()
 	if copyErr != nil {
 		slog.Error("failed to stream quarantined file to client", "error", copyErr)
+		auditTransfer(userId, namespace, transferActionDownload, id, fileName, size, transferResultError, "", "stream_failed")
 		rejectTransferCaseMockWithError(namespace, id, "Échec du téléchargement en cours de streaming.")
 		result := "partial"
 		if volume == 0 {
@@ -1316,6 +1325,7 @@ func streamTransferDownloadMock(c *gin.Context, userId, id string) {
 			result = "partial"
 		}
 		emitExport(c, userId, fmt.Sprintf("transfers/%s/download", id), volume, hashHex(h), result, "")
+		auditTransfer(userId, namespace, transferActionDownload, id, fileName, size, transferResultStreamed, "", "")
 	}
 	_ = quarantined.Close()
 	os.Remove(quarantinePath)

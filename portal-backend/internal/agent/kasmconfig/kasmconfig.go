@@ -232,6 +232,7 @@ func renderKasmVncYAML(cfg Config) ([]byte, error) {
 	content, err := os.ReadFile(systemKasmVncYAML)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			block = ensureDLPLogging(block)
 			return []byte(strings.Join(block, "\n") + "\n"), nil
 		}
 		return nil, err
@@ -242,7 +243,55 @@ func renderKasmVncYAML(cfg Config) ([]byte, error) {
 		lines = append(lines, "")
 	}
 	lines = append(lines, block...)
-	return []byte(strings.Join(lines, "\n")), nil
+	return []byte(strings.Join(ensureDLPLogging(lines), "\n")), nil
+}
+
+// ensureDLPLogging enforces data_loss_prevention.logging.level "info"
+// (SNDS §7 phase 2, D1): "info" logs DLP action metadata (clipboard
+// direction + size), while "verbose" would log clipboard content and
+// keystrokes and must never be enabled (it would breach the metadata-only
+// guarantee and need a DPO ruling). Merging into an existing
+// data_loss_prevention section avoids duplicate top-level YAML keys, which
+// kasmvncserver's config parser rejects.
+func ensureDLPLogging(lines []string) []string {
+	const dlpKey = "data_loss_prevention:"
+	section := -1
+	for i, l := range lines {
+		if l == dlpKey {
+			section = i
+			break
+		}
+	}
+	if section < 0 {
+		return append(lines, dlpKey, "  logging:", `    level: "info"`)
+	}
+	end := len(lines)
+	for i := section + 1; i < len(lines); i++ {
+		if lines[i] != "" && !strings.HasPrefix(lines[i], " ") && !strings.HasPrefix(lines[i], "#") {
+			end = i
+			break
+		}
+	}
+	// First pass: a logging: subsection already exists — enforce the level.
+	for i := section + 1; i < end; i++ {
+		if lines[i] != "  logging:" {
+			continue
+		}
+		for j := i + 1; j < end; j++ {
+			if strings.HasPrefix(lines[j], "    level:") {
+				lines[j] = `    level: "info"`
+				return lines
+			}
+			if strings.HasPrefix(lines[j], "  ") && !strings.HasPrefix(lines[j], "   ") {
+				break
+			}
+		}
+		lines = append(lines[:i+1], append([]string{`    level: "info"`}, lines[i+1:]...)...)
+		return lines
+	}
+	// Second pass: no logging: subsection — insert one right after the
+	// section header to keep the section tidy.
+	return append(lines[:section+1], append([]string{"  logging:", `    level: "info"`}, lines[section+1:]...)...)
 }
 
 // parseResolution parses the heartbeat's "WIDTHxHEIGHT" resolution string
