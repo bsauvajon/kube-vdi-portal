@@ -59,3 +59,13 @@ data:
   PORT_PROXY_ALLOWED_PORTS: "3000,8000,8080,8888"
   PORT_PROXY_SESSION_TTL: "8h"
   PORT_PROXY_IDLE_TTL: "30m"
+  # Journalisation SNDS §7 — socle #24. Par défaut stdout (12-factor, collecte
+  # K8s → SIEM). Si AUDIT_*_PATH pointe un fichier, monter un volume emptyDir
+  # et configurer Fluent Bit (deploy/production/fluentbit-config.yaml) avec
+  # un parser JSON Lines et RewriteTag audit/export → index séparés.
+  # Voir docs/audit.md pour le schéma, la rétention 6 mois et le runbook.
+  # Alias AUDIT_EXPORT_TARGET accepté côté code (#22) pour AUDIT_EXPORT_PATH.
+  AUDIT_LOG_PATH: ""
+  AUDIT_BUFFER_SIZE: "1024"
+  AUDIT_EXPORT_PATH: ""
+  AUDIT_EXPORT_BUFFER_SIZE: "1024"
