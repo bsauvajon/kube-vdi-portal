@@ -192,6 +192,10 @@ type SessionStatus struct {
 	// StopReason records why the session was last stopped automatically (e.g.
 	// "inactivity"). Set only by the sweeper; absent for a manual stop.
 	StopReason string `json:"stopReason,omitempty"`
+	// DesktopStack identifie la pile de bureau invité de la session
+	// ("kasmvnc" ou "selkies") ; le proxy et l'API l'utilisent pour choisir
+	// le protocole de console (Task 8/9).
+	DesktopStack string `json:"desktopStack,omitempty"`
 }
 
 type VdiSession struct {

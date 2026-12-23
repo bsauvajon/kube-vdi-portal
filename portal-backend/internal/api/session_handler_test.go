@@ -1063,3 +1063,113 @@ func TestGetVdiSessionStatus_LiveReportsVMI(t *testing.T) {
 		t.Errorf("Expected VMI phase 'Running', got '%v'", vmi["phase"])
 	}
 }
+
+func TestCreateVdiSession_MockDesktopStackSelkiesHidesMasterToken(t *testing.T) {
+	ClearMockStore()
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+	r := SetupRouter()
+
+	reqBody := map[string]string{
+		"name":         "selkies-mock-session",
+		"profileName":  "golang-dev-standard",
+		"resourceTier": "Standard",
+	}
+	bodyBytes, _ := json.Marshal(reqBody)
+	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions", bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "alex")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	key := HashUserNamespace("alex") + "/selkies-mock-session"
+	store.mu.RLock()
+	tok, _ := store.sessions[key]["selkiesMasterToken"].(string)
+	store.mu.RUnlock()
+	if tok == "" {
+		t.Fatalf("Expected mock session to store a selkiesMasterToken for the heartbeat mock path")
+	}
+
+	// GET /vdi-sessions must expose desktopStack but never the master token.
+	getReq, _ := http.NewRequest("GET", "/api/v1/vdi-sessions", nil)
+	getReq.Header.Set("X-User-Id", "alex")
+	getW := httptest.NewRecorder()
+	r.ServeHTTP(getW, getReq)
+	if getW.Code != http.StatusOK {
+		t.Fatalf("GetVdiSessions failed: %d: %s", getW.Code, getW.Body.String())
+	}
+	var listResp map[string]interface{}
+	_ = json.Unmarshal(getW.Body.Bytes(), &listResp)
+	dataList, _ := listResp["data"].([]interface{})
+	if len(dataList) != 1 {
+		t.Fatalf("Expected 1 session, got %d", len(dataList))
+	}
+	sess := dataList[0].(map[string]interface{})
+	if sess["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", sess["desktopStack"])
+	}
+	if _, leaked := sess["selkiesMasterToken"]; leaked {
+		t.Errorf("selkiesMasterToken must never appear in GetVdiSessions response")
+	}
+
+	// GET /vdi-sessions/:id/status must also never leak the master token.
+	statusReq, _ := http.NewRequest("GET", "/api/v1/vdi-sessions/selkies-mock-session/status", nil)
+	statusReq.Header.Set("X-User-Id", "alex")
+	statusW := httptest.NewRecorder()
+	r.ServeHTTP(statusW, statusReq)
+	if statusW.Code != http.StatusOK {
+		t.Fatalf("GetVdiSessionStatus failed: %d: %s", statusW.Code, statusW.Body.String())
+	}
+	var statusResp map[string]interface{}
+	_ = json.Unmarshal(statusW.Body.Bytes(), &statusResp)
+	statusData := statusResp["data"].(map[string]interface{})
+	statusSess := statusData["session"].(map[string]interface{})
+	if statusSess["desktopStack"] != "selkies" {
+		t.Errorf("status session desktopStack = %v, want selkies", statusSess["desktopStack"])
+	}
+	if _, leaked := statusSess["selkiesMasterToken"]; leaked {
+		t.Errorf("selkiesMasterToken must never appear in GetVdiSessionStatus response")
+	}
+}
+
+func TestCreateVdiSession_MockDesktopStackDefaultsKasmVnc(t *testing.T) {
+	ClearMockStore()
+	t.Setenv("VDI_DESKTOP_STACK", "")
+	r := SetupRouter()
+
+	reqBody := map[string]string{
+		"name":         "kasmvnc-mock-session",
+		"profileName":  "golang-dev-standard",
+		"resourceTier": "Standard",
+	}
+	bodyBytes, _ := json.Marshal(reqBody)
+	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions", bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "alex")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	key := HashUserNamespace("alex") + "/kasmvnc-mock-session"
+	store.mu.RLock()
+	sess, ok := store.sessions[key]
+	_, hasToken := sess["selkiesMasterToken"]
+	var stack interface{}
+	if ok {
+		stack = sess["desktopStack"]
+	}
+	store.mu.RUnlock()
+	if !ok {
+		t.Fatalf("Expected mock session to exist")
+	}
+	if stack != "kasmvnc" {
+		t.Errorf("desktopStack = %v, want kasmvnc", stack)
+	}
+	if hasToken {
+		t.Errorf("Expected no selkiesMasterToken on kasmvnc mock session")
+	}
+}

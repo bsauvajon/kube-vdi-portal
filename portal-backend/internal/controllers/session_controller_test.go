@@ -1090,6 +1090,124 @@ func TestReconcileSession_CloudInitNoLongerCarriesKasmVncConfig(t *testing.T) {
 	}
 }
 
+func TestReconcileSession_SelkiesMasterSecretAndDesktopStack(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+	scheme := runtime.NewScheme()
+
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	profile := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
+			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+		},
+	}
+
+	client := newTestFakeClient(scheme, sess, profile)
+	controller := NewSessionController(client, t.TempDir(), "192.168.122.24")
+	ctx := context.Background()
+
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession failed: %v", err)
+	}
+
+	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
+	}
+	userData := cloudInitUserDataFromVmi(t, client, vmi)
+
+	if !strings.Contains(userData, `VDI_DESKTOP_STACK="selkies"`) {
+		t.Errorf("Expected cloud-init userData to contain VDI_DESKTOP_STACK=\"selkies\", got:\n%s", userData)
+	}
+
+	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	master, err := client.Resource(secretGVR).Namespace("vdi-brice").Get(ctx, "session-test"+SelkiesMasterSecretSuffix, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Expected Selkies master Secret to be created: %v", err)
+	}
+	if labelType := master.GetLabels()["vdi.corp.internal/secret-type"]; labelType != "selkies-master" {
+		t.Errorf("Expected Selkies master Secret label 'selkies-master', got %q", labelType)
+	}
+	if labelType := master.GetLabels()["vdi.corp.internal/secret-type"]; labelType == "user-secret" {
+		t.Errorf("Selkies master Secret must never be labelled as a user secret")
+	}
+	ownerRefs := master.GetOwnerReferences()
+	if len(ownerRefs) != 1 || ownerRefs[0].Name != "session-test" || ownerRefs[0].Kind != "VdiSession" {
+		t.Errorf("Expected Selkies master Secret to be owned by the VdiSession, got %v", ownerRefs)
+	}
+	masterVal := SecretValue(*master)
+	if masterVal == "" {
+		t.Fatalf("Expected Selkies master Secret to carry a non-empty value")
+	}
+
+	// The master token must never leak into cloud-init/userData.
+	if strings.Contains(userData, masterVal) {
+		t.Errorf("Selkies master token must not appear in cloud-init userData")
+	}
+
+	updatedSess, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get updated session: %v", err)
+	}
+	stack, found, _ := unstructured.NestedString(updatedSess.Object, "status", "desktopStack")
+	if !found || stack != "selkies" {
+		t.Errorf("Expected status.desktopStack to be 'selkies', got %q (found=%v)", stack, found)
+	}
+	if _, found, _ := unstructured.NestedString(updatedSess.Object, "status", "selkiesMasterToken"); found {
+		t.Errorf("Selkies master token must never be stored in VdiSession.status")
+	}
+}
+
+func TestReconcileSession_KasmVncHasNoSelkiesMasterSecret(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "")
+	scheme := runtime.NewScheme()
+
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	profile := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
+			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+		},
+	}
+
+	client := newTestFakeClient(scheme, sess, profile)
+	controller := NewSessionController(client, t.TempDir(), "192.168.122.24")
+	ctx := context.Background()
+
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession failed: %v", err)
+	}
+
+	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
+	}
+	userData := cloudInitUserDataFromVmi(t, client, vmi)
+
+	if !strings.Contains(userData, `VDI_DESKTOP_STACK="kasmvnc"`) {
+		t.Errorf("Expected cloud-init userData to contain VDI_DESKTOP_STACK=\"kasmvnc\", got:\n%s", userData)
+	}
+
+	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
+	_, err = client.Resource(secretGVR).Namespace("vdi-brice").Get(ctx, "session-test"+SelkiesMasterSecretSuffix, metav1.GetOptions{})
+	if err == nil || !apierrors.IsNotFound(err) {
+		t.Errorf("Expected no Selkies master Secret on kasmvnc stack, got err=%v", err)
+	}
+
+	updatedSess, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get updated session: %v", err)
+	}
+	stack, found, _ := unstructured.NestedString(updatedSess.Object, "status", "desktopStack")
+	if !found || stack != "kasmvnc" {
+		t.Errorf("Expected status.desktopStack to be 'kasmvnc', got %q (found=%v)", stack, found)
+	}
+}
+
 // cloudInitUserDataFromVmi resolves the userData behind a VMI's cloudinitdisk
 // volume. The VMI only carries a userDataSecretRef (KubeVirt rejects inline
 // userData over 2048 bytes), so the referenced Secret is fetched from the same

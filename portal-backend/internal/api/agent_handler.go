@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"kube-vdi/backend/internal/controllers"
+	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/gvr"
@@ -31,6 +32,11 @@ import (
 // SessionController.ensureAgentCredentialSecret is the source of truth for
 // the actual Secret object, this constant just has to agree on its name).
 const agentCredentialSecretSuffix = controllers.AgentCredentialSecretSuffix
+
+// selkiesMasterSecretSuffix mirrors controllers.SelkiesMasterSecretSuffix
+// (same rationale as agentCredentialSecretSuffix above): the controller owns
+// the Secret object shape, this constant only has to agree on its name.
+const selkiesMasterSecretSuffix = controllers.SelkiesMasterSecretSuffix
 
 // agentTokenTTL is the lifetime of tokens minted by both the heartbeat
 // endpoint's rotation and the recovery endpoint, chosen to comfortably cover
@@ -66,6 +72,41 @@ func resolveAgentSecret(ctx context.Context, namespace, name string) (string, er
 }
 
 var errAgentSecretNotFound = &agentError{"agent credential secret not found"}
+
+// resolveSelkiesMasterToken lit le secret maître de la session (live : Secret
+// <name>-selkies-master ; mock : store.sessions[key]["selkiesMasterToken"]).
+// Headless batch VMIs have no VdiSession master secret and get an empty
+// token without error, mirroring resolveKasmConfig's batch fallback.
+func resolveSelkiesMasterToken(ctx context.Context, namespace, name string) (string, error) {
+	if DynamicClient != nil {
+		secret, err := DynamicClient.Resource(agentSecretGVR).Namespace(namespace).Get(ctx, name+selkiesMasterSecretSuffix, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				if isBatchJob(ctx, namespace, name) {
+					return "", nil
+				}
+				return "", errAgentSecretNotFound
+			}
+			return "", err
+		}
+		return controllers.SecretValue(*secret), nil
+	}
+
+	store.mu.RLock()
+	sess, ok := store.sessions[namespace+"/"+name]
+	var token string
+	if ok {
+		token, _ = sess["selkiesMasterToken"].(string)
+	}
+	store.mu.RUnlock()
+	if !ok {
+		if isBatchJob(ctx, namespace, name) {
+			return "", nil
+		}
+		return "", errAgentSecretNotFound
+	}
+	return token, nil
+}
 
 // defaultKasmResolution is the only resolution VdiSession currently supports
 // (session_controller.go's ReconcileSession hardcodes the same value before
@@ -435,6 +476,23 @@ func HandleAgentHeartbeat(c *gin.Context) {
 		return
 	}
 
+	// The Selkies master token is delivered only over this agent-authenticated
+	// heartbeat channel; never log it, never expose it in status or any
+	// frontend-facing response. Empty for kasmvnc and batch jobs.
+	selkiesMasterToken := ""
+	if desktop.Current() == desktop.StackSelkies {
+		selkiesMasterToken, err = resolveSelkiesMasterToken(ctx, namespace, name)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "INTERNAL_ERROR",
+					"message": "Failed to resolve Selkies master token.",
+				},
+			})
+			return
+		}
+	}
+
 	rotated, err := security.IssueAgentToken(namespace, name, secret, agentTokenTTL)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -469,13 +527,15 @@ func HandleAgentHeartbeat(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
-			"clipboardEnabled": clipboardEnabled,
-			"posixUid":         kasmConfig.PosixUID,
-			"posixGid":         kasmConfig.PosixGID,
-			"vncPassword":      kasmConfig.VncPassword,
-			"resolution":       kasmConfig.Resolution,
-			"policyHash":       policyHash,
-			"gitAccess":        gitAccess,
+			"clipboardEnabled":   clipboardEnabled,
+			"posixUid":           kasmConfig.PosixUID,
+			"posixGid":           kasmConfig.PosixGID,
+			"vncPassword":        kasmConfig.VncPassword,
+			"resolution":         kasmConfig.Resolution,
+			"policyHash":         policyHash,
+			"gitAccess":          gitAccess,
+			"desktopStack":       desktop.Current(),
+			"selkiesMasterToken": selkiesMasterToken,
 		},
 	})
 }

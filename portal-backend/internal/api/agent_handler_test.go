@@ -49,6 +49,24 @@ func agentSecretObject(namespace, sessionName, value string) *unstructured.Unstr
 	}
 }
 
+func agentSelkiesMasterSecretObject(namespace, sessionName, value string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      sessionName + selkiesMasterSecretSuffix,
+				"namespace": namespace,
+				"labels": map[string]interface{}{
+					"vdi.corp.internal/secret-type": "selkies-master",
+				},
+			},
+			"stringData": map[string]interface{}{"value": value},
+			"type":       "Opaque",
+		},
+	}
+}
+
 func agentSessionObject(namespace, name, profileName string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -1519,5 +1537,179 @@ func TestHandleAgentHeartbeat_HostileEventsStill200(t *testing.T) {
 	w = heartbeatWithBody(t, r, token, `{"events":[{"type":"exec","binary":"ls","userId":"victim"}]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- HandleAgentHeartbeat: Selkies master token delivery (Task 7) ---
+
+func TestHandleAgentHeartbeat_LiveMode_SelkiesDeliversMasterTokenAndStack(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	session := agentSessionObject(namespace, sessionName, "cuda-profile")
+	_ = unstructured.SetNestedField(session.Object, "live-vnc-token", "status", "vncToken")
+
+	_, restore := newAgentFakeClient(
+		session,
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", data["desktopStack"])
+	}
+	if data["selkiesMasterToken"] != "live-selkies-master" {
+		t.Errorf("selkiesMasterToken = %v, want live-selkies-master", data["selkiesMasterToken"])
+	}
+	if data["vncPassword"] != "live-vnc-token" {
+		t.Errorf("vncPassword = %v, want live-vnc-token (unchanged)", data["vncPassword"])
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_SelkiesDeliversMasterTokenAndStack(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName":        "golang-dev-standard",
+		"vncToken":           "mock-vnc-token-12345",
+		"desktopStack":       "selkies",
+		"selkiesMasterToken": "mock-selkies-master-test",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", data["desktopStack"])
+	}
+	if data["selkiesMasterToken"] != "mock-selkies-master-test" {
+		t.Errorf("selkiesMasterToken = %v, want mock-selkies-master-test", data["selkiesMasterToken"])
+	}
+	if data["vncPassword"] != "mock-vnc-token-12345" {
+		t.Errorf("vncPassword = %v, want mock-vnc-token-12345", data["vncPassword"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_KasmVncEmptySelkiesToken(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "")
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	session := agentSessionObject(namespace, sessionName, "cuda-profile")
+	_ = unstructured.SetNestedField(session.Object, "live-vnc-token", "status", "vncToken")
+
+	_, restore := newAgentFakeClient(
+		session,
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "kasmvnc" {
+		t.Errorf("desktopStack = %v, want kasmvnc", data["desktopStack"])
+	}
+	val, exists := data["selkiesMasterToken"]
+	if !exists {
+		t.Errorf("expected selkiesMasterToken key to be present even on kasmvnc")
+	}
+	if val != "" {
+		t.Errorf("selkiesMasterToken = %v, want empty string on kasmvnc", val)
+	}
+	if data["vncPassword"] != "live-vnc-token" {
+		t.Errorf("vncPassword = %v, want live-vnc-token (unchanged)", data["vncPassword"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_BatchJobSelkiesEmptyToken(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+	namespace := "vdi-live123"
+	jobName := "train-job"
+
+	_, restore := newAgentFakeClient(
+		agentBatchJobObject(namespace, jobName),
+		agentSecretObject(namespace, jobName, "batch-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, jobName, "batch-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for a headless batch VMI on selkies stack, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", data["desktopStack"])
+	}
+	if val, exists := data["selkiesMasterToken"]; !exists || val != "" {
+		t.Errorf("selkiesMasterToken = %v (exists=%v), want present empty string for batch", val, exists)
 	}
 }

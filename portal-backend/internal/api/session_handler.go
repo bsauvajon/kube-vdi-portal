@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 
+	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
@@ -73,7 +75,7 @@ func generateMockAgentSecret() string {
 	return hex.EncodeToString(b)
 }
 
-// Helper to deep copy map structures to prevent concurrent read/write map panics
+// copyMap copies nested maps so callers can safely mutate a session snapshot.
 func copyMap(src map[string]interface{}) map[string]interface{} {
 	if src == nil {
 		return nil
@@ -86,6 +88,16 @@ func copyMap(src map[string]interface{}) map[string]interface{} {
 			dst[k] = v
 		}
 	}
+	return dst
+}
+
+// copyMockSessionForResponse snapshots a mock session for frontend responses.
+// selkiesMasterToken is stored on the mock session map for the heartbeat mock
+// path only and must never reach any frontend-facing response (same rule as
+// status.desktopStack never carrying the token in live mode).
+func copyMockSessionForResponse(src map[string]interface{}) map[string]interface{} {
+	dst := copyMap(src)
+	delete(dst, "selkiesMasterToken")
 	return dst
 }
 
@@ -463,13 +475,14 @@ func CreateVdiSession(c *gin.Context) {
 		gpu := tierRes.GPU
 
 		store.mu.Lock()
-		store.sessions[namespace+"/"+req.Name] = map[string]interface{}{
+		mockSession := map[string]interface{}{
 			"id":           req.Name,
 			"user":         userId,
 			"username":     username,
 			"displayName":  req.Name,
 			"profileName":  req.ProfileName,
 			"resourceTier": canonicalTier,
+			"desktopStack": desktop.Current(),
 			"resources": map[string]interface{}{
 				"cpu": cpu,
 				"ram": ram,
@@ -477,6 +490,10 @@ func CreateVdiSession(c *gin.Context) {
 			},
 			"status": v1alpha1.VdiSessionStatusPending,
 		}
+		if desktop.Current() == desktop.StackSelkies {
+			mockSession["selkiesMasterToken"] = "mock-selkies-master-" + uuid.NewString()
+		}
+		store.sessions[namespace+"/"+req.Name] = mockSession
 		store.agentSecrets[namespace+"/"+req.Name] = generateMockAgentSecret()
 		store.mu.Unlock()
 
@@ -586,7 +603,7 @@ func GetVdiSessions(c *gin.Context) {
 		for _, sess := range store.sessions {
 			// Align response: only return sessions belonging to the requesting user
 			if sessUser, ok := sess["user"].(string); ok && sessUser == userId {
-				sessions = append(sessions, copyMap(sess))
+				sessions = append(sessions, copyMockSessionForResponse(sess))
 			}
 		}
 		store.mu.RUnlock()
@@ -1218,7 +1235,7 @@ func GetVdiSessionStatus(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"code": "NOT_FOUND", "message": "Session introuvable."}})
 			return
 		}
-		result["session"] = sess
+		result["session"] = copyMockSessionForResponse(sess)
 		result["events"] = []gin.H{}
 		result["note"] = "Mode mock — aucune VM réelle en cours d'exécution."
 	}

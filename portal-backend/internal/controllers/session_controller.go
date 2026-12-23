@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	sigyaml "sigs.k8s.io/yaml"
 
+	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
@@ -434,6 +435,15 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		BlockOwnerDeletion: func(b bool) *bool { return &b }(true),
 	}
 
+	// Selkies POC: per-session master token, stored in its own Secret (never
+	// status / cloud-init) and delivered to the guest only via the
+	// agent-authenticated heartbeat. Created only for the selkies stack.
+	if desktop.Current() == desktop.StackSelkies {
+		if _, err := c.ensureSelkiesMasterSecret(ctx, namespace, name, ownerRef); err != nil {
+			return fmt.Errorf("failed to ensure selkies master secret: %w", err)
+		}
+	}
+
 	// Collect user secrets to deliver via cloud-init (env-style -> /etc/vdi-env,
 	// file-style -> their own write_files entry) per the existing
 	// vdi.corp.internal/secret-key-type annotation convention.
@@ -479,6 +489,9 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	}
 	envLines = append(envLines,
 		fmt.Sprintf("AGENT_SECRET=%q", agentSecretValue),
+		// Guest desktop stack selection ("kasmvnc" or "selkies"), always
+		// projected so the agent on the guest agrees with the backend.
+		fmt.Sprintf("VDI_DESKTOP_STACK=%q", desktop.Current()),
 		// The same token status.vncToken carries and the backend's VNC
 		// reverse-proxy always sends as Basic Auth. Bootstrapping
 		// kube-vdi-agent's KasmVNC password with this (instead of
@@ -646,6 +659,12 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		return fmt.Errorf("failed to set VdiSession status: %w", err)
 	}
 
+	// Persist the guest desktop stack alongside status (kept across stops,
+	// mirroring vncToken). Never carries the master token itself.
+	if err = unstructured.SetNestedField(session.Object, desktop.Current(), "status", "desktopStack"); err != nil {
+		return fmt.Errorf("failed to set desktopStack in VdiSession status: %w", err)
+	}
+
 	if err = unstructured.SetNestedField(session.Object, fallbackActive, "status", "imagePullFallbackActive"); err != nil {
 		return fmt.Errorf("failed to set imagePullFallbackActive in VdiSession status: %w", err)
 	}
@@ -750,6 +769,13 @@ const AgentCredentialSecretSuffix = "-agent-credential"
 // stable across reconciles once created.
 func (c *SessionController) ensureAgentCredentialSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
 	return ensureAgentCredentialSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef)
+}
+
+// ensureSelkiesMasterSecret fetches the session's Selkies master token
+// Secret, creating it with a fresh random value the first time (selkies
+// stack only).
+func (c *SessionController) ensureSelkiesMasterSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
+	return ensureSelkiesMasterSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef)
 }
 
 // CloudInitSecretSuffix names the per-VM Secret carrying the cloud-init

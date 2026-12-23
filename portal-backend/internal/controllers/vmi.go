@@ -224,6 +224,78 @@ func ensureAgentCredentialSecretFor(ctx context.Context, client dynamic.Interfac
 	return value, nil
 }
 
+// SelkiesMasterSecretSuffix names the per-session Secret holding the Selkies
+// master token. Kept separate from user secrets (own secret-type label) so it
+// is never swept into the user-secret projection loop, and never written to
+// VdiSession.status.
+const SelkiesMasterSecretSuffix = "-selkies-master"
+
+// ensureSelkiesMasterSecretFor crée (une fois) le secret maître Selkies de la
+// session. Jamais dans status : seuls le backend et l'agent (heartbeat) le
+// lisent.
+func ensureSelkiesMasterSecretFor(ctx context.Context, client dynamic.Interface, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
+	secretName := name + SelkiesMasterSecretSuffix
+
+	existing, err := client.Resource(secretGVR).Namespace(namespace).Get(ctx, secretName, metav1.GetOptions{})
+	if err == nil {
+		val := SecretValue(*existing)
+		if val != "" {
+			return val, nil
+		}
+		// Empty existing secret: delete it to force recreation in the next block.
+		_ = client.Resource(secretGVR).Namespace(namespace).Delete(ctx, secretName, metav1.DeleteOptions{})
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		return "", fmt.Errorf("failed to get selkies master secret %s/%s: %w", namespace, secretName, err)
+	}
+
+	value, genErr := generateRandomToken()
+	if genErr != nil {
+		return "", fmt.Errorf("failed to generate selkies master token: %w", genErr)
+	}
+
+	secretObj := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      secretName,
+				"namespace": namespace,
+				"labels": map[string]interface{}{
+					"vdi.corp.internal/secret-type": "selkies-master",
+				},
+				"ownerReferences": []interface{}{
+					map[string]interface{}{
+						"apiVersion":         ownerRef.APIVersion,
+						"kind":               ownerRef.Kind,
+						"name":               ownerRef.Name,
+						"uid":                string(ownerRef.UID),
+						"controller":         true,
+						"blockOwnerDeletion": true,
+					},
+				},
+			},
+			"stringData": map[string]interface{}{
+				"value": value,
+			},
+			"type": "Opaque",
+		},
+	}
+
+	if _, err := client.Resource(secretGVR).Namespace(namespace).Create(ctx, secretObj, metav1.CreateOptions{}); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			existing, getErr := client.Resource(secretGVR).Namespace(namespace).Get(ctx, secretName, metav1.GetOptions{})
+			if getErr != nil {
+				return "", fmt.Errorf("failed to get selkies master secret after create race: %w", getErr)
+			}
+			return SecretValue(*existing), nil
+		}
+		return "", fmt.Errorf("failed to create selkies master secret %s/%s: %w", namespace, secretName, err)
+	}
+
+	return value, nil
+}
+
 // ensureCloudInitSecretFor creates the target's cloud-init Secret, or updates
 // it when the rendered userData changed. Updating a Secret behind an
 // already-running VMI is a no-op for that VMI - KubeVirt materializes the
