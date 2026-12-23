@@ -48,3 +48,8 @@ variable "kasmvnc_deb_url" {
   type    = string
   default = "https://github.com/kasmtech/KasmVNC/releases/download/v1.4.0/kasmvncserver_trixie_1.4.0_amd64.deb"
 }
+
+variable "selkies_version" {
+  type    = string
+  default = "2.1.0"
+}

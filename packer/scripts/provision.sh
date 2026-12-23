@@ -42,3 +42,13 @@ rm -f /tmp/kasmvnc.deb
 # kube-vdi-agent owns both, applying them continuously from the heartbeat
 # leg (AD-4, Story 9.3). The image's job stops at installing the
 # kasmvncserver package and creating kasm-user, above.
+
+# POC Selkies : serveur de streaming + Xvfb ; KasmVNC reste installé pour
+# le rollback (VDI_DESKTOP_STACK=kasmvnc).
+apt-get install -y xvfb python3-venv python3-pip
+useradd --system --uid 1500 --user-group --home-dir /var/lib/vdi \
+  --shell /usr/sbin/nologin vdi-selkies || true
+install -d -m 0755 -o root -g root /var/lib/vdi
+install -d -m 0700 -o vdi-selkies -g vdi-selkies /var/lib/vdi/recordings
+python3 -m venv /opt/selkies/venv
+/opt/selkies/venv/bin/pip install --no-cache-dir "selkies==${SELKIES_VERSION}"

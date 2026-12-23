@@ -46,6 +46,9 @@ build {
   provisioner "shell" {
     script            = "scripts/provision.sh"
     execute_command   = "sudo -S -E sh -c '{{ .Vars }} bash {{ .Path }}'"
-    environment_vars  = ["KASMVNC_DEB_URL=${var.kasmvnc_deb_url}"]
+    environment_vars  = [
+      "KASMVNC_DEB_URL=${var.kasmvnc_deb_url}",
+      "SELKIES_VERSION=${var.selkies_version}",
+    ]
   }
 }
