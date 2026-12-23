@@ -34,6 +34,7 @@ import (
 	"kube-vdi/backend/internal/agent/logstream"
 	"kube-vdi/backend/internal/agent/selkiesconfig"
 	"kube-vdi/backend/internal/desktop"
+	"kube-vdi/backend/internal/desktop/selkies"
 )
 
 // defaultAPIBase is the fallback when cloud-init did not project VDI_API_BASE.
@@ -142,6 +143,40 @@ func run(ctx context.Context, cfg Config) {
 	if cfg.Stack != desktop.StackSelkies && cfg.BootstrapKasmConfig != nil && cfg.Heartbeat.ApplyKasmConfig != nil {
 		if err := cfg.Heartbeat.ApplyKasmConfig(*cfg.BootstrapKasmConfig); err != nil {
 			slog.Error("failed to apply initial KasmVNC config", "error", err)
+		}
+	}
+
+	// POC Selkies: once the first heartbeat has delivered the master token
+	// and ApplyKasmConfig succeeded, supervise the session recording with a
+	// single goroutine for the lifetime of run (cancelled on SIGTERM →
+	// StopRecording). The master token is used only by the HTTP client and
+	// never logged.
+	if !cfg.BatchMode && cfg.Stack == desktop.StackSelkies && cfg.Heartbeat.ApplyKasmConfig != nil {
+		baseApply := cfg.Heartbeat.ApplyKasmConfig
+		name := cfg.Heartbeat.Name
+		subfolder := "/api/v1/vdi-sessions/" + name + "/vnc"
+		var recorderOnce sync.Once
+		cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
+			if err := baseApply(kc); err != nil {
+				return err
+			}
+			recorderOnce.Do(func() {
+				rc := &selkiesconfig.Recorder{
+					Client: &selkies.Client{
+						Origin:      "https://127.0.0.1:6901",
+						Subfolder:   subfolder,
+						MasterToken: kc.SelkiesMasterToken,
+						HTTP: &http.Client{
+							Timeout:   10 * time.Second,
+							Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // loopback Selkies self-signed cert
+						},
+					},
+					Dir:     "/var/lib/vdi/recordings",
+					Session: name,
+				}
+				go func() { _ = rc.Run(ctx) }()
+			})
+			return nil
 		}
 	}
 
