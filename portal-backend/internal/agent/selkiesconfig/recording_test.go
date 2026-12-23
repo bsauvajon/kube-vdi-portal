@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,28 +74,43 @@ func TestRecorder_StartsWhenInactiveAndStopsOnCancel(t *testing.T) {
 	mu.Unlock()
 }
 
-// A transient /api/health failure must be tolerated: no panic, no crash, and
-// the recorder starts the recording on a later tick once the server is back.
+// A transient health failure must be tolerated: no panic, no crash, no
+// recording start while the server is unhealthy, and the recorder starts the
+// recording on a later tick once health recovers.
 func TestRecorder_ToleratesTransientHealthError(t *testing.T) {
+	const subfolder = "/api/v1/vdi-sessions/s1/vnc"
+	healthPath := subfolder + "/api/health"
+	statusPath := subfolder + "/api/recording"
+
 	var mu sync.Mutex
 	var starts []string
-	var healthCalls int32
+	var healthCalls, healthErrorsServed int
+	var healthOK, startWhileUnhealthy, statusWhileUnhealthy bool
 	active := false
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch r.Method {
 		case http.MethodGet:
-			if r.URL.Path == "/api/health" {
-				if atomic.AddInt32(&healthCalls, 1) == 1 {
+			if r.URL.Path == healthPath {
+				healthCalls++
+				if healthCalls <= 3 {
+					healthErrorsServed++
 					http.Error(w, "warming up", http.StatusServiceUnavailable)
 					return
 				}
+				healthOK = true
 				w.WriteHeader(http.StatusOK)
 				return
 			}
+			if r.URL.Path == statusPath && !healthOK {
+				statusWhileUnhealthy = true
+			}
 			fmt.Fprintf(w, `{"active":%t}`, active)
 		case http.MethodPost:
+			if !healthOK {
+				startWhileUnhealthy = true
+			}
 			var b struct {
 				Path string `json:"path"`
 			}
@@ -111,7 +125,7 @@ func TestRecorder_ToleratesTransientHealthError(t *testing.T) {
 	}))
 	defer srv.Close()
 	rc := &Recorder{
-		Client:   &selkies.Client{Origin: srv.URL, Subfolder: "/api/v1/vdi-sessions/s1/vnc", MasterToken: "m", HTTP: srv.Client()},
+		Client:   &selkies.Client{Origin: srv.URL, Subfolder: subfolder, MasterToken: "m", HTTP: srv.Client()},
 		Dir:      t.TempDir(),
 		Session:  "s1",
 		Interval: 10 * time.Millisecond,
@@ -135,6 +149,24 @@ func TestRecorder_ToleratesTransientHealthError(t *testing.T) {
 		cancel()
 		<-done
 		t.Fatalf("starts = %v, want exactly one after health recovery", starts)
+	}
+	if healthErrorsServed == 0 {
+		mu.Unlock()
+		cancel()
+		<-done
+		t.Fatal("health 503 branch was never served: test is not exercising health errors")
+	}
+	if startWhileUnhealthy {
+		mu.Unlock()
+		cancel()
+		<-done
+		t.Fatal("recording started while health was still failing")
+	}
+	if statusWhileUnhealthy {
+		mu.Unlock()
+		cancel()
+		<-done
+		t.Fatal("recording status polled while health was still failing")
 	}
 	mu.Unlock()
 	cancel()

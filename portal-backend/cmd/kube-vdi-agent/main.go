@@ -151,6 +151,7 @@ func run(ctx context.Context, cfg Config) {
 	// single goroutine for the lifetime of run (cancelled on SIGTERM →
 	// StopRecording). The master token is used only by the HTTP client and
 	// never logged.
+	var recorderWG sync.WaitGroup
 	if !cfg.BatchMode && cfg.Stack == desktop.StackSelkies && cfg.Heartbeat.ApplyKasmConfig != nil {
 		baseApply := cfg.Heartbeat.ApplyKasmConfig
 		name := cfg.Heartbeat.Name
@@ -174,7 +175,11 @@ func run(ctx context.Context, cfg Config) {
 					Dir:     "/var/lib/vdi/recordings",
 					Session: name,
 				}
-				go func() { _ = rc.Run(ctx) }()
+				recorderWG.Add(1)
+				go func() {
+					defer recorderWG.Done()
+					_ = rc.Run(ctx)
+				}()
 			})
 			return nil
 		}
@@ -204,6 +209,9 @@ func run(ctx context.Context, cfg Config) {
 	}
 
 	heartbeat.Run(ctx, cfg.Heartbeat)
+	// Wait for the recorder's best-effort StopRecording (5s timeout) to finish
+	// before main exits, so a SIGTERM does not cut the final DELETE short.
+	recorderWG.Wait()
 }
 
 // loadConfig reads the identity/credential cloud-init projects into
