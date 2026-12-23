@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"kube-vdi/backend/internal/agent/posixuser"
 )
@@ -58,6 +59,28 @@ var (
 // name fragment; bounding it also keeps log/unit context predictable).
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
 
+// currentMaster holds the most recently applied master token so the audit
+// webhook receiver can derive the expected bearer token per request. Updated
+// by Apply; never logged.
+var (
+	currentMasterMu sync.RWMutex
+	currentMaster   string
+)
+
+// CurrentMasterToken returns the master token most recently applied by Apply,
+// or "" before the first application.
+func CurrentMasterToken() string {
+	currentMasterMu.RLock()
+	defer currentMasterMu.RUnlock()
+	return currentMaster
+}
+
+func setCurrentMasterToken(token string) {
+	currentMasterMu.Lock()
+	currentMaster = token
+	currentMasterMu.Unlock()
+}
+
 // AuditToken derives the deterministic webhook bearer token from the Selkies
 // master token (HMAC-SHA256), so the in-VM audit webhook can authenticate
 // events without the master token itself ever being shared with it.
@@ -77,6 +100,7 @@ func Apply(cfg Config) error {
 	if err := validate(cfg); err != nil {
 		return err
 	}
+	setCurrentMasterToken(cfg.MasterToken)
 
 	desired := desiredHash(cfg)
 	if current, err := os.ReadFile(hashPath); err == nil && string(current) == desired {

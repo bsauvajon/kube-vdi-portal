@@ -40,6 +40,21 @@ func TestTruncateFields_CapsAtMaxFieldLen(t *testing.T) {
 	}
 }
 
+func TestTruncateFields_NewSelkiesFields(t *testing.T) {
+	long := strings.Repeat("a", MaxFieldLen+10)
+	e := InVmEvent{Type: EventRecording, Action: "stop", Filename: long, DurationS: 12.5, MimeType: "text/plain"}
+	got := e.TruncateFields()
+	if len(got.Filename) != MaxFieldLen {
+		t.Fatalf("filename len = %d", len(got.Filename))
+	}
+	if got.DurationS != 12.5 || got.MimeType != "text/plain" {
+		t.Fatal("fields lost")
+	}
+	if len(got.Action) > MaxFieldLen {
+		t.Fatalf("action len = %d", len(got.Action))
+	}
+}
+
 func TestTruncateFields_RuneSafe(t *testing.T) {
 	// "€" is 3 bytes: the cut lands mid-rune by construction, so the old
 	// byte-cut emitted invalid UTF-8 into the heartbeat payload.

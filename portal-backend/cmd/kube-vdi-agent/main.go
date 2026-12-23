@@ -60,6 +60,10 @@ type Config struct {
 	Stack     string
 	LogAddr   string
 	LogPath   string
+
+	// AuditReceiver is the Selkies audit webhook receiver, wired only on the
+	// selkies desktop stack. Started as its own goroutine in run().
+	AuditReceiver *selkiesconfig.Receiver
 }
 
 // posixIdentity is a minimal mutex-guarded (uid, gid) pair holder: the
@@ -152,6 +156,16 @@ func run(ctx context.Context, cfg Config) {
 		// headless batch VMIs have no interactive user and must not emit
 		// idle-tracking heartbeats.
 		go activity.Run(ctx, cfg.Activity)
+	}
+
+	// Selkies audit webhook receiver: a separate loopback-only leg feeding
+	// the heartbeat's EventsSource buffer (desktop selkies stack only).
+	if cfg.AuditReceiver != nil {
+		go func() {
+			if err := cfg.AuditReceiver.Serve(ctx); err != nil && ctx.Err() == nil {
+				slog.Error("selkies audit receiver failed", "error", err)
+			}
+		}()
 	}
 
 	heartbeat.Run(ctx, cfg.Heartbeat)
@@ -375,12 +389,29 @@ func loadConfig() (Config, error) {
 		// execve audit, shell fallback) drained into the heartbeat body.
 		// Desktop VMIs only — batch VMIs already stream via logstream.
 		traceBuffer := &audit.Buffer{}
-		traceCollector := &audit.Collector{HomeDir: homeDir, AuditLogPath: os.Getenv("VDI_AUDIT_LOG_PATH")}
-		cfg.Heartbeat.EventsSource = func() []audit.InVmEvent {
-			for _, e := range traceCollector.Collect(time.Now()) {
-				traceBuffer.Add(e)
+		if stack == desktop.StackSelkies {
+			// POC Selkies: the webhook receiver replaces the KasmVNC DLP
+			// tail collector; there is no KasmVNC log to tail on this stack.
+			cfg.Heartbeat.EventsSource = traceBuffer.Drain
+			cfg.AuditReceiver = &selkiesconfig.Receiver{
+				Addr: selkiesconfig.DefaultAddr,
+				TokenSource: func() string {
+					master := selkiesconfig.CurrentMasterToken()
+					if master == "" {
+						return ""
+					}
+					return selkiesconfig.AuditToken(master)
+				},
+				Buffer: traceBuffer,
 			}
-			return traceBuffer.Drain()
+		} else {
+			traceCollector := &audit.Collector{HomeDir: homeDir, AuditLogPath: os.Getenv("VDI_AUDIT_LOG_PATH")}
+			cfg.Heartbeat.EventsSource = func() []audit.InVmEvent {
+				for _, e := range traceCollector.Collect(time.Now()) {
+					traceBuffer.Add(e)
+				}
+				return traceBuffer.Drain()
+			}
 		}
 		if stack == desktop.StackSelkies {
 			// Bootstrap sans secret : le master token n'arrive que par le

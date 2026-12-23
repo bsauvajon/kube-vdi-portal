@@ -141,6 +141,26 @@ func TestAuditToken_Deterministic(t *testing.T) {
 	}
 }
 
+func TestApply_UpdatesCurrentMasterToken(t *testing.T) {
+	dir := t.TempDir()
+	stubPaths(t, dir)
+	cfg := Config{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080", MasterToken: "master-secret-123", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := CurrentMasterToken(); got != "master-secret-123" {
+		t.Fatalf("CurrentMasterToken() = %q", got)
+	}
+	// Idempotent Apply (hash short-circuit) must still refresh the token.
+	cfg.MasterToken = "master-rotated-456"
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply rotated: %v", err)
+	}
+	if got := CurrentMasterToken(); got != "master-rotated-456" {
+		t.Fatalf("CurrentMasterToken() after rotate = %q", got)
+	}
+}
+
 func TestApply_RejectsInvalidConfig(t *testing.T) {
 	dir := t.TempDir()
 	calls := stubPaths(t, dir)

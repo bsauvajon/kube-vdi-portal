@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"testing"
 
+	"kube-vdi/backend/internal/agent/audit"
 	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/logstream"
+	"kube-vdi/backend/internal/agent/selkiesconfig"
 	"kube-vdi/backend/internal/desktop"
 )
 
@@ -223,6 +225,26 @@ func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
 	if cfg.BootstrapKasmConfig == nil || cfg.BootstrapKasmConfig.SelkiesMasterToken != "" || cfg.BootstrapKasmConfig.VncPassword != "" {
 		t.Errorf("expected secret-less selkies bootstrap config, got %+v", cfg.BootstrapKasmConfig)
 	}
+	if cfg.AuditReceiver == nil {
+		t.Fatal("expected Selkies audit webhook receiver wired")
+	}
+	if cfg.AuditReceiver.Addr != selkiesconfig.DefaultAddr {
+		t.Errorf("receiver Addr = %q, want %q", cfg.AuditReceiver.Addr, selkiesconfig.DefaultAddr)
+	}
+	if cfg.AuditReceiver.Buffer == nil {
+		t.Error("expected receiver Buffer wired")
+	}
+	if cfg.Heartbeat.EventsSource == nil {
+		t.Fatal("expected EventsSource wired to the audit buffer")
+	}
+	if tok := cfg.AuditReceiver.TokenSource(); tok != "" {
+		t.Errorf("expected empty bearer token before master is applied, got %q", tok)
+	}
+	// The buffer is the EventsSource: an event added to it must drain out.
+	cfg.AuditReceiver.Buffer.Add(audit.InVmEvent{Type: audit.EventClipboard})
+	if got := cfg.Heartbeat.EventsSource(); len(got) != 1 || got[0].Type != audit.EventClipboard {
+		t.Errorf("EventsSource = %+v, want buffered clipboard event", got)
+	}
 	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080"}); err == nil {
 		t.Error("expected selkies apply to refuse a heartbeat without a master token")
 	}
@@ -246,6 +268,9 @@ func TestLoadConfig_DefaultStackIsKasmVNC(t *testing.T) {
 	if cfg.Heartbeat.ApplyClipboard == nil {
 		t.Error("expected ApplyClipboard wired on kasmvnc path")
 	}
+	if cfg.AuditReceiver != nil {
+		t.Error("expected no Selkies audit receiver on kasmvnc path")
+	}
 }
 
 func TestLoadConfig_BatchModeDoesNotWireApplyGitAccess(t *testing.T) {
@@ -261,6 +286,9 @@ func TestLoadConfig_BatchModeDoesNotWireApplyGitAccess(t *testing.T) {
 	}
 	if cfg.Heartbeat.ApplyGitAccess != nil {
 		t.Error("expected ApplyGitAccess to stay unwired on a headless batch VMI (CAP-25) - it has no interactive user")
+	}
+	if cfg.AuditReceiver != nil {
+		t.Error("expected no Selkies audit receiver on a headless batch VMI")
 	}
 }
 
