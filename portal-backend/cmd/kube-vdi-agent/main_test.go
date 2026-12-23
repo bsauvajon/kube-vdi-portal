@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"kube-vdi/backend/internal/agent/audit"
@@ -247,6 +249,49 @@ func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
 	}
 	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080"}); err == nil {
 		t.Error("expected selkies apply to refuse a heartbeat without a master token")
+	}
+}
+
+func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	record := "type=SYSCALL msg=audit(1725638400.123:45): syscall=59 success=yes auid=1000 uid=1000 comm=\"ls\" exe=\"/usr/bin/ls\" key=\"vdi-exec\"\n" +
+		"type=CWD msg=audit(1725638400.123:45): cwd=\"/tmp\"\n" +
+		"type=EXECVE msg=audit(1725638400.123:45): argc=2 a0=\"ls\" a1=\"-la\"\n"
+	if err := os.WriteFile(logPath, []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VDI_AUDIT_LOG_PATH", logPath)
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.AuditReceiver == nil {
+		t.Fatal("expected Selkies audit receiver wired")
+	}
+	cfg.AuditReceiver.Buffer.Add(audit.InVmEvent{Type: audit.EventClipboard, Direction: "out", Bytes: 7, MimeType: "text/plain"})
+	events := cfg.Heartbeat.EventsSource()
+	var sawExec, sawClipboard bool
+	for _, e := range events {
+		switch e.Type {
+		case audit.EventExec:
+			if e.Binary == "ls" && e.Argv == "ls -la" {
+				sawExec = true
+			}
+		case audit.EventClipboard:
+			if e.Bytes == 7 && e.Direction == "out" {
+				sawClipboard = true
+			}
+		}
+	}
+	if !sawExec || !sawClipboard {
+		t.Fatalf("EventsSource = %+v, want both exec (auditd) and webhook clipboard", events)
 	}
 }
 

@@ -143,7 +143,7 @@ func TestAuditToken_Deterministic(t *testing.T) {
 
 func TestApply_UpdatesCurrentMasterToken(t *testing.T) {
 	dir := t.TempDir()
-	stubPaths(t, dir)
+	calls := stubPaths(t, dir)
 	cfg := Config{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080", MasterToken: "master-secret-123", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
 	if err := Apply(cfg); err != nil {
 		t.Fatalf("Apply: %v", err)
@@ -151,7 +151,27 @@ func TestApply_UpdatesCurrentMasterToken(t *testing.T) {
 	if got := CurrentMasterToken(); got != "master-secret-123" {
 		t.Fatalf("CurrentMasterToken() = %q", got)
 	}
-	// Idempotent Apply (hash short-circuit) must still refresh the token.
+
+	// Simulate an agent restart with unchanged config: the in-memory token is
+	// blank, Apply hits the hash short-circuit (no new apply commands), and the
+	// token must still be refreshed (setCurrentMasterToken runs before the
+	// hash check).
+	firstCalls := len(*calls)
+	setCurrentMasterToken("")
+	if got := CurrentMasterToken(); got != "" {
+		t.Fatalf("CurrentMasterToken() after reset = %q, want empty", got)
+	}
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply unchanged: %v", err)
+	}
+	if len(*calls) != firstCalls {
+		t.Fatalf("unchanged Apply issued commands: %v", (*calls)[firstCalls:])
+	}
+	if got := CurrentMasterToken(); got != "master-secret-123" {
+		t.Fatalf("CurrentMasterToken() after short-circuit restart = %q", got)
+	}
+
+	// Rotating the master changes the hash and must also refresh the token.
 	cfg.MasterToken = "master-rotated-456"
 	if err := Apply(cfg); err != nil {
 		t.Fatalf("Apply rotated: %v", err)

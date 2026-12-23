@@ -389,10 +389,20 @@ func loadConfig() (Config, error) {
 		// execve audit, shell fallback) drained into the heartbeat body.
 		// Desktop VMIs only — batch VMIs already stream via logstream.
 		traceBuffer := &audit.Buffer{}
+		traceCollector := &audit.Collector{HomeDir: homeDir, AuditLogPath: os.Getenv("VDI_AUDIT_LOG_PATH")}
+		// Every stack collects auditd execve + shell history. On Selkies the
+		// collector's KasmVNC clipboard leg finds no DLP log and returns nil,
+		// so clipboard events come from the webhook receiver into the same
+		// buffer without double-counting.
+		cfg.Heartbeat.EventsSource = func() []audit.InVmEvent {
+			for _, e := range traceCollector.Collect(time.Now()) {
+				traceBuffer.Add(e)
+			}
+			return traceBuffer.Drain()
+		}
 		if stack == desktop.StackSelkies {
-			// POC Selkies: the webhook receiver replaces the KasmVNC DLP
-			// tail collector; there is no KasmVNC log to tail on this stack.
-			cfg.Heartbeat.EventsSource = traceBuffer.Drain
+			// POC Selkies: the webhook receiver feeds clipboard/recording
+			// events into the same trace buffer.
 			cfg.AuditReceiver = &selkiesconfig.Receiver{
 				Addr: selkiesconfig.DefaultAddr,
 				TokenSource: func() string {
@@ -403,14 +413,6 @@ func loadConfig() (Config, error) {
 					return selkiesconfig.AuditToken(master)
 				},
 				Buffer: traceBuffer,
-			}
-		} else {
-			traceCollector := &audit.Collector{HomeDir: homeDir, AuditLogPath: os.Getenv("VDI_AUDIT_LOG_PATH")}
-			cfg.Heartbeat.EventsSource = func() []audit.InVmEvent {
-				for _, e := range traceCollector.Collect(time.Now()) {
-					traceBuffer.Add(e)
-				}
-				return traceBuffer.Drain()
 			}
 		}
 		if stack == desktop.StackSelkies {
