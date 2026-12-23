@@ -21,6 +21,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"k8s.io/client-go/dynamic"
+
+	"kube-vdi/backend/internal/desktop"
 )
 
 var (
@@ -35,6 +37,10 @@ var (
 // instead of each request opening a brand-new TCP+TLS connection per asset.
 var sharedVncTransport = &http.Transport{
 	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	// Never negotiate compression on the proxy's own behalf: Selkies streams
+	// WebCodecs/JSON that must pass through byte-for-byte (the browser's own
+	// Accept-Encoding is forwarded unchanged for KasmVNC).
+	DisableCompression: true,
 }
 
 func SetDynamicClient(c dynamic.Interface) {
@@ -204,6 +210,13 @@ func HijackVncConnection(c *gin.Context) {
 				},
 			})
 		}
+		return
+	}
+
+	// Selkies sessions authenticate via the portal-set selkies_token cookie
+	// and never use status.vncToken, so dispatch before the token check.
+	if target.DesktopStack == desktop.StackSelkies {
+		hijackSelkiesConnection(c, target)
 		return
 	}
 

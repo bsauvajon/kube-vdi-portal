@@ -217,6 +217,86 @@ func TestResolveSessionTarget_Mock_StoreMissing(t *testing.T) {
 	}
 }
 
+func TestResolveSessionTarget_DesktopStackLive(t *testing.T) {
+	userID := "brice"
+	namespace := security.HashUserNamespace(userID)
+
+	t.Run("selkies", func(t *testing.T) {
+		sess := newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.5", 8888, "")
+		_ = unstructured.SetNestedField(sess.Object, "selkies", "status", "desktopStack")
+		SetDynamicClient(newFakeSessionClient(sess))
+		defer SetDynamicClient(nil)
+
+		target, err := resolveSessionTarget(context.Background(), userID, "test-session")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target.DesktopStack != "selkies" {
+			t.Errorf("desktopStack = %q, want %q", target.DesktopStack, "selkies")
+		}
+	})
+
+	t.Run("default kasmvnc when absent", func(t *testing.T) {
+		sess := newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.5", 8888, "tok")
+		SetDynamicClient(newFakeSessionClient(sess))
+		defer SetDynamicClient(nil)
+
+		target, err := resolveSessionTarget(context.Background(), userID, "test-session")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target.DesktopStack != "kasmvnc" {
+			t.Errorf("desktopStack = %q, want %q", target.DesktopStack, "kasmvnc")
+		}
+	})
+}
+
+func TestResolveSessionTarget_DesktopStackMock(t *testing.T) {
+	userID := "alice"
+	SetDynamicClient(nil)
+
+	t.Run("selkies", func(t *testing.T) {
+		SetGetMockSession(func(ns, name string) (map[string]interface{}, bool) {
+			return map[string]interface{}{
+				"user":         userID,
+				"status":       v1alpha1.VdiSessionStatusRunning,
+				"ip":           "127.0.0.1",
+				"vncPort":      int64(8080),
+				"desktopStack": "selkies",
+			}, true
+		})
+		defer SetGetMockSession(nil)
+
+		target, err := resolveSessionTarget(context.Background(), userID, "test-session")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target.DesktopStack != "selkies" {
+			t.Errorf("desktopStack = %q, want %q", target.DesktopStack, "selkies")
+		}
+	})
+
+	t.Run("default kasmvnc when absent", func(t *testing.T) {
+		SetGetMockSession(func(ns, name string) (map[string]interface{}, bool) {
+			return map[string]interface{}{
+				"user":    userID,
+				"status":  v1alpha1.VdiSessionStatusRunning,
+				"ip":      "127.0.0.1",
+				"vncPort": int64(8080),
+			}, true
+		})
+		defer SetGetMockSession(nil)
+
+		target, err := resolveSessionTarget(context.Background(), userID, "test-session")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if target.DesktopStack != "kasmvnc" {
+			t.Errorf("desktopStack = %q, want %q", target.DesktopStack, "kasmvnc")
+		}
+	})
+}
+
 func TestResolveSessionTarget_Mock_VncPortIntFallback(t *testing.T) {
 	userID := "alice"
 	SetDynamicClient(nil)
