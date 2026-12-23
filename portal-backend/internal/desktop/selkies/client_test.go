@@ -56,6 +56,21 @@ func TestSetTokens_Non2xxIsError(t *testing.T) {
 	}
 }
 
+func TestNilHTTPDefaultsToDefaultClient(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sub/api/health" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	c := &Client{Origin: srv.URL, Subfolder: "/sub", MasterToken: "m"}
+	if err := c.Health(context.Background()); err != nil {
+		t.Fatalf("Health with nil HTTP: %v", err)
+	}
+}
+
 func TestRecordingLifecycle(t *testing.T) {
 	var calls []string
 	var recPath string
