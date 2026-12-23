@@ -8,7 +8,10 @@ riches mais contournables si l'attaquant obtient root dans la VM.
 Principe : l'agent invité (`kube-vdi-agent`, root) collecte des
 **métadonnées uniquement** et les remonte via la jambe sortante existante
 (body du `POST /api/v1/internal/agent/heartbeat`, 30 s). **Aucune écoute
-réseau entrante n'est ajoutée dans la VM** (contrainte SPEC).
+réseau entrante non-loopback n'est ajoutée dans la VM** (contrainte SPEC).
+Seule exception, sur la pile `selkies` : le récepteur webhook d'audit Selkies,
+lié strictement à `127.0.0.1:19001` (loopback uniquement, voir D4) ; les piles
+`kasmvnc` et batch n'ajoutent aucune écoute.
 
 ## Ce qui est tracé
 

@@ -141,8 +141,17 @@ redimensionnement désactivé.
   `/var/lib/vdi/recordings/<session>-<timestamp unix>.mp4`.
 - Sur arrêt de l'agent (SIGTERM, contexte annulé), le recorder appelle
   `DELETE /api/recording` (timeout 5 s) et `run()` attend sa fin avant de
-  quitter : l'enregistrement fMP4 est finalisé proprement. Chaque segment
-  fMP4 reste lisible dès sa première frame même après coupure brutale.
+  quitter afin de finaliser l'enregistrement fMP4. Chaque segment fMP4 reste
+  lisible dès sa première frame même après coupure brutale.
+- **Limite POC connue — événement `recording.stop` à l'arrêt final** : sur
+  SIGTERM, le récepteur webhook et le heartbeat s'arrêtent sur le même
+  contexte ; l'événement `recording.stop` émis par Selkies à l'arrêt ne peut
+  donc pas être délivré au backend. Le `stop` n'est réellement observable que
+  lorsque Selkies redémarre pendant que l'agent est encore actif (par ex.
+  changement GPO clipboard → redémarrage `selkies.service` → finalisation du
+  segment + `recording.stop` puis `recording.start` pour le nouveau segment).
+  Un mécanisme de flush final reste à concevoir pour couvrir l'arrêt de
+  session.
 - Les fichiers restent sur le disque de la VM, dans le répertoire
   `0700 vdi-selkies` ; le POC n'implémente **aucun export** vers un stockage
   contrôlé ni aucune lecture depuis le portail.
@@ -178,6 +187,13 @@ redimensionnement désactivé.
   (auditd / historique). Les événements `file.*`/`print.*` du webhook sont
   ignorés puisque les transferts de fichiers Selkies sont désactivés
   (`SELKIES_FILE_TRANSFERS=none` ; les fichiers passent uniquement par CAP-22).
+- **Événement `recording.stop` non délivré à l'arrêt final de l'agent** : le
+  récepteur webhook et le heartbeat s'arrêtent sur le même contexte au SIGTERM,
+  donc le `stop` émis par Selkies à l'arrêt de la session n'atteint pas le
+  backend ; seuls les arrêts/redémarrages de Selkies survenus agent vivant
+  (par ex. changement GPO clipboard) produisent des événements
+  `recording.stop`/`recording.start` observables. Pas de flush final dans le
+  POC.
 - **Enregistrements non protégés contre root** : comme toutes les sources
   in-VM, un root dans la VM peut lire/supprimer les fichiers et falsifier les
   événements ; la preuve reste le journal backend/SIEM (`docs/audit-in-vm.md`).
@@ -270,7 +286,7 @@ exécution sur la stack réelle.
 | Latence perçue | même VM/hôte, KasmVNC vs Selkies, 3 testeurs, tâche scriptée identique (voir §5.2) | ≥ 4.0/5.0 (SPEC) | à mesurer — non exécuté dans cet environnement | en attente |
 | Clipboard OFF | `VdiProfile` `clipboardEnabled=false` → attendre ≤ 2 heartbeats (60 s) ; copier dans l'invité, coller navigateur, et inverse (voir §5.3) | aucun transfert ; desktop xfce non redémarré ; console reconnexion OK | à mesurer — non exécuté dans cet environnement | en attente |
 | Audit clipboard | copier 50 octets texte invité→client et client→invité (voir §5.4) | 2 lignes `in_vm_event` `type=clipboard` `direction=out/in` `bytes` `mimeType`, **aucun contenu** | à mesurer — non exécuté dans cet environnement | en attente |
-| Enregistrement | session 2 min, fichier dans `/var/lib/vdi/recordings` (voir §5.5) | fMP4 lisible (`ffprobe`), événements `recording.start/stop`, taille cohérente | à mesurer — non exécuté dans cet environnement | en attente |
+| Enregistrement | session 2 min, fichier dans `/var/lib/vdi/recordings` (voir §5.5) | fMP4 lisible (`ffprobe`), événements `recording.start/stop` (le `stop` est observable au redémarrage Selkies agent vivant, pas sur SIGTERM), taille cohérente | à mesurer — non exécuté dans cet environnement | en attente |
 | Cloisonnement | en `kasm-user` : `cat /etc/vdi/selkies.env`, `ls /var/lib/vdi/recordings`, `cat /proc/<pid selkies>/environ` (voir §5.6) | Permission denied partout | à mesurer — non exécuté dans cet environnement | en attente |
 | Jeton console | ouvrir `/vnc` sans jeton visuel ; 2e ouverture de console (voir §5.7) | 401 portail ; 1re console déconnectée | à mesurer — non exécuté dans cet environnement | en attente |
 | Cross-cluster (si cluster dispo) | `CROSS_CLUSTER_MODE=true`, `/vnc-token` + console (voir §5.8) | 200 + flux OK via tunnel | à mesurer — non exécuté dans cet environnement | en attente |
@@ -344,10 +360,17 @@ exécution sur la stack réelle.
    ```
 3. Attendu : un ou plusieurs fichiers `.mp4` dans
    `/var/lib/vdi/recordings/` ; `ffprobe` lit un fMP4 avec une durée cohérente
-   (~2 min) et une taille non nulle cohérente ; les logs backend montrent les
-   événements `in_vm_event` `type=recording` `action=start` puis `action=stop`
-   (avec `filename` basename, `bytes`, `durationSeconds` au stop). Vérifier
-   aussi qu'un arrêt propre de session (SIGTERM agent) produit le `stop`.
+   (~2 min) et une taille non nulle cohérente ; les logs backend montrent
+   `in_vm_event` `type=recording` `action=start` (au démarrage). Pour observer
+   un `action=stop` (avec `filename` basename, `bytes`, `durationSeconds`),
+   déclencher un redémarrage Selkies **agent vivant** pendant la session (par
+   ex. basculer `VdiProfile.spec.clipboardEnabled`) : attendu `recording.stop`
+   sur l'ancien segment puis `recording.start` sur le nouveau.
+   **Ne pas attendre de `recording.stop` sur l'arrêt final de session
+   (SIGTERM agent) : limite POC connue** (récepteur webhook et heartbeat
+   arrêtés sur le même contexte, événement non délivré au backend) ; le
+   fichier reste finalisé par le `DELETE /api/recording` du recorder et lisible
+   via `ffprobe`.
 4. Consigner le nom du fichier, la sortie `ffprobe` et les lignes d'audit.
 
 ### 5.6 Cloisonnement
