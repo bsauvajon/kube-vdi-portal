@@ -66,16 +66,18 @@ patches:
     patch: |-
       - op: replace
         path: /data/PORTAL_ALLOWED_ORIGINS
-        # __LOCAL_HOST__ substitué par scripts/local-setup-k3s.sh (IP externe
-        # + sslip.io) — cohérent avec l'issuer Keycloak et le build arg frontend.
+        # __LOCAL_ORIGIN__ = https://<ip>.sslip.io:<port Traefik HTTPS> (le port
+        # est nécessaire : l'hôte peut déjà servir 80/443 via nginx). Substituté
+        # par scripts/local-setup-k3s.sh, cohérent avec l'issuer Keycloak et le
+        # build arg frontend.
         # La console d'exploitation est servie sous /operator/ sur ce même
         # host (routage par chemin, cf. ADR-05 / story 7.1) : même origine,
         # donc rien à ajouter ici. Les serveurs de dev (:5173 et :5174) sont
         # déjà autorisés en dur par parseAllowedOrigins (router.go).
-        value: "https://__LOCAL_HOST__"
+        value: "__LOCAL_ORIGIN__"
       - op: replace
         path: /data/OIDC_ISSUER
-        value: "https://__LOCAL_HOST__/keycloak/realms/vdi"
+        value: "__LOCAL_ORIGIN__/keycloak/realms/vdi"
       - op: replace
         path: /data/OIDC_AUDIENCE
         value: "vdi-portal"

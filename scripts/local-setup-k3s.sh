@@ -27,8 +27,16 @@ fi
 # par Host() et que Keycloak (KC_HOSTNAME/redirectUris) reste cohérent quand
 # l'accès se fait par l'IP externe plutôt que localhost.
 EXTERNAL_IP=$(ip route get 1.1.1.1 | awk '{print $7; exit}')
+# L'hôte peut déjà servir 80/443 (nginx reverse-proxy d'autres services) :
+# Traefik du cluster local est donc exposé sur 8080/8443 (ports surchargeables).
+# LOCAL_HOST reste le nom seul pour les règles Host()/HostRegexp Traefik ;
+# LOCAL_ORIGIN porte le port pour toutes les URLs publiques (Keycloak, OIDC,
+# CORS, redirections), qui doivent correspondre à ce que le navigateur appelle.
+TRAEFIK_HTTP_PORT="${TRAEFIK_HTTP_PORT:-8080}"
+TRAEFIK_HTTPS_PORT="${TRAEFIK_HTTPS_PORT:-8443}"
 LOCAL_HOST="${EXTERNAL_IP}.sslip.io"
-echo "  [OK] Hostname local : ${LOCAL_HOST}"
+LOCAL_ORIGIN="https://${LOCAL_HOST}:${TRAEFIK_HTTPS_PORT}"
+echo "  [OK] Hostname local : ${LOCAL_HOST} (URL publique ${LOCAL_ORIGIN})"
 
 echo "==> [2/11] Installation de k3s (Traefik + servicelb actifs, CNI désactivé)..."
 if command -v k3s &>/dev/null; then
@@ -47,6 +55,30 @@ export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 # Pas de --for=condition=Ready ici : sans CNI le nœud reste NotReady tant que
 # Cilium n'est pas installé (étape suivante) — on attend juste l'API server.
 until kubectl get --raw='/readyz' &>/dev/null; do sleep 2; done
+
+# Appliquer la config Traefik AVANT Cilium : sans CNI le job helm de Traefik ne
+# peut pas démarrer, donc le chart sera installé avec nos valeurs dès son
+# premier déploiement — jamais avec les ports par défaut 80/443 qui
+# percuteraient un nginx déjà présent sur l'hôte (svclb hostPort).
+cat <<EOF | kubectl apply -f -
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    providers:
+      kubernetesCRD:
+        allowCrossNamespace: true
+    # nginx hôte déjà sur 80/443 : le Service Traefik (svclb) expose 8080/8443
+    # pour ne pas entrer en conflit avec lui.
+    ports:
+      web:
+        exposedPort: ${TRAEFIK_HTTP_PORT}
+      websecure:
+        exposedPort: ${TRAEFIK_HTTPS_PORT}
+EOF
 
 echo "==> [3/11] Installation de Cilium (CNI)..."
 # helm exécuté via un conteneur jetable (--network host pour atteindre l'API
@@ -71,21 +103,13 @@ kubectl -n kube-system rollout status deployment/cilium-operator --timeout=5m
 kubectl wait --for=condition=Ready node --all --timeout=3m
 echo "  [OK] Cilium installé, CNI opérationnel."
 
-echo "==> [4/11] Activation du routage cross-namespace sur le Traefik bundlé..."
-cat <<EOF | kubectl apply -f -
-apiVersion: helm.cattle.io/v1
-kind: HelmChartConfig
-metadata:
-  name: traefik
-  namespace: kube-system
-spec:
-  valuesContent: |-
-    providers:
-      kubernetesCRD:
-        allowCrossNamespace: true
-EOF
+echo "==> [4/11] Attente de Traefik (ports ${TRAEFIK_HTTP_PORT}/${TRAEFIK_HTTPS_PORT})..."
+# Sur un cluster neuf, le déploiement Traefik est créé par le helm-controller
+# après l'application du HelmChartConfig et l'arrivée du CNI : attendre qu'il
+# existe avant rollout.
+until kubectl -n kube-system get deployment traefik >/dev/null 2>&1; do sleep 2; done
 kubectl rollout status deployment/traefik -n kube-system --timeout=5m
-echo "  [OK] Traefik configuré."
+echo "  [OK] Traefik configuré (HTTP :${TRAEFIK_HTTP_PORT}, HTTPS :${TRAEFIK_HTTPS_PORT})."
 
 echo "==> [5/11] Déploiement des CRDs Gateway API..."
 # k3s récent (≥ v1.37) installe déjà le bundle Gateway API (chart gateway-api-crd
@@ -134,7 +158,7 @@ echo "==> [8/11] Déploiement de Keycloak (OIDC)..."
 # KC_HTTP_RELATIVE_PATH doit matcher ce préfixe, sinon le pod répond en 404 sur
 # les chemins que Traefik lui transmet inchangés (pas de strip-prefix).
 sed \
-    -e "s#__KC_HOSTNAME__#https://${LOCAL_HOST}/keycloak#g" \
+    -e "s#__KC_HOSTNAME__#${LOCAL_ORIGIN}/keycloak#g" \
     -e "s#__KC_HTTP_RELATIVE_PATH__#/keycloak#g" \
     "${PROJECT_ROOT}/deploy/keycloak/deployment.yaml" | kubectl apply -f -
 
@@ -143,7 +167,7 @@ sed \
 # déclarées ici, sinon Keycloak refuse la redirection (invalid_redirect_uri).
 kubectl create configmap keycloak-realm -n keycloak \
     --from-file=vdi-realm.json=<(sed \
-        "s#__REDIRECT_URIS_JSON__#[\"https://${LOCAL_HOST}/callback\",\"https://${LOCAL_HOST}/operator/callback\",\"https://${LOCAL_HOST}/operator/silent-renew\"]#" \
+        "s#__REDIRECT_URIS_JSON__#[\"${LOCAL_ORIGIN}/callback\",\"${LOCAL_ORIGIN}/operator/callback\",\"${LOCAL_ORIGIN}/operator/silent-renew\"]#" \
         "${PROJECT_ROOT}/deploy/keycloak/realm-export.template.json") \
     --dry-run=client -o yaml | kubectl apply -f -
 
@@ -192,15 +216,15 @@ kubectl rollout status daemonset/juicefs-csi-node -n kube-system --timeout=5m
 echo "  Construction des images backend/frontend/operator..."
 docker build -t kube-vdi-backend:local "${PROJECT_ROOT}/portal-backend"
 docker build \
-    --build-arg VITE_OIDC_AUTHORITY=https://${LOCAL_HOST}/keycloak/realms/vdi \
+    --build-arg VITE_OIDC_AUTHORITY=${LOCAL_ORIGIN}/keycloak/realms/vdi \
     -t kube-vdi-frontend:local "${PROJECT_ROOT}/portal-frontend"
 # Console d'exploitation : bundle distinct (ADR-05). Ses URIs de redirection
 # doivent être explicites — le défaut du bundle est bien /operator/callback,
 # mais on les passe pour rester cohérent avec les redirectURIs Keycloak ci-dessus.
 docker build \
-    --build-arg VITE_OIDC_AUTHORITY=https://${LOCAL_HOST}/keycloak/realms/vdi \
-    --build-arg VITE_OIDC_REDIRECT_URI=https://${LOCAL_HOST}/operator/callback \
-    --build-arg VITE_OIDC_SILENT_REDIRECT_URI=https://${LOCAL_HOST}/operator/silent-renew \
+    --build-arg VITE_OIDC_AUTHORITY=${LOCAL_ORIGIN}/keycloak/realms/vdi \
+    --build-arg VITE_OIDC_REDIRECT_URI=${LOCAL_ORIGIN}/operator/callback \
+    --build-arg VITE_OIDC_SILENT_REDIRECT_URI=${LOCAL_ORIGIN}/operator/silent-renew \
     -t kube-vdi-operator:local "${PROJECT_ROOT}/portal-operator"
 
 echo "  Import des images dans le containerd de k3s..."
@@ -214,7 +238,7 @@ echo "  Application de la stack (deploy/local-k3s)..."
 # kustomize (sécurité anti-traversal). kubectl apply -k n'expose pas ce flag,
 # d'où le passage par kubectl kustomize | kubectl apply -f -.
 kubectl kustomize --load-restrictor LoadRestrictionsNone "${PROJECT_ROOT}/deploy/local-k3s" \
-    | sed "s|__LOCAL_HOST__|${LOCAL_HOST}|g" \
+    | sed -e "s|__LOCAL_ORIGIN__|${LOCAL_ORIGIN}|g" -e "s|__LOCAL_HOST__|${LOCAL_HOST}|g" \
     | kubectl apply -f -
 
 # Le tag `:local` est identique à chaque run : k3s ne re-pull jamais l'image,
@@ -270,9 +294,9 @@ kubectl rollout status deployment/nfs-server -n kube-vdi --timeout=5m
 echo ""
 echo "=========================================================================="
 echo " Stack complète Kube-VDI prête (k3s local) !"
-echo "   Portail  : https://${LOCAL_HOST}/"
-echo "   Console  : https://${LOCAL_HOST}/operator/  (operator@vdi.local est opérateur)"
-echo "   Keycloak : https://${LOCAL_HOST}/keycloak"
+echo "   Portail  : ${LOCAL_ORIGIN}/"
+echo "   Console  : ${LOCAL_ORIGIN}/operator/  (operator@vdi.local est opérateur)"
+echo "   Keycloak : ${LOCAL_ORIGIN}/keycloak"
 echo "   Utilisateur : dev@vdi.local / password       (groupe vdi-users)"
 echo "   Opérateur   : operator@vdi.local / password  (groupe vdi-operators)"
 echo "   Sans groupe : noaccess@vdi.local / password  (accès refusé partout)"

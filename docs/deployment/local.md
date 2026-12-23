@@ -36,6 +36,9 @@ make local-status    # nœuds, CRD, VdiProfiles, VdiSessions (détecte k3d/k3s)
 ```
 
 `deploy/local-k3s/` ne dépend d'aucun service/paquet hôte au-delà de k3s.
+Traefik est exposé sur **8080/8443** (et non 80/443, réservés à un éventuel
+nginx de l'hôte) : l'URL locale est `https://<ip>.sslip.io:8443/`. Surchargez
+les ports via `TRAEFIK_HTTP_PORT` / `TRAEFIK_HTTPS_PORT` si besoin.
 
 ## Lancer la stack
 
@@ -55,9 +58,10 @@ make run-operator    # console opérateur :5174
   `:8080`, donc l'URL d'accès est `http://<port>-<slug>.vdi.localtest.me:8080/`
   (le cookie perd son flag `Secure`, comportement du chemin VNC en dev).
 - **k3s complet** : la règle Traefik de `deploy/local-k3s/ingressroute.yaml`
-  route `<port>-<slug>.<ip>.sslip.io` vers `portal-backend` (`sslip.io` résout
-  n'importe quel préfixe) ; `PORT_PROXY_DOMAIN` vaut l'IP externe
-  (`__LOCAL_HOST__`). Le certificat auto-signé par défaut de Traefik ne couvre
+  route `<port>-<slug>.<ip>.sslip.io` (servi sur le port 8443 de Traefik) vers
+  `portal-backend` (`sslip.io` résout n'importe quel préfixe) ;
+  `PORT_PROXY_DOMAIN` vaut le nom d'hôte sans port (`__LOCAL_HOST__`). Le
+  certificat auto-signé par défaut de Traefik ne couvre
   pas le wildcard : le navigateur affichera un avertissement — à accepter en
   dev.
 - Calculer son slug : `printf '%s' "<user-id>" | md5sum` (les 32 hex).
