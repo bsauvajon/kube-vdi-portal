@@ -46,6 +46,36 @@ func TestValidateInVmEvents_ValidAndIdentityInjected(t *testing.T) {
 	}
 }
 
+func TestValidateInVmEvents_SelkiesClipboardWithMime(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"clipboard","ts":"2026-12-23T10:00:00Z","direction":"out","bytes":42,"mimeType":"text/plain"}]`)
+	valid, dropped := ValidateInVmEvents(raw, "vdi-x", "s1", "u1", time.Date(2026, 12, 23, 10, 0, 1, 0, time.UTC))
+	if dropped != 0 || len(valid) != 1 || valid[0].MimeType != "text/plain" || valid[0].Bytes != 42 {
+		t.Fatalf("valid=%+v dropped=%d", valid, dropped)
+	}
+}
+
+func TestValidateInVmEvents_Recording(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"recording","ts":"2026-12-23T10:00:00Z","action":"stop","filename":"../../etc/s1-1.mp4","bytes":2048,"durationSeconds":9.5}]`)
+	valid, dropped := ValidateInVmEvents(raw, "vdi-x", "s1", "u1", time.Date(2026, 12, 23, 10, 0, 1, 0, time.UTC))
+	if dropped != 0 || len(valid) != 1 {
+		t.Fatalf("valid=%+v dropped=%d", valid, dropped)
+	}
+	if valid[0].Filename != "s1-1.mp4" {
+		t.Errorf("filename = %q, want basename", valid[0].Filename)
+	}
+	if valid[0].Action != "stop" || valid[0].DurationS != 9.5 {
+		t.Errorf("got %+v", valid[0])
+	}
+}
+
+func TestValidateInVmEvents_RejectsBadRecordingAndMime(t *testing.T) {
+	raw := json.RawMessage(`[{"type":"recording","action":"delete","filename":"x"},{"type":"clipboard","direction":"out","bytes":1,"mimeType":"` + strings.Repeat("a", 200) + `"},{"type":"clipboard","direction":"sideways","bytes":1}]`)
+	valid, dropped := ValidateInVmEvents(raw, "vdi-x", "s1", "u1", time.Now())
+	if len(valid) != 0 || dropped != 3 {
+		t.Fatalf("valid=%+v dropped=%d", valid, dropped)
+	}
+}
+
 // The guest must not be able to forge identity: userId/session fields in
 // the payload are ignored, server values win.
 func TestValidateInVmEvents_GuestIdentityIgnored(t *testing.T) {

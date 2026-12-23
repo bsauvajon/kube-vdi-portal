@@ -14,7 +14,9 @@ réseau entrante n'est ajoutée dans la VM** (contrainte SPEC).
 
 | Source | Event `type` | Contenu | Fiabilité |
 |---|---|---|---|
-| Log DLP KasmVNC (`data_loss_prevention.logging.level: "info"`) | `clipboard` | `direction` (`in`/`out`), `bytes` (sortie), `mimes` (entrée) | Opposable à kasm-user non-root ; jamais de contenu |
+| Log DLP KasmVNC (stack kasmvnc, `data_loss_prevention.logging.level: "info"`) | `clipboard` | `direction` (`in`/`out`), `bytes` (sortie), `mimes` (entrée) | Opposable à kasm-user non-root ; jamais de contenu |
+| Webhook audit Selkies (stack selkies) | `clipboard` | `direction` (`in`/`out`), `bytes`, `mimeType` (métadonnée, jamais le contenu) | Opposable à kasm-user non-root ; jamais de contenu |
+| Webhook audit Selkies (stack selkies) | `recording` | `action` (`start`/`stop`), `filename` (basename), `bytes` (taille à `stop`), `durationSeconds` | Opposable à kasm-user non-root ; jamais le contenu de l'enregistrement |
 | auditd `execve` (`/var/log/audit/audit.log`, clé `vdi-exec`) | `exec` | `binary`, `argv` (tronqué 512), `uid`, `cwd` | Opposable à kasm-user non-root |
 | `~/.bash_history` de kasm-user (fallback si auditd absent) | `shell_fallback` (`source: bash_history`) | `command` (tronqué 512) | Indicatif seulement (contournable) |
 | Pipeline CAP-22 (`internal/api/file_handler.go`, décisions opérateur) | ligne `transfer_audit` | `transfer_action` (`upload`/`download`/`review`), `result`, `caseId`, `filename` (basename), `sizeBytes`, `verdict`/motif, `reviewer` | Backend : preuve |
@@ -24,6 +26,18 @@ logguerait contenu + frappes clavier (URL-encodés) et **ne doit jamais
 être activé** — l'agent ignore de toute façon toute ligne non-métadonnée,
 et le type d'event n'a aucun champ contenu (garde-fou compilation + test).
 Pas de point bloquant DPO : seul le niveau `info` est déployé.
+
+Event `recording` (Selkies) : émis au démarrage (`action: "start"`) et à
+l'arrêt (`action: "stop"`) d'un enregistrement de session ; porte
+uniquement le **basename** du fichier (`filename`, normalisé serveur via
+`filepath.Base`), la taille en octets (`bytes`, au `stop`) et la durée
+(`durationSeconds`, 0 à 7 jours). **Jamais de contenu d'enregistrement**
+— le champ n'existe pas dans le type wire. `mimeType` (clipboard Selkies,
+≤ 128 caractères) est une métadonnée de type MIME, jamais le presse-papiers.
+Tous ces événements restent soumis à la validation backend : `action` ∈
+{`start`,`stop`}, basename non vide ≤ 512, `bytes` ≥ 0, `durationSeconds`
+∈ [0, 7 j], identité injectée serveur, drop + compteur sinon (le heartbeat
+n'échoue jamais).
 
 D2 (commandes) : modèle de privilèges vérifié — l'agent tourne en root
 (`kasmconfig.go`), l'utilisateur desktop `kasm-user` est uid/gid 1000
@@ -42,7 +56,8 @@ traces (décodage tolérant, envoi best-effort).
 ## Format SIEM (JSONL sur stdout)
 
 ```json
-{"level":"INFO","msg":"in_vm_event","namespace":"vdi-abc","session":"sess-1","userId":"user-1","type":"clipboard","ts":"2026-09-06T...Z","direction":"out","bytes":482,"mimes":0,"binary":"","argv":"","uid":0,"cwd":"","command":"","source":""}
+{"level":"INFO","msg":"in_vm_event","namespace":"vdi-abc","session":"sess-1","userId":"user-1","type":"clipboard","ts":"2026-09-06T...Z","direction":"out","bytes":482,"mimes":0,"mimeType":"text/plain","action":"","filename":"","durationSeconds":0,"binary":"","argv":"","uid":0,"cwd":"","command":"","source":""}
+{"level":"INFO","msg":"in_vm_event","namespace":"vdi-abc","session":"sess-1","userId":"user-1","type":"recording","ts":"2026-09-06T...Z","direction":"","bytes":2048,"mimes":0,"mimeType":"","action":"stop","filename":"sess-1-1.mp4","durationSeconds":9.5,"binary":"","argv":"","uid":0,"cwd":"","command":"","source":""}
 {"level":"INFO","msg":"transfer_audit","userId":"user-1","namespace":"vdi-abc","transfer_action":"upload","caseId":"<uuid>","filename":"report.pdf","sizeBytes":1234,"result":"approved","reviewer":"","detail":""}
 ```
 
@@ -66,7 +81,9 @@ jq 'select(.msg=="transfer_audit" and .result=="rejected")'
 - `shell_fallback` est contournable sans root (`HISTFILE=`, autre shell,
   espace préfixe) : chaque event porte sa `source`, le SIEM ne doit
   jamais le traiter comme opposable.
-- `clipboard`/`exec` sont opposables à kasm-user **non-root** uniquement.
+- `clipboard`/`exec`/`recording` sont opposables à kasm-user **non-root**
+  uniquement. Le webhook Selkies (stack `selkies`) est la source équivalente
+  au log DLP KasmVNC (stack `kasmvnc`) selon l'image du profil.
 - Le guest ne peut pas forger `userId`/`sessionId` (écrasés serveur,
   testé) mais peut inonder : bornes + drop + compteur `dropped`.
 - Côté backend, le `userId` propriétaire (lecture VdiSession) n'est résolu
@@ -88,4 +105,7 @@ auditctl -a always,exit -F arch=b64 -S execve -k vdi-exec
 Kill criteria (issue) : si l'utilisateur devenait root sans mitigation →
 D2 réduit à l'historique shell, assumé « indice » ; si une version
 KasmVNC renomme les clés DLP → retirer le bloc (le collecteur dégrade en
-silence, jamais d'échec), documenter ici.
+silence, jamais d'échec), documenter ici ; si le format du webhook audit
+Selkies change (types d'événements, noms de champs) → le collecteur
+dégrade en silence (drop + compteur, jamais d'échec heartbeat) et ce
+document doit être mis à jour.
