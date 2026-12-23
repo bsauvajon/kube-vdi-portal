@@ -61,10 +61,12 @@ func TestApply_WritesEnvAndUnits_NoMasterInArgv(t *testing.T) {
 	env := string(mustRead(t, envPath))
 	for _, want := range []string{
 		"SELKIES_MASTER_TOKEN=master-secret-123",
-		"SELKIES_HTTPS_PORT=6901",
+		"SELKIES_PORT=6901",
+		"SELKIES_ENABLE_HTTPS=true",
 		"SELKIES_SUBFOLDER=/api/v1/vdi-sessions/s1/vnc",
 		"SELKIES_ENABLE_CLIPBOARD=true",
 		"SELKIES_FILE_TRANSFERS=none",
+		"SELKIES_FILE_MANAGER_PATH=/run/vdi-selkies/files",
 		"SELKIES_PRINTING_ENABLED=false",
 		"SELKIES_AUDIT_WEBHOOK_URL=http://127.0.0.1:19001/audit",
 		"SELKIES_ENABLE_BASIC_AUTH=false",

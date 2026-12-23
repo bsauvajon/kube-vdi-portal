@@ -191,7 +191,12 @@ func renderEnv(cfg Config) string {
 		"XDG_RUNTIME_DIR=/run/vdi-selkies",
 		"SELKIES_MASTER_TOKEN=" + cfg.MasterToken,
 		"SELKIES_PUBLIC=true",
-		"SELKIES_HTTPS_PORT=6901",
+		// Selkies 2.1.0 n'a pas de réglage "https_port" : l'écoute HTTPS
+		// s'obtient par enable_https (défauts snakeoil/ssl-cert) et le port par
+		// "port" (SELKIES_PORT). SELKIES_HTTPS_PORT était ignoré et le serveur
+		// écoutait en HTTP 8080, d'où un refus de connexion du backend sur 6901.
+		"SELKIES_PORT=6901",
+		"SELKIES_ENABLE_HTTPS=true",
 		"SELKIES_ENABLE_BASIC_AUTH=false",
 		"SELKIES_SUBFOLDER=" + cfg.Subfolder,
 		"SELKIES_MODE=websockets",
@@ -199,6 +204,10 @@ func renderEnv(cfg Config) string {
 		fmt.Sprintf("SELKIES_ENABLE_CLIPBOARD=%t", cfg.ClipboardEnabled),
 		"SELKIES_ENABLE_BINARY_CLIPBOARD=false",
 		"SELKIES_FILE_TRANSFERS=none",
+		// ~/Desktop par défaut = /var/lib/vdi/Desktop non inscriptible (HOME
+		// sans création) : Selkies logue une erreur au démarrage même quand les
+		// transferts sont coupés. chemin inscriptible fourni par RuntimeDirectory.
+		"SELKIES_FILE_MANAGER_PATH=/run/vdi-selkies/files",
 		"SELKIES_PRINTING_ENABLED=false",
 		"SELKIES_MICROPHONE_ENABLED=false",
 		"SELKIES_WEBCAM_ENABLED=false",

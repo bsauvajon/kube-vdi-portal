@@ -54,7 +54,8 @@ invité (AD-4) et applique, à chaque changement de hash de configuration :
 Ports et surface réseau :
 
 - **Invité `:6901` HTTPS** (certificat auto-signé, `SELKIES_PUBLIC=true`,
-  `SELKIES_HTTPS_PORT=6901`, `SELKIES_MODE=websockets`,
+  `SELKIES_PORT=6901`, `SELKIES_ENABLE_HTTPS=true` — clés snakeoil lues via le
+  groupe `ssl-cert` —, `SELKIES_MODE=websockets`,
   `SELKIES_ENABLE_BASIC_AUTH=false`) : même port que KasmVNC, joignable par le
   backend (dial direct ou tunnel selon `CROSS_CLUSTER_MODE`), jamais exposé au
   navigateur. Sous-préfixe `SELKIES_SUBFOLDER=/api/v1/vdi-sessions/<session>/vnc`.
