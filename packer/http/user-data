@@ -1,7 +1,9 @@
 #cloud-config
 users:
   - name: debian
-    uid: 1500
+    # 1600 : le compte de build Packer ne doit pas occuper 1500, réservé à
+    # vdi-selkies (créé par provision.sh avec uid/gid 1500 explicites).
+    uid: 1600
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     shell: /bin/bash
     lock_passwd: false
