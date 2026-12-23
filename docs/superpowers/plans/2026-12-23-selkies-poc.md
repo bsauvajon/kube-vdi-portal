@@ -81,8 +81,9 @@ Ajouter après le bloc KasmVNC (fin de fichier) :
 # POC Selkies : serveur de streaming + Xvfb ; KasmVNC reste installé pour
 # le rollback (VDI_DESKTOP_STACK=kasmvnc).
 apt-get install -y xvfb python3-venv python3-pip
-useradd --system --uid 1500 --user-group --home-dir /var/lib/vdi \
-  --shell /usr/sbin/nologin vdi-selkies || true
+getent group vdi-selkies >/dev/null || groupadd --gid 1500 vdi-selkies
+getent passwd vdi-selkies >/dev/null || useradd --uid 1500 --gid 1500 \
+  --no-create-home --home-dir /var/lib/vdi --shell /usr/sbin/nologin vdi-selkies
 install -d -m 0755 -o root -g root /var/lib/vdi
 install -d -m 0700 -o vdi-selkies -g vdi-selkies /var/lib/vdi/recordings \
   /var/lib/vdi/recordings
@@ -98,7 +99,7 @@ Expected: exit 0.
 - [ ] **Step 4: Vérifier dans une VM construite (fait en Task 12)**
 
 Run (dans la VM) : `id vdi-selkies && /opt/selkies/venv/bin/selkies --version && test -x /usr/bin/Xvfb && stat -c '%a %U' /var/lib/vdi/recordings`
-Expected: `uid=1500(vdi-selkies)`, version `2.1.0`, `700 vdi-selkies`.
+Expected: `uid=1500(vdi-selkies) gid=1500(vdi-selkies)`, version `2.1.0`, `700 vdi-selkies`.
 
 - [ ] **Step 5: Commit**
 
