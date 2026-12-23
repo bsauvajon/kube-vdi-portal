@@ -17,8 +17,8 @@ réseau entrante n'est ajoutée dans la VM** (contrainte SPEC).
 | Log DLP KasmVNC (stack kasmvnc, `data_loss_prevention.logging.level: "info"`) | `clipboard` | `direction` (`in`/`out`), `bytes` (sortie), `mimes` (entrée) | Opposable à kasm-user non-root ; jamais de contenu |
 | Webhook audit Selkies (stack selkies) | `clipboard` | `direction` (`in`/`out`), `bytes`, `mimeType` (métadonnée, jamais le contenu) | Opposable à kasm-user non-root ; jamais de contenu |
 | Webhook audit Selkies (stack selkies) | `recording` | `action` (`start`/`stop`), `filename` (basename), `bytes` (taille à `stop`), `durationSeconds` | Opposable à kasm-user non-root ; jamais le contenu de l'enregistrement |
-| auditd `execve` (`/var/log/audit/audit.log`, clé `vdi-exec`) | `exec` | `binary`, `argv` (tronqué 512), `uid`, `cwd` | Opposable à kasm-user non-root |
-| `~/.bash_history` de kasm-user (fallback si auditd absent) | `shell_fallback` (`source: bash_history`) | `command` (tronqué 512) | Indicatif seulement (contournable) |
+| auditd `execve` (`/var/log/audit/audit.log`, clé `vdi-exec`) | `exec` | `binary`, `argv` (tronqué 512), `uid`, `cwd` | Opposable à kasm-user non-root ; collecté sur les deux piles (KasmVNC et Selkies) |
+| `~/.bash_history` de kasm-user (fallback si auditd absent) | `shell_fallback` (`source: bash_history`) | `command` (tronqué 512) | Indicatif seulement (contournable) ; collecté sur les deux piles |
 | Pipeline CAP-22 (`internal/api/file_handler.go`, décisions opérateur) | ligne `transfer_audit` | `transfer_action` (`upload`/`download`/`review`), `result`, `caseId`, `filename` (basename), `sizeBytes`, `verdict`/motif, `reviewer` | Backend : preuve |
 
 D1 (clipboard) : le niveau `info` loggue direction + taille ; `verbose`
@@ -40,10 +40,13 @@ Tous ces événements restent soumis à la validation backend : `action` ∈
 n'échoue jamais).
 
 D2 (commandes) : modèle de privilèges vérifié — l'agent tourne en root
-(`kasmconfig.go`), l'utilisateur desktop `kasm-user` est uid/gid 1000
-(non-root, `packer/scripts/provision.sh`, défaut `resolveKasmConfig`).
-auditd voit donc tout `execve` de kasm-user ; l'historique shell n'est
-qu'un dégradé documenté.
+sur les deux piles (`kasmconfig.go` / `selkiesconfig.go`), l'utilisateur
+desktop `kasm-user` est uid/gid 1000 (non-root, `packer/scripts/provision.sh`,
+défaut `resolveKasmConfig`). Sur la pile Selkies, Xvfb et Selkies tournent
+sous le compte technique `vdi-selkies` (uid/gid 1500) : `/etc/vdi/selkies.env`
+est en 0600 root et les enregistrements dans `/var/lib/vdi/recordings` en
+0700 `vdi-selkies`, hors de portée de `kasm-user`. auditd voit donc tout
+`execve` de kasm-user ; l'historique shell n'est qu'un dégradé documenté.
 
 D4 (transport) : `internal/agent/audit/` (collecte) → `Buffer` borné
 (500, drop-oldest + compteur) → `EventsSource` du heartbeat → validation
@@ -52,6 +55,24 @@ stricte backend (`internal/api/audit_events.go` : whitelist de types,
 namespace/session/userId **injectée serveur**, jamais crue du guest) →
 `in_vm_event` sur stdout. Le heartbeat ne peut jamais échouer à cause des
 traces (décodage tolérant, envoi best-effort).
+
+En pile Selkies, le collecteur commun continue de fournir `exec` et
+`shell_fallback` (sa jambe clipboard KasmVNC ne trouve pas de log DLP et ne
+produit rien) ; le récepteur webhook loopback de l'agent
+(`internal/agent/selkiesconfig/webhook.go`, `127.0.0.1:19001`, `POST /audit`,
+bearer HMAC dérivé du jeton maître, corps ≤ 64 KiB, réponse 204) mappe
+`clipboard.send`/`clipboard.receive` (direction `out`/`in`, `bytes`,
+`mimeType`) et `recording.start`/`recording.stop` (basename, `bytes`,
+`durationSeconds`) vers le **même** buffer, sans double comptage. Les
+événements `file.*`/`print.*`/`session.*` sont ignorés (transferts de fichiers
+Selkies désactivés : `SELKIES_FILE_TRANSFERS=none`).
+
+Limites des enregistrements : les fichiers restent locaux dans
+`/var/lib/vdi/recordings` (0700 `vdi-selkies`) ; le POC n'implémente ni export
+vers un stockage contrôlé, ni rétention 6 mois, ni lecture depuis le portail.
+Le contenu de l'enregistrement n'entre jamais dans les événements d'audit
+(seuls le basename, la taille et la durée transitent) ; comme toute source
+in-VM, il reste lisible par root dans la VM.
 
 ## Format SIEM (JSONL sur stdout)
 

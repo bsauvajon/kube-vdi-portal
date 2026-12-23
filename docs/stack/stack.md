@@ -7,7 +7,7 @@
 | Backend | Go 1.26, Gin v1.12, client-go v0.36.2, gorilla/websocket, golang-jwt v5 |
 | Frontend (portail) | React 19.2, TypeScript 6.0, Vite 8, Tailwind CSS v4 |
 | Console opérateur | React 19.2, TypeScript 6.0, Vite 8, Tailwind CSS v4 (bundle séparé) |
-| Virtualisation | KubeVirt v1.8.x (VM / VMI, KasmVNC pour le bureau) |
+| Virtualisation | KubeVirt v1.8.x (VM / VMI) ; bureau KasmVNC par défaut, POC Selkies 2.1.0 activable derrière `VDI_DESKTOP_STACK=selkies` (voir [docs/poc/selkies.md](../poc/selkies.md)) |
 | Kubernetes | API 1.36 (client-go v0.36.2), CRD dynamiques groupe `vdi.corp.internal/v1alpha1` |
 | Build d'images | Kaniko (jobs `VdiBuildJob`), images de base via Packer + cloud-init |
 | Stockage | NFS ReadWriteMany (homes utilisateur), virtiofs (montage `/home`) |
@@ -73,6 +73,7 @@ Définitions : `deploy/crds/` ; structs Go : `portal-backend/pkg/apis/vdi/v1alph
 | `OIDC_JWKS_URL` | Endpoint JWKS ; absent → pas de vérification JWT |
 | `OIDC_ISSUER` / `OIDC_AUDIENCE` | Issuer et audience attendus du token |
 | `VDI_LOCAL_MODE` / `OIDC_LOCAL_MODE` | Force le mode JWT local/mock |
+| `VDI_DESKTOP_STACK` | Pile de bureau invitée : absent ou `kasmvnc` → KasmVNC (défaut) ; `selkies` → POC Selkies (voir [docs/poc/selkies.md](../poc/selkies.md)) |
 
 `make local-up` écrit `.env.local`, sourcé automatiquement par
 `make run-backend`.
