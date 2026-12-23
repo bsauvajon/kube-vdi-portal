@@ -142,10 +142,16 @@ func hijackSelkiesWebSocket(c *gin.Context, target sessionTarget) {
 
 	selected := wsTarget.Subprotocol()
 
-	selkiesUpgrader := upgrader
-	// Leave Subprotocols nil so gorilla takes the selected subprotocol from
-	// responseHeader instead of re-negotiating against the browser request.
-	selkiesUpgrader.Subprotocols = nil
+	// Construct a fresh upgrader instead of copying the package-level one:
+	// the KasmVNC branch mutates that shared global's Subprotocols field, so
+	// reading it here would be a data race. Leave Subprotocols nil so gorilla
+	// takes the selected subprotocol from responseHeader instead of
+	// re-negotiating against the browser request.
+	selkiesUpgrader := websocket.Upgrader{
+		ReadBufferSize:  4096,
+		WriteBufferSize: 4096,
+		CheckOrigin:     func(*http.Request) bool { return true },
+	}
 	var responseHeader http.Header
 	if selected != "" {
 		responseHeader = http.Header{}
