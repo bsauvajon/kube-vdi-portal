@@ -1,12 +1,11 @@
 # POC Selkies — rapport et critères go/no-go
 
-> **Statut : mesures in-VM à faire.** Ce rapport décrit l'architecture et les
-> limites du POC Selkies 2.1.0 dans Kube-VDI, et fixe les critères go/no-go.
-> **Aucune mesure in-VM n'a été exécutée dans l'environnement de rédaction**
-> (pas de cluster Kubernetes/KubeVirt local, pas de binaire `packer`, pas de VM) :
-> le tableau §5 est volontairement laissé « à mesurer — non exécuté dans cet
-> environnement ». Le verdict go/no-go reste **en attente** jusqu'à ce que le
-> tableau soit renseigné sur une stack réelle.
+> **Statut : campagne E2E locale exécutée le 23/12/2026** sur la stack k3s
+> locale (k3s v1.37.4, KubeVirt v1.8.4, Keycloak, JuiceFS, registre local),
+> Traefik exposé sur `:8443` pour cohabiter avec le nginx de l'hôte. 8 critères
+> techniques validés (§5, mesures ci-dessous) ; **latence perçue non mesurée**
+> (3 testeurs humains requis) et **cross-cluster non testable** (un seul
+> cluster) → verdict go/no-go **en attente sur la latence**.
 
 POC associé : remplacement de KasmVNC par Selkies (serveur de streaming
 HTML5, MPL-2.0, épinglé à **2.1.0**) derrière le flag `VDI_DESKTOP_STACK`.
@@ -152,8 +151,10 @@ redimensionnement désactivé.
   contexte ; l'événement `recording.stop` émis par Selkies à l'arrêt ne peut
   donc pas être délivré au backend. Le `stop` n'est réellement observable que
   lorsque Selkies redémarre pendant que l'agent est encore actif (par ex.
-  changement GPO clipboard → redémarrage `selkies.service` → finalisation du
-  segment + `recording.stop` puis `recording.start` pour le nouveau segment).
+  changement GPO clipboard → `DELETE /api/recording` appelé par l'agent avant
+  `systemctl restart selkies` → finalisation du segment + `recording.stop`
+  puis `recording.start` pour le nouveau segment ; le desktop Xfce n'est pas
+  redémarré, `RemapUser` étant idempotent quand uid/gid/home sont inchangés).
   Un mécanisme de flush final reste à concevoir pour couvrir l'arrêt de
   session.
 - Les fichiers restent sur le disque de la VM, dans le répertoire
@@ -288,15 +289,15 @@ exécution sur la stack réelle.
 
 | Critère | Méthode | Seuil go | Mesure | Verdict |
 |---|---|---|---|---|
-| Console HTML5 | ouvrir la console via le portail, taper, copier-coller dans Firefox/Chromium (voir §5.1) | bureau interactif, pas de plugin | à mesurer — non exécuté dans cet environnement | en attente |
-| Latence perçue | même VM/hôte, KasmVNC vs Selkies, 3 testeurs, tâche scriptée identique (voir §5.2) | ≥ 4.0/5.0 (SPEC) | à mesurer — non exécuté dans cet environnement | en attente |
-| Clipboard OFF | `VdiProfile` `clipboardEnabled=false` → attendre ≤ 2 heartbeats (60 s) ; copier dans l'invité, coller navigateur, et inverse (voir §5.3) | aucun transfert ; desktop xfce non redémarré ; console reconnexion OK | à mesurer — non exécuté dans cet environnement | en attente |
-| Audit clipboard | copier 50 octets texte invité→client et client→invité (voir §5.4) | 2 lignes `in_vm_event` `type=clipboard` `direction=out/in` `bytes` `mimeType`, **aucun contenu** | à mesurer — non exécuté dans cet environnement | en attente |
-| Enregistrement | session 2 min, fichier dans `/var/lib/vdi/recordings` (voir §5.5) | fMP4 lisible (`ffprobe`), événements `recording.start/stop` (le `stop` est observable au redémarrage Selkies agent vivant, pas sur SIGTERM), taille cohérente | à mesurer — non exécuté dans cet environnement | en attente |
-| Cloisonnement | en `kasm-user` : `cat /etc/vdi/selkies.env`, `ls /var/lib/vdi/recordings`, `cat /proc/<pid selkies>/environ` (voir §5.6) | Permission denied partout | à mesurer — non exécuté dans cet environnement | en attente |
-| Jeton console | ouvrir `/vnc` sans jeton visuel ; 2e ouverture de console (voir §5.7) | 401 portail ; 1re console déconnectée | à mesurer — non exécuté dans cet environnement | en attente |
-| Cross-cluster (si cluster dispo) | `CROSS_CLUSTER_MODE=true`, `/vnc-token` + console (voir §5.8) | 200 + flux OK via tunnel | à mesurer — non exécuté dans cet environnement | en attente |
-| Repli KasmVNC | `VDI_DESKTOP_STACK` non défini (voir §5.9) | parcours KasmVNC inchangé, tests Go existants verts | à mesurer — non exécuté dans cet environnement | en attente |
+| Console HTML5 | ouvrir la console via le portail, taper, copier-coller dans Firefox/Chromium (voir §5.1) | bureau interactif, pas de plugin | Chromium : page `Selkies`, canvas 1920x1080 + vidéo, WS connecté, bureau Xfce rendu (capture) | **go** |
+| Latence perçue | même VM/hôte, KasmVNC vs Selkies, 3 testeurs, tâche scriptée identique (voir §5.2) | ≥ 4.0/5.0 (SPEC) | non mesurée — 3 testeurs humains requis | en attente |
+| Clipboard OFF | `VdiProfile` `clipboardEnabled=false` → attendre ≤ 2 heartbeats (60 s) ; copier dans l'invité, coller navigateur, et inverse (voir §5.3) | aucun transfert ; desktop xfce non redémarré ; console reconnexion OK | `SELKIES_ENABLE_CLIPBOARD=false`, Selkies redémarré, PID Xfce 1178 inchangé, panneau presse-papiers masqué, aucun transfert ni événement clipboard (browser↔invité), reconnexion console OK | **go** |
+| Audit clipboard | copier 50 octets texte invité→client et client→invité (voir §5.4) | 2 lignes `in_vm_event` `type=clipboard` `direction=out/in` `bytes` `mimeType`, **aucun contenu** | `direction=out bytes=50 mimeType=text/plain` puis `direction=in bytes=50 mimeType=text/plain` ; 0 occurrence du contenu dans les logs | **go** |
+| Enregistrement | session 2 min, fichier dans `/var/lib/vdi/recordings` (voir §5.5) | fMP4 lisible (`ffprobe`), événements `recording.start/stop` (le `stop` est observable au redémarrage Selkies agent vivant, pas sur SIGTERM), taille cohérente | `poc-selkies-1798065964.mp4` : 7 375 570 o, `ffprobe` H.264 1920x1080 86,06 s ; `recording.start` + `recording.stop` (bytes 7375570, durationSeconds 86.06) livrés au backend au redémarrage Selkies ; `stop` final sur SIGTERM toujours non livré (limite connue) | **go** |
+| Cloisonnement | en `kasm-user` : `cat /etc/vdi/selkies.env`, `ls /var/lib/vdi/recordings`, `cat /proc/<pid selkies>/environ` (voir §5.6) | Permission denied partout | `kasm-user` uid=1001 : Permission denied sur les 3 commandes ; `selkies.env` 600 root:root, `recordings` 700 `vdi-selkies:vdi-selkies`, Selkies uid 1500 | **go** |
+| Jeton console | ouvrir `/vnc` sans jeton visuel ; 2e ouverture de console (voir §5.7) | 401 portail ; 1re console déconnectée | `/vnc/` sans jeton → HTTP 401 JSON ; nouveau `vnc-token` → Selkies coupe le client actif (`Client for 'primary' disconnected`), la 2e console fonctionne | **go** |
+| Cross-cluster (si cluster dispo) | `CROSS_CLUSTER_MODE=true`, `/vnc-token` + console (voir §5.8) | 200 + flux OK via tunnel | non testé — un seul cluster local disponible | non testé |
+| Repli KasmVNC | `VDI_DESKTOP_STACK` non défini (voir §5.9) | parcours KasmVNC inchangé, tests Go existants verts | variable retirée → `status.desktopStack=kasmvnc`, cloud-init `VDI_DESKTOP_STACK="kasmvnc"`, aucun Secret `-selkies-master`, `/vnc-token` sans `selkiesToken`, console KasmVNC « Connecté (chiffré) » ; `go test ./...` PASS | **go** |
 
 ### 5.1 Console HTML5
 
