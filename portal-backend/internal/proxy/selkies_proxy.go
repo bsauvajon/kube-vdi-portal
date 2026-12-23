@@ -126,6 +126,11 @@ func hijackSelkiesWebSocket(c *gin.Context, target sessionTarget) {
 	if protocols := websocket.Subprotocols(c.Request); len(protocols) > 0 {
 		headers.Set("Sec-WebSocket-Protocol", strings.Join(protocols, ", "))
 	}
+	// The browser's selkies_token cookie authenticates the WebSocket leg too;
+	// never forward Authorization/Origin/Referer upstream.
+	if cookie := c.Request.Header.Get("Cookie"); cookie != "" {
+		headers.Set("Cookie", cookie)
+	}
 
 	targetURL := fmt.Sprintf("wss://%s:%d%s", target.IP, target.VncPort, c.Request.URL.RequestURI())
 	wsTarget, resp, err := dialer.Dial(targetURL, headers)
@@ -133,7 +138,7 @@ func hijackSelkiesWebSocket(c *gin.Context, target sessionTarget) {
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
-		slog.Error("selkies-proxy: failed to dial upstream websocket", "url", targetURL, "error", err)
+		slog.Error("selkies-proxy: failed to dial upstream websocket", "path", c.Request.URL.Path, "error", err)
 		// Must be written before any browser upgrade happens.
 		writeDesktopNotReady(c.Writer)
 		return

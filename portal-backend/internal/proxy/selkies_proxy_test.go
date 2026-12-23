@@ -127,10 +127,16 @@ func TestSelkiesProxy_WebSocketRelaysSelectedSubprotocol(t *testing.T) {
 		Subprotocols: []string{"selkies", "selkies.token.tok"},
 	}
 	receivedAuth := make(chan string, 1)
+	receivedCookie := make(chan string, 1)
+	receivedOrigin := make(chan string, 1)
+	receivedReferer := make(chan string, 1)
 	upstreamPath := make(chan string, 1)
 
 	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuth <- r.Header.Get("Authorization")
+		receivedCookie <- r.Header.Get("Cookie")
+		receivedOrigin <- r.Header.Get("Origin")
+		receivedReferer <- r.Header.Get("Referer")
 		upstreamPath <- r.URL.RequestURI()
 		conn, err := upgraderMock.Upgrade(w, r, nil)
 		if err != nil {
@@ -163,6 +169,7 @@ func TestSelkiesProxy_WebSocketRelaysSelectedSubprotocol(t *testing.T) {
 	headers := http.Header{}
 	headers.Set("Authorization", "Bearer supersecret")
 	headers.Set("Origin", "https://portal.example")
+	headers.Set("Referer", "https://portal.example/api/v1/vdi-sessions/s1/vnc/")
 	headers.Set("Cookie", "selkies_token=abc")
 
 	clientConn, resp, err := dialer.Dial(wsURL, headers)
@@ -180,6 +187,15 @@ func TestSelkiesProxy_WebSocketRelaysSelectedSubprotocol(t *testing.T) {
 
 	if got := <-receivedAuth; got != "" {
 		t.Errorf("upstream Authorization = %q, want empty", got)
+	}
+	if got := <-receivedCookie; !strings.Contains(got, "selkies_token=abc") {
+		t.Errorf("upstream Cookie = %q, want selkies_token=abc", got)
+	}
+	if got := <-receivedOrigin; got != "" {
+		t.Errorf("upstream Origin = %q, want empty", got)
+	}
+	if got := <-receivedReferer; got != "" {
+		t.Errorf("upstream Referer = %q, want empty", got)
 	}
 	if got := <-upstreamPath; got != "/api/v1/vdi-sessions/s1/vnc/websockets" {
 		t.Errorf("upstream path = %q, want full path unchanged", got)

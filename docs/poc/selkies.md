@@ -165,8 +165,10 @@ redimensionnement désactivé.
 - **Pas de watermark, de censure de zone ni de rate-limit clavier** : ces
   fonctionnalités KasmVNC ne sont pas reprises dans le POC (hors POC).
 - **Une console par session** : chaque `POST /vnc-token` remplace la table de
-  jetons Selkies ; ouvrir une deuxième console déconnecte la première
-  (comportement attendu et testé au niveau unitaire).
+  jetons Selkies ; ouvrir une deuxième console doit déconnecter la première.
+  Les tests unitaires couvrent la table de jetons à entrée unique et
+  `POST /api/tokens`, pas la déconnexion effective à l'exécution (à valider
+  en E2E, voir §5.7).
 - **Changement GPO clipboard = redémarrage Selkies + reconnexion** : une
   modification de `VdiProfile.spec.clipboardEnabled` change le hash de config ;
   l'agent réécrit `selkies.env` et redémarre `selkies.service` (le bureau Xfce

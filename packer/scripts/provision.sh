@@ -49,6 +49,7 @@ apt-get install -y xvfb python3-venv python3-pip
 getent group vdi-selkies >/dev/null || groupadd --gid 1500 vdi-selkies
 getent passwd vdi-selkies >/dev/null || useradd --uid 1500 --gid 1500 \
   --no-create-home --home-dir /var/lib/vdi --shell /usr/sbin/nologin vdi-selkies
+usermod -aG ssl-cert vdi-selkies || true
 install -d -m 0755 -o root -g root /var/lib/vdi
 install -d -m 0700 -o vdi-selkies -g vdi-selkies /var/lib/vdi/recordings
 python3 -m venv /opt/selkies/venv

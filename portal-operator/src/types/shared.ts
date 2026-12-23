@@ -161,6 +161,7 @@ export interface SessionStatus {
   policySyncedAt?: string;
   firstAgentHeartbeatTime?: string;
   stopReason?: string;
+  desktopStack?: string;
 }
 
 export interface VdiSession {

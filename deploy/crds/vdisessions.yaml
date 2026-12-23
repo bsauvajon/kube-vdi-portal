@@ -96,6 +96,11 @@ spec:
                   type: string
                 stopReason:
                   type: string
+                # Guest desktop stack ("kasmvnc" | "selkies"); drives the
+                # console protocol choice in the proxy and API. Must be
+                # declared here or the API server prunes it from status.
+                desktopStack:
+                  type: string
       additionalPrinterColumns:
         - name: Applied-Policy-Hash
           type: string

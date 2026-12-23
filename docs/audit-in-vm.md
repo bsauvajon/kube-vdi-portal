@@ -40,7 +40,12 @@ uniquement le **basename** du fichier (`filename`, normalisé serveur via
 Tous ces événements restent soumis à la validation backend : `action` ∈
 {`start`,`stop`}, basename non vide ≤ 512, `bytes` ≥ 0, `durationSeconds`
 ∈ [0, 7 j], identité injectée serveur, drop + compteur sinon (le heartbeat
-n'échoue jamais).
+n'échoue jamais). Caveat : au SIGTERM final de l'agent, le récepteur webhook
+et le heartbeat s'arrêtent sur le même contexte, si bien que le `stop` émis
+à l'arrêt de la session n'est pas délivré ; seuls les arrêts/redémarrages
+de Selkies survenus agent vivant (par ex. redémarrage pour changement GPO)
+produisent des événements `recording.stop`/`recording.start` observables
+(voir `docs/poc/selkies.md`).
 
 D2 (commandes) : modèle de privilèges vérifié — l'agent tourne en root
 sur les deux piles (`kasmconfig.go` / `selkiesconfig.go`), l'utilisateur
