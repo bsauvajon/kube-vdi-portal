@@ -138,8 +138,11 @@ redimensionnement désactivé.
 - Après le premier `Apply` réussi, l'agent démarre `selkiesconfig.Recorder`
   (une seule fois). Toutes les 2 s, il vérifie `/api/health` puis
   `/api/recording` ; si aucun enregistrement n'est actif, il appelle
-  `POST /api/recording` avec le chemin absolu
-  `/var/lib/vdi/recordings/<session>-<timestamp unix>.mp4`.
+  `POST /api/recording` avec le nom relatif
+  `<session>-<timestamp unix>.mp4`. Selkies refuse les chemins absolus et toute
+  sortie de son répertoire file-manager : `SELKIES_FILE_MANAGER_PATH` est donc
+  fixé à `/var/lib/vdi/recordings` (0700 `vdi-selkies`), et les transferts de
+  fichiers restent coupés (`SELKIES_FILE_TRANSFERS=none`).
 - Sur arrêt de l'agent (SIGTERM, contexte annulé), le recorder appelle
   `DELETE /api/recording` (timeout 5 s) et `run()` attend sa fin avant de
   quitter afin de finaliser l'enregistrement fMP4. Chaque segment fMP4 reste

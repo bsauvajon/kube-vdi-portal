@@ -204,10 +204,12 @@ func renderEnv(cfg Config) string {
 		fmt.Sprintf("SELKIES_ENABLE_CLIPBOARD=%t", cfg.ClipboardEnabled),
 		"SELKIES_ENABLE_BINARY_CLIPBOARD=false",
 		"SELKIES_FILE_TRANSFERS=none",
-		// ~/Desktop par défaut = /var/lib/vdi/Desktop non inscriptible (HOME
-		// sans création) : Selkies logue une erreur au démarrage même quand les
-		// transferts sont coupés. chemin inscriptible fourni par RuntimeDirectory.
-		"SELKIES_FILE_MANAGER_PATH=/run/vdi-selkies/files",
+		// Répertoire file-manager de Selkies = répertoire des enregistrements
+		// (0700 vdi-selkies, hors home NFS). L'API /api/recording n'accepte que
+		// des noms relatifs à ce répertoire ; sans ce réglage, le défaut
+		// ~/Desktop (/var/lib/vdi/Desktop, HOME non créé) est inscriptible ni
+		// par vdi-selkies et placerait les enregistrements dans le home.
+		"SELKIES_FILE_MANAGER_PATH=/var/lib/vdi/recordings",
 		"SELKIES_PRINTING_ENABLED=false",
 		"SELKIES_MICROPHONE_ENABLED=false",
 		"SELKIES_WEBCAM_ENABLED=false",

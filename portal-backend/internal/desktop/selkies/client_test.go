@@ -94,13 +94,13 @@ func TestRecordingLifecycle(t *testing.T) {
 	if err != nil || active {
 		t.Fatalf("RecordingActive = %v, %v", active, err)
 	}
-	if err := c.StartRecording(context.Background(), "/var/lib/vdi/recordings/s1-1.mp4"); err != nil {
+	if err := c.StartRecording(context.Background(), "s1-1.mp4"); err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
 	if err := c.StopRecording(context.Background()); err != nil {
 		t.Fatalf("StopRecording: %v", err)
 	}
-	if recPath != "/var/lib/vdi/recordings/s1-1.mp4" {
+	if recPath != "s1-1.mp4" {
 		t.Errorf("recording path = %q", recPath)
 	}
 	if len(calls) != 3 {

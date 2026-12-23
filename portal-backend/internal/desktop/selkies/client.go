@@ -92,9 +92,11 @@ func (c *Client) RecordingActive(ctx context.Context) (bool, error) {
 	return st.Active, nil
 }
 
-// StartRecording démarre un enregistrement vers un chemin absolu .mp4.
-func (c *Client) StartRecording(ctx context.Context, absPath string) error {
-	b, err := json.Marshal(map[string]string{"path": absPath})
+// StartRecording démarre un enregistrement vers name, chemin RELATIF au
+// répertoire file-manager de Selkies (SELKIES_FILE_MANAGER_PATH=/var/lib/vdi/recordings).
+// Selkies refuse (400) tout chemin absolu ou toute traversée hors de ce répertoire.
+func (c *Client) StartRecording(ctx context.Context, name string) error {
+	b, err := json.Marshal(map[string]string{"path": name})
 	if err != nil {
 		return err
 	}

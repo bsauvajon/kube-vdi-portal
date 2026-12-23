@@ -15,8 +15,9 @@ import (
 // recording whenever none is active, so a server restart, a GPO change or a
 // crash never leaves a session unrecorded. On shutdown it stops the current
 // recording cleanly. It never creates files itself: Selkies runs as
-// vdi-selkies and writes into Dir, which is owned by vdi-selkies (0700); the
-// agent (root) only sends absolute paths over the API.
+// vdi-selkies and writes into Dir, which is owned by vdi-selkies (0700) and is
+// Selkies' file-manager directory; the agent (root) only sends relative names
+// over the API (Selkies refuses absolute paths).
 type Recorder struct {
 	Client   *selkies.Client
 	Dir      string        // /var/lib/vdi/recordings
@@ -53,12 +54,15 @@ func (r *Recorder) Run(ctx context.Context) error {
 		if active {
 			return
 		}
-		path := filepath.Join(r.Dir, fmt.Sprintf("%s-%d.mp4", r.Session, time.Now().Unix()))
-		if err := r.Client.StartRecording(hctx, path); err != nil {
-			slog.Error("selkies recording start failed", "path", path, "error", err)
+		// Le nom est relatif au répertoire file-manager de Selkies
+		// (/var/lib/vdi/recordings) : Selkies refuse les chemins absolus.
+		name := fmt.Sprintf("%s-%d.mp4", r.Session, time.Now().Unix())
+		abs := filepath.Join(r.Dir, name)
+		if err := r.Client.StartRecording(hctx, name); err != nil {
+			slog.Error("selkies recording start failed", "path", abs, "error", err)
 			return
 		}
-		slog.Info("selkies recording started", "path", path)
+		slog.Info("selkies recording started", "path", abs)
 	}
 
 	tick()

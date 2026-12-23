@@ -59,8 +59,8 @@ func TestRecorder_StartsWhenInactiveAndStopsOnCancel(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	mu.Lock()
-	if len(starts) == 0 || !strings.HasPrefix(starts[0], rc.Dir) || !strings.HasSuffix(starts[0], ".mp4") {
-		t.Fatalf("starts = %v", starts)
+	if len(starts) == 0 || strings.HasPrefix(starts[0], "/") || !strings.HasPrefix(starts[0], "s1-") || !strings.HasSuffix(starts[0], ".mp4") {
+		t.Fatalf("starts = %v (attendu un nom relatif s1-<unix>.mp4)", starts)
 	}
 	mu.Unlock()
 	cancel()
