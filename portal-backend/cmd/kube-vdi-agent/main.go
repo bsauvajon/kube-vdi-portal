@@ -158,6 +158,23 @@ func run(ctx context.Context, cfg Config) {
 		subfolder := "/api/v1/vdi-sessions/" + name + "/vnc"
 		var recorderOnce sync.Once
 		cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
+			// Avant un restart de Selkies déclenché par un changement de config,
+			// demander l'arrêt de l'enregistrement via l'API : Selkies n'émet
+			// recording.stop que sur DELETE /api/recording, pas sur SIGTERM.
+			selkiesconfig.StopRecordingBeforeRestart = func(sc selkiesconfig.Config) error {
+				c := &selkies.Client{
+					Origin:      "https://127.0.0.1:6901",
+					Subfolder:   sc.Subfolder,
+					MasterToken: sc.MasterToken,
+					HTTP: &http.Client{
+						Timeout:   5 * time.Second,
+						Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // loopback Selkies self-signed cert
+					},
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				return c.StopRecording(ctx)
+			}
 			if err := baseApply(kc); err != nil {
 				return err
 			}

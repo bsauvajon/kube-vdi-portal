@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -90,6 +91,13 @@ func AuditToken(master string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
+// StopRecordingBeforeRestart est appelé par Apply avant le redémarrage de
+// selkies, uniquement quand la config change. L'agent y branche l'API Selkies
+// locale (DELETE /api/recording) pour que le segment courant soit finalisé et
+// que recording.stop soit émis par Selkies. No-op par défaut (tests, autre
+// pile).
+var StopRecordingBeforeRestart = func(cfg Config) error { return nil }
+
 // Apply reconciles the guest's Selkies config to cfg, only writing anything
 // or restarting services when cfg differs (by hash) from what was last
 // successfully applied - an idempotent heartbeat must not interrupt an active
@@ -118,6 +126,14 @@ func Apply(cfg Config) error {
 	}
 	if err := writeUnits(cfg); err != nil {
 		return fmt.Errorf("selkiesconfig: units: %w", err)
+	}
+	// Hook fourni par l'agent (client API Selkies local) : demander l'arrêt
+	// de l'enregistrement AVANT de redémarrer selkies pour que le serveur
+	// finalise le segment et émette recording.stop (agent vivant → webhook
+	// livré). Meilleur effort : un échec (serveur pas encore prêt au premier
+	// Apply) ne doit pas empêcher l'application de la config.
+	if err := StopRecordingBeforeRestart(cfg); err != nil {
+		slog.Debug("selkies pre-restart recording stop failed", "error", err)
 	}
 	if err := restartServices(); err != nil {
 		return fmt.Errorf("selkiesconfig: restart: %w", err)

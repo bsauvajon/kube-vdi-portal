@@ -37,6 +37,13 @@ var Chown = os.Chown
 // runCmd is passed in so each caller keeps its own test seam instead of
 // mutating a shared package var.
 func RemapUser(runCmd func(name string, args ...string) error, uid, gid int64, home string) error {
+	// Idempotence : si kasm-user a déjà l'uid/gid/home demandés, ne rien
+	// toucher. Un changement de config sans changement d'identité (GPO
+	// clipboard, résolution...) ne doit pas tuer le desktop Xfce en cours
+	// (pkill -u kasm-user + usermod le faisaient à chaque Apply).
+	if ensureIdentityMatches(uid, gid, home) {
+		return nil
+	}
 	_ = runCmd("pkill", "-u", "kasm-user") // exit-1 ("no process found") is not an error here
 	if err := runCmd("groupmod", "-g", fmt.Sprint(gid), "kasm-user"); err != nil {
 		if fallbackErr := runCmd("groupmod", "-g", fmt.Sprint(gid), currentPrimaryGroup()); fallbackErr != nil {
