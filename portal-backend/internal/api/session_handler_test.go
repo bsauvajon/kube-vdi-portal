@@ -3,11 +3,14 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -19,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/fake"
 
+	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
 )
@@ -1171,5 +1175,358 @@ func TestCreateVdiSession_MockDesktopStackDefaultsKasmVnc(t *testing.T) {
 	}
 	if hasToken {
 		t.Errorf("Expected no selkiesMasterToken on kasmvnc mock session")
+	}
+}
+
+func visualTokenCountForTest(v *security.JWTVerifier) int {
+	return reflect.ValueOf(v).Elem().FieldByName("visualTokens").Len()
+}
+
+func newVncTokenFakeClient(t *testing.T, objects ...runtime.Object) *fake.FakeDynamicClient {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	gvrToListKind := map[schema.GroupVersionResource]string{
+		gvr.Session: "VdiSessionList",
+		{Group: "", Version: "v1", Resource: "secrets"}: "SecretList",
+	}
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objects...)
+	old := DynamicClient
+	DynamicClient = client
+	t.Cleanup(func() { DynamicClient = old })
+	return client
+}
+
+func vncTokenSelkiesSessionObject(namespace, name, user string, port int64) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiSession",
+			"metadata": map[string]interface{}{
+				"name":      name,
+				"namespace": namespace,
+			},
+			"spec": map[string]interface{}{
+				"user": user,
+			},
+			"status": map[string]interface{}{
+				"status":       v1alpha1.VdiSessionStatusRunning,
+				"desktopStack": "selkies",
+				"ip":           "127.0.0.1",
+				"vncPort":      port,
+			},
+		},
+	}
+}
+
+func vncTokenSelkiesMasterSecret(namespace, name, value string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      name + selkiesMasterSecretSuffix,
+				"namespace": namespace,
+			},
+			"stringData": map[string]interface{}{"value": value},
+			"type":       "Opaque",
+		},
+	}
+}
+
+func postVncToken(t *testing.T, r http.Handler, name, userID string) *httptest.ResponseRecorder {
+	t.Helper()
+	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions/"+name+"/vnc-token", nil)
+	req.Header.Set("Authorization", "Bearer mock-token-"+userID)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestGenerateVncSessionToken_SelkiesProvisionsSessionToken(t *testing.T) {
+	ClearMockStore()
+	t.Cleanup(ClearMockStore)
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+	oldDynamic := DynamicClient
+	DynamicClient = nil
+	t.Cleanup(func() { DynamicClient = oldDynamic })
+
+	r := SetupRouter()
+	userID := "brice"
+	name := "selkies-mock-session"
+	store.mu.Lock()
+	store.sessions[HashUserNamespace(userID)+"/"+name] = map[string]interface{}{
+		"id":           name,
+		"user":         userID,
+		"status":       v1alpha1.VdiSessionStatusRunning,
+		"desktopStack": "selkies",
+	}
+	store.mu.Unlock()
+
+	w := postVncToken(t, r, name, userID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing data object in response: %v", resp)
+	}
+	visualToken, _ := data["token"].(string)
+	if visualToken == "" {
+		t.Fatalf("expected visual token string, got %v", data)
+	}
+	selkiesToken, _ := data["selkiesToken"].(string)
+	if len(selkiesToken) != 32 {
+		t.Fatalf("selkiesToken = %q, want 32 hex characters", selkiesToken)
+	}
+	if _, err := hex.DecodeString(selkiesToken); err != nil {
+		t.Fatalf("selkiesToken %q is not hex: %v", selkiesToken, err)
+	}
+	if selkiesToken == visualToken {
+		t.Fatal("selkiesToken must differ from visual token")
+	}
+	if got, ok := TokenVerifier.ValidateVisualTokenNoConsume(visualToken, name); !ok || got != userID {
+		t.Fatalf("visual token not registered for %q: user=%q ok=%v", userID, got, ok)
+	}
+}
+
+func TestGenerateVncSessionToken_KasmVNCOmitsSelkiesToken(t *testing.T) {
+	ClearMockStore()
+	t.Cleanup(ClearMockStore)
+	t.Setenv("VDI_DESKTOP_STACK", "")
+	oldDynamic := DynamicClient
+	DynamicClient = nil
+	t.Cleanup(func() { DynamicClient = oldDynamic })
+
+	r := SetupRouter()
+	userID := "brice"
+	name := "kasmvnc-mock-token-session"
+	store.mu.Lock()
+	store.sessions[HashUserNamespace(userID)+"/"+name] = map[string]interface{}{
+		"id":           name,
+		"user":         userID,
+		"status":       v1alpha1.VdiSessionStatusRunning,
+		"desktopStack": "kasmvnc",
+	}
+	store.mu.Unlock()
+
+	w := postVncToken(t, r, name, userID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing data object in response: %v", resp)
+	}
+	if _, present := data["selkiesToken"]; present {
+		t.Errorf("kasmvnc response must not include selkiesToken: %v", data)
+	}
+	if token, _ := data["token"].(string); token == "" {
+		t.Fatalf("expected visual token string, got %v", data)
+	}
+}
+
+func TestGenerateVncSessionToken_LiveSelkiesProvisionsSessionToken(t *testing.T) {
+	ClearMockStore()
+	t.Cleanup(ClearMockStore)
+	const userID = "brice"
+	const name = "selkies-live-session"
+	const master = "live-selkies-master"
+	namespace := HashUserNamespace(userID)
+
+	type tokensRequest struct {
+		path string
+		auth string
+		body map[string]map[string]interface{}
+	}
+	got := make(chan tokensRequest, 1)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got <- tokensRequest{path: r.URL.Path, auth: r.Header.Get("Authorization"), body: body}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	port, err := strconv.ParseInt(u.Port(), 10, 64)
+	if err != nil {
+		t.Fatalf("parse server port: %v", err)
+	}
+
+	newVncTokenFakeClient(t,
+		vncTokenSelkiesSessionObject(namespace, name, userID, port),
+		vncTokenSelkiesMasterSecret(namespace, name, master),
+	)
+	r := SetupRouter()
+
+	w := postVncToken(t, r, name, userID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
+	}
+
+	select {
+	case req := <-got:
+		if req.path != "/api/v1/vdi-sessions/"+name+"/vnc/api/tokens" {
+			t.Errorf("Selkies path = %q, want %q", req.path, "/api/v1/vdi-sessions/"+name+"/vnc/api/tokens")
+		}
+		if req.auth != "Bearer "+master {
+			t.Errorf("Authorization = %q, want Bearer <master>", req.auth)
+		}
+		if len(req.body) != 1 {
+			t.Fatalf("token table = %v, want exactly one session token", req.body)
+		}
+		for tok, entry := range req.body {
+			if len(tok) != 32 {
+				t.Errorf("installed token %q len = %d, want 32 full-width hex chars", tok, len(tok))
+			}
+			if _, err := hex.DecodeString(tok); err != nil {
+				t.Errorf("installed token %q is not hex: %v", tok, err)
+			}
+			if entry["role"] != "controller" {
+				t.Errorf("role = %v, want controller", entry["role"])
+			}
+		}
+	default:
+		t.Fatal("fake Selkies server received no /api/tokens request")
+	}
+
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing data object in response: %v", resp)
+	}
+	visualToken, _ := data["token"].(string)
+	selkiesToken, _ := data["selkiesToken"].(string)
+	if visualToken == "" || len(selkiesToken) != 32 {
+		t.Fatalf("unexpected response data: %v", data)
+	}
+	if got, ok := TokenVerifier.ValidateVisualTokenNoConsume(visualToken, name); !ok || got != userID {
+		t.Fatalf("visual token not registered for %q: user=%q ok=%v", userID, got, ok)
+	}
+}
+
+func TestGenerateVncSessionToken_LiveKasmVNCOmitsSelkiesToken(t *testing.T) {
+	ClearMockStore()
+	t.Cleanup(ClearMockStore)
+	const userID = "brice"
+	const name = "kasmvnc-live-session"
+	namespace := HashUserNamespace(userID)
+
+	session := vncTokenSelkiesSessionObject(namespace, name, userID, 6901)
+	if err := unstructured.SetNestedField(session.Object, "kasmvnc", "status", "desktopStack"); err != nil {
+		t.Fatalf("set desktopStack: %v", err)
+	}
+	newVncTokenFakeClient(t, session)
+	r := SetupRouter()
+
+	w := postVncToken(t, r, name, userID)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	data, _ := resp["data"].(map[string]interface{})
+	if _, present := data["selkiesToken"]; present {
+		t.Errorf("kasmvnc response must not include selkiesToken: %v", data)
+	}
+	if token, _ := data["token"].(string); token == "" {
+		t.Fatalf("expected visual token string, got %v", data)
+	}
+}
+
+func TestGenerateVncSessionToken_LiveSelkiesNotReadyReturns503(t *testing.T) {
+	ClearMockStore()
+	t.Cleanup(ClearMockStore)
+	const userID = "brice"
+	const name = "selkies-not-ready"
+	namespace := HashUserNamespace(userID)
+
+	// No master secret exists yet: must fail before any token is minted.
+	newVncTokenFakeClient(t, vncTokenSelkiesSessionObject(namespace, name, userID, 6901))
+	r := SetupRouter()
+
+	before := visualTokenCountForTest(TokenVerifier)
+	w := postVncToken(t, r, name, userID)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d. Body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	errObj, _ := resp["error"].(map[string]interface{})
+	if errObj["code"] != "DESKTOP_NOT_READY" {
+		t.Errorf("error.code = %v, want DESKTOP_NOT_READY", errObj["code"])
+	}
+	if _, hasData := resp["data"]; hasData {
+		t.Errorf("error response must not carry data: %v", resp)
+	}
+	if after := visualTokenCountForTest(TokenVerifier); after != before {
+		t.Errorf("visual token count changed from %d to %d on 503", before, after)
+	}
+}
+
+func TestGenerateVncSessionToken_LiveSelkiesTokenInstallFailureReturns503(t *testing.T) {
+	ClearMockStore()
+	t.Cleanup(ClearMockStore)
+	const userID = "brice"
+	const name = "selkies-install-fail"
+	const master = "live-selkies-master"
+	namespace := HashUserNamespace(userID)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse server URL: %v", err)
+	}
+	port, err := strconv.ParseInt(u.Port(), 10, 64)
+	if err != nil {
+		t.Fatalf("parse server port: %v", err)
+	}
+
+	newVncTokenFakeClient(t,
+		vncTokenSelkiesSessionObject(namespace, name, userID, port),
+		vncTokenSelkiesMasterSecret(namespace, name, master),
+	)
+	r := SetupRouter()
+
+	before := visualTokenCountForTest(TokenVerifier)
+	w := postVncToken(t, r, name, userID)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when Selkies rejects SetTokens, got %d. Body: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	errObj, _ := resp["error"].(map[string]interface{})
+	if errObj["code"] != "DESKTOP_NOT_READY" {
+		t.Errorf("error.code = %v, want DESKTOP_NOT_READY", errObj["code"])
+	}
+	if _, hasData := resp["data"]; hasData {
+		t.Errorf("error response must not carry data: %v", resp)
+	}
+	if after := visualTokenCountForTest(TokenVerifier); after != before {
+		t.Errorf("visual token count changed from %d to %d on 503", before, after)
 	}
 }
