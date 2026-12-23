@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"kube-vdi/backend/internal/agent/posixuser"
 )
 
 // Config is the desired KasmVNC state for this VM. PosixUID/PosixGID,
@@ -51,19 +53,13 @@ var (
 
 // chown is os.Chown behind a package var so tests (running unprivileged) can
 // stub it out - only root can chown to an arbitrary uid/gid.
-var chown = os.Chown
+var chown = posixuser.Chown
 
 // runCmd executes name with args (never a shell string - argv slices avoid
 // injection by construction). A package var so tests can stub it out; no
-// real systemd/usermod/kasmvncpasswd is available in CI.
-var runCmd = func(name string, args ...string) error {
-	//nolint:gosec // G204: name/args are argv slices from this package's own fixed call sites (usermod/groupmod/pkill/systemctl), never a shell string built from untrusted input
-	out, err := exec.Command(name, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s %v: %w: %s", name, args, err, out)
-	}
-	return nil
-}
+// real systemd/usermod/kasmvncpasswd is available in CI. Defaults to the
+// shared posixuser runner.
+var runCmd = posixuser.RunCmd
 
 // Apply reconciles the guest's KasmVNC config to cfg (AC4), only writing
 // anything or restarting the service when cfg differs (by hash) from what
@@ -118,32 +114,12 @@ func desiredHash(cfg Config) string {
 }
 
 // remapUser ports session_controller.go's removed cloud-init runcmd steps
-// (Decision 2A) verbatim: kill anything holding the old uid/gid open, then
-// remap kasm-user's group and user (including its $HOME, so KasmVNC's
-// config dir resolves into the NFS-mounted home, not the local default).
+// (Decision 2A) verbatim via the shared posixuser helper: kill anything
+// holding the old uid/gid open, then remap kasm-user's group and user
+// (including its $HOME, so KasmVNC's config dir resolves into the NFS-mounted
+// home, not the local default).
 func remapUser(uid, gid int64, home string) error {
-	_ = runCmd("pkill", "-u", "kasm-user") // exit-1 ("no process found") is not an error here
-	if err := runCmd("groupmod", "-g", fmt.Sprint(gid), "kasm-user"); err != nil {
-		if fallbackErr := runCmd("groupmod", "-g", fmt.Sprint(gid), currentPrimaryGroup()); fallbackErr != nil {
-			return err
-		}
-	}
-	if err := runCmd("usermod", "-u", fmt.Sprint(uid), "-g", fmt.Sprint(gid), "-d", home, "kasm-user"); err != nil {
-		return err
-	}
-	return nil
-}
-
-func currentPrimaryGroup() string {
-	name, err := exec.Command("id", "-gn", "kasm-user").Output()
-	if err != nil {
-		return "kasm-user"
-	}
-	trimmed := strings.TrimSpace(string(name))
-	if trimmed == "" {
-		return "kasm-user"
-	}
-	return trimmed
+	return posixuser.RemapUser(runCmd, uid, gid, home)
 }
 
 // writeVncDir ports configure-kasmvnc.sh's file setup into Go. kasmvncserver

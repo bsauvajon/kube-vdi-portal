@@ -32,6 +32,8 @@ import (
 	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/kasmconfig"
 	"kube-vdi/backend/internal/agent/logstream"
+	"kube-vdi/backend/internal/agent/selkiesconfig"
+	"kube-vdi/backend/internal/desktop"
 )
 
 // defaultAPIBase is the fallback when cloud-init did not project VDI_API_BASE.
@@ -55,6 +57,7 @@ type Config struct {
 	BootstrapKasmConfig *heartbeat.KasmConfig
 
 	BatchMode bool
+	Stack     string
 	LogAddr   string
 	LogPath   string
 }
@@ -129,7 +132,10 @@ func runGitCredentialHelper(args []string, in io.Reader, out io.Writer) int {
 
 // run starts every leg of the agent and blocks until ctx is cancelled.
 func run(ctx context.Context, cfg Config) {
-	if cfg.BootstrapKasmConfig != nil && cfg.Heartbeat.ApplyKasmConfig != nil {
+	// Selkies bootstrap carries no secret (the master token only arrives on a
+	// successful heartbeat): the first config application happens then, so
+	// the cloud-init-time bootstrap apply is skipped for that stack.
+	if cfg.Stack != desktop.StackSelkies && cfg.BootstrapKasmConfig != nil && cfg.Heartbeat.ApplyKasmConfig != nil {
 		if err := cfg.Heartbeat.ApplyKasmConfig(*cfg.BootstrapKasmConfig); err != nil {
 			slog.Error("failed to apply initial KasmVNC config", "error", err)
 		}
@@ -161,6 +167,10 @@ func loadConfig() (Config, error) {
 	secret := os.Getenv("AGENT_SECRET")
 	userID := os.Getenv("VDI_USER_ID")
 	batchMode := os.Getenv("VDI_BATCH_MODE") == "true"
+	// Desktop stack selection (kasmvnc historical, selkies POC): anything
+	// other than "selkies" falls back to kasmvnc so a typo never cuts console
+	// access.
+	stack := desktop.Current()
 	// VDI_USERNAME is the sanitized, filesystem-safe name (session_controller.
 	// go's Username()-derived value) - VDI_USER_ID/userID is the opaque OIDC
 	// sub claim, which for Dex's local connector is a base64-encoded protobuf
@@ -248,6 +258,7 @@ func loadConfig() (Config, error) {
 			Name:    name,
 			Client:  httpClient,
 		},
+		Stack: stack,
 	}
 
 	// Story 9.1 AC4/Story 6.1: the KasmVNC leg only makes sense on a desktop
@@ -270,40 +281,73 @@ func loadConfig() (Config, error) {
 		// identity of its own. Race-free against tests regardless of the
 		// sequential heartbeat loop.
 		appliedPosixIdentity := &posixIdentity{}
-		cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
-			if kc.PosixUID == 0 {
-				kc.PosixUID = bootstrapKasmConfig.PosixUID
+		if stack == desktop.StackSelkies {
+			subfolder := "/api/v1/vdi-sessions/" + name + "/vnc"
+			// La politique clipboard passe par ApplyKasmConfig (hash unique).
+			cfg.Heartbeat.ApplyClipboard = nil
+			cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
+				if kc.PosixUID == 0 {
+					kc.PosixUID = bootstrapKasmConfig.PosixUID
+				}
+				if kc.PosixGID == 0 {
+					kc.PosixGID = bootstrapKasmConfig.PosixGID
+				}
+				if strings.TrimSpace(kc.Resolution) == "" {
+					kc.Resolution = bootstrapKasmConfig.Resolution
+				}
+				// Aucun apply tant que le heartbeat n'a pas livré le master
+				// token (bootstrap cloud-init sans secret).
+				if strings.TrimSpace(kc.SelkiesMasterToken) == "" {
+					return fmt.Errorf("selkies: waiting for master token from heartbeat")
+				}
+				appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
+				return selkiesconfig.Apply(selkiesconfig.Config{
+					PosixUID:         kc.PosixUID,
+					PosixGID:         kc.PosixGID,
+					Resolution:       kc.Resolution,
+					MasterToken:      kc.SelkiesMasterToken,
+					ClipboardEnabled: kc.ClipboardEnabled,
+					Subfolder:        subfolder,
+					HomeDir:          homeDir,
+					SessionName:      name,
+				})
 			}
-			if kc.PosixGID == 0 {
-				kc.PosixGID = bootstrapKasmConfig.PosixGID
+		} else {
+			cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
+				if kc.PosixUID == 0 {
+					kc.PosixUID = bootstrapKasmConfig.PosixUID
+				}
+				if kc.PosixGID == 0 {
+					kc.PosixGID = bootstrapKasmConfig.PosixGID
+				}
+				if strings.TrimSpace(kc.Resolution) == "" {
+					kc.Resolution = bootstrapKasmConfig.Resolution
+				}
+				if kc.VncPassword == "" {
+					kc.VncPassword = bootstrapKasmConfig.VncPassword
+				}
+				appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
+				return kasmconfig.Apply(kasmconfig.Config{
+					PosixUID:    kc.PosixUID,
+					PosixGID:    kc.PosixGID,
+					VncPassword: kc.VncPassword,
+					Resolution:  kc.Resolution,
+					HomeDir:     homeDir,
+				})
 			}
-			if strings.TrimSpace(kc.Resolution) == "" {
-				kc.Resolution = bootstrapKasmConfig.Resolution
+			cfg.Heartbeat.ApplyClipboard = func(enabled bool, uid, gid int64) error {
+				if uid == 0 {
+					uid = bootstrapKasmConfig.PosixUID
+				}
+				if gid == 0 {
+					gid = bootstrapKasmConfig.PosixGID
+				}
+				return clipboard.Apply(clipboard.Config{
+					Enabled:  enabled,
+					PosixUID: uid,
+					PosixGID: gid,
+				})
 			}
-			if kc.VncPassword == "" {
-				kc.VncPassword = bootstrapKasmConfig.VncPassword
-			}
-			appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
-			return kasmconfig.Apply(kasmconfig.Config{
-				PosixUID:    kc.PosixUID,
-				PosixGID:    kc.PosixGID,
-				VncPassword: kc.VncPassword,
-				Resolution:  kc.Resolution,
-				HomeDir:     homeDir,
-			})
-		}
-		cfg.Heartbeat.ApplyClipboard = func(enabled bool, uid, gid int64) error {
-			if uid == 0 {
-				uid = bootstrapKasmConfig.PosixUID
-			}
-			if gid == 0 {
-				gid = bootstrapKasmConfig.PosixGID
-			}
-			return clipboard.Apply(clipboard.Config{
-				Enabled:  enabled,
-				PosixUID: uid,
-				PosixGID: gid,
-			})
 		}
 		// CAP-25: only a desktop VMI has a git-credential-vdi helper for the
 		// interactive user to invoke - a headless batch VMI never wires this
@@ -338,7 +382,13 @@ func loadConfig() (Config, error) {
 			}
 			return traceBuffer.Drain()
 		}
-		cfg.BootstrapKasmConfig = &bootstrapKasmConfig
+		if stack == desktop.StackSelkies {
+			// Bootstrap sans secret : le master token n'arrive que par le
+			// heartbeat (run() saute l'apply bootstrap pour cette pile).
+			cfg.BootstrapKasmConfig = &heartbeat.KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultKasmResolution}
+		} else {
+			cfg.BootstrapKasmConfig = &bootstrapKasmConfig
+		}
 	}
 
 	if batchMode {

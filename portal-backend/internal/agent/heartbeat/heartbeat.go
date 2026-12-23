@@ -43,10 +43,12 @@ var errUnauthorized = errors.New("agent credential rejected")
 // shape. Kept as its own type here (not imported from the backend's api
 // package) since the guest agent must not depend on backend-internal code.
 type KasmConfig struct {
-	PosixUID    int64
-	PosixGID    int64
-	VncPassword string
-	Resolution  string
+	PosixUID           int64
+	PosixGID           int64
+	VncPassword        string
+	Resolution         string
+	SelkiesMasterToken string
+	ClipboardEnabled   bool
 }
 
 // GitAccess is the transient git credential delivered on the heartbeat leg
@@ -259,13 +261,14 @@ func recoverToken(ctx context.Context, client *http.Client, cfg Config) (string,
 
 type heartbeatResponse struct {
 	Data struct {
-		ClipboardEnabled bool   `json:"clipboardEnabled"`
-		PosixUID         int64  `json:"posixUid"`
-		PosixGID         int64  `json:"posixGid"`
-		VncPassword      string `json:"vncPassword"`
-		Resolution       string `json:"resolution"`
-		PolicyHash       string `json:"policyHash"`
-		GitAccess        struct {
+		ClipboardEnabled   bool   `json:"clipboardEnabled"`
+		PosixUID           int64  `json:"posixUid"`
+		PosixGID           int64  `json:"posixGid"`
+		VncPassword        string `json:"vncPassword"`
+		Resolution         string `json:"resolution"`
+		SelkiesMasterToken string `json:"selkiesMasterToken"`
+		PolicyHash         string `json:"policyHash"`
+		GitAccess          struct {
 			Active    bool   `json:"active"`
 			Username  string `json:"username"`
 			Token     string `json:"token"`
@@ -380,10 +383,12 @@ func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, app
 		rotatedToken:     rotated,
 		clipboardEnabled: hr.Data.ClipboardEnabled,
 		kasmConfig: KasmConfig{
-			PosixUID:    hr.Data.PosixUID,
-			PosixGID:    hr.Data.PosixGID,
-			VncPassword: hr.Data.VncPassword,
-			Resolution:  hr.Data.Resolution,
+			PosixUID:           hr.Data.PosixUID,
+			PosixGID:           hr.Data.PosixGID,
+			VncPassword:        hr.Data.VncPassword,
+			Resolution:         hr.Data.Resolution,
+			SelkiesMasterToken: hr.Data.SelkiesMasterToken,
+			ClipboardEnabled:   hr.Data.ClipboardEnabled,
 		},
 		policyHash: hr.Data.PolicyHash,
 		gitAccess:  gitAccess,

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"testing"
 
+	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/logstream"
+	"kube-vdi/backend/internal/desktop"
 )
 
 func TestLoadConfig_RequiresIdentityEnv(t *testing.T) {
@@ -191,6 +193,58 @@ func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
 	}
 	if cfg.Heartbeat.ApplyGitAccess == nil {
 		t.Error("expected ApplyGitAccess to be wired on a desktop VMI (CAP-25)")
+	}
+}
+
+// POC Selkies: VDI_DESKTOP_STACK=selkies swaps the desktop config leg to
+// selkiesconfig, disables the separate clipboard apply (policy rides the
+// selkies hash), and leaves the bootstrap config without any secret.
+func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Stack != desktop.StackSelkies {
+		t.Errorf("Stack = %q, want %q", cfg.Stack, desktop.StackSelkies)
+	}
+	if cfg.Heartbeat.ApplyKasmConfig == nil {
+		t.Error("expected ApplyKasmConfig to be wired for selkies")
+	}
+	if cfg.Heartbeat.ApplyClipboard != nil {
+		t.Error("expected ApplyClipboard to be nil for selkies (policy rides ApplyKasmConfig)")
+	}
+	if cfg.BootstrapKasmConfig == nil || cfg.BootstrapKasmConfig.SelkiesMasterToken != "" || cfg.BootstrapKasmConfig.VncPassword != "" {
+		t.Errorf("expected secret-less selkies bootstrap config, got %+v", cfg.BootstrapKasmConfig)
+	}
+	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080"}); err == nil {
+		t.Error("expected selkies apply to refuse a heartbeat without a master token")
+	}
+}
+
+func TestLoadConfig_DefaultStackIsKasmVNC(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Stack != desktop.StackKasmVNC {
+		t.Errorf("Stack = %q, want %q", cfg.Stack, desktop.StackKasmVNC)
+	}
+	if cfg.Heartbeat.ApplyClipboard == nil {
+		t.Error("expected ApplyClipboard wired on kasmvnc path")
 	}
 }
 

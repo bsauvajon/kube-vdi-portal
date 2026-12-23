@@ -106,7 +106,7 @@ func TestRun_RecoversTokenSendsHeartbeatAndAppliesClipboardAndKasmConfig(t *test
 	clipboardMu.Unlock()
 
 	kasmMu.Lock()
-	want := KasmConfig{PosixUID: 2000, PosixGID: 2000, VncPassword: "s3cret", Resolution: "1920x1080"}
+	want := KasmConfig{PosixUID: 2000, PosixGID: 2000, VncPassword: "s3cret", Resolution: "1920x1080", ClipboardEnabled: true}
 	if len(kasmValues) == 0 || kasmValues[0] != want {
 		t.Fatalf("expected KasmVNC config applied with %+v, got %v", want, kasmValues)
 	}

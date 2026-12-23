@@ -1,0 +1,299 @@
+// Package selkiesconfig applies the guest agent's Selkies desktop config
+// (AD-4): the kasm-user remap, the /etc/vdi/selkies.env environment file, and
+// the three systemd units (vdi-xserver.service, vdi-desktop.service,
+// selkies.service) are delivered over the existing heartbeat leg and applied
+// here, idempotently and only when the config hash drifts. The master token
+// is written only to selkies.env (0600 root) and read through the unit's
+// EnvironmentFile - never on an ExecStart command line (argv is
+// world-readable via /proc).
+package selkiesconfig
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"kube-vdi/backend/internal/agent/posixuser"
+)
+
+// Config is the desired Selkies desktop state for this VM. PosixUID/PosixGID,
+// Resolution, MasterToken and ClipboardEnabled come off the heartbeat
+// response; Subfolder, HomeDir and SessionName are derived once at agent
+// startup (cmd/kube-vdi-agent).
+type Config struct {
+	PosixUID         int64
+	PosixGID         int64
+	Resolution       string
+	MasterToken      string
+	ClipboardEnabled bool
+	Subfolder        string
+	HomeDir          string
+	SessionName      string
+}
+
+// Overridable by tests (unexported package vars, not consts) so tests never
+// touch the real /etc.
+var (
+	envPath         = "/etc/vdi/selkies.env"
+	hashPath        = "/etc/vdi/selkies.applied.hash"
+	xserverUnitPath = "/etc/systemd/system/vdi-xserver.service"
+	desktopUnitPath = "/etc/systemd/system/vdi-desktop.service"
+	unitPath        = "/etc/systemd/system/selkies.service"
+)
+
+// runCmd/chown mirror kasmconfig's test seams; defaults delegate to the shared
+// posixuser helpers.
+var (
+	runCmd = posixuser.RunCmd
+	chown  = posixuser.Chown
+)
+
+// dnsLabel matches a DNS-1123 label (SessionName is a Kubernetes resource
+// name fragment; bounding it also keeps log/unit context predictable).
+var dnsLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+// AuditToken derives the deterministic webhook bearer token from the Selkies
+// master token (HMAC-SHA256), so the in-VM audit webhook can authenticate
+// events without the master token itself ever being shared with it.
+func AuditToken(master string) string {
+	m := hmac.New(sha256.New, []byte(master))
+	m.Write([]byte("selkies-audit-webhook"))
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+// Apply reconciles the guest's Selkies config to cfg, only writing anything
+// or restarting services when cfg differs (by hash) from what was last
+// successfully applied - an idempotent heartbeat must not interrupt an active
+// desktop session. The hash marker is written only after every step below
+// succeeds, so a failure partway through leaves the previous marker in place
+// and the next heartbeat retries.
+func Apply(cfg Config) error {
+	if err := validate(cfg); err != nil {
+		return err
+	}
+
+	desired := desiredHash(cfg)
+	if current, err := os.ReadFile(hashPath); err == nil && string(current) == desired {
+		return nil
+	}
+
+	if err := posixuser.RemapUser(runCmd, cfg.PosixUID, cfg.PosixGID, cfg.HomeDir); err != nil {
+		return fmt.Errorf("selkiesconfig: remap: %w", err)
+	}
+	if err := chown(cfg.HomeDir, int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
+		return fmt.Errorf("selkiesconfig: home dir ownership: %w", err)
+	}
+	if err := writeAtomic(envPath, []byte(renderEnv(cfg)), 0o600); err != nil {
+		return fmt.Errorf("selkiesconfig: env: %w", err)
+	}
+	if err := writeUnits(cfg); err != nil {
+		return fmt.Errorf("selkiesconfig: units: %w", err)
+	}
+	if err := restartServices(); err != nil {
+		return fmt.Errorf("selkiesconfig: restart: %w", err)
+	}
+
+	return writeAtomic(hashPath, []byte(desired), 0o600)
+}
+
+func validate(cfg Config) error {
+	if cfg.PosixUID <= 0 || cfg.PosixGID <= 0 {
+		return fmt.Errorf("selkiesconfig: refusing non-positive posixUid/posixGid %d/%d", cfg.PosixUID, cfg.PosixGID)
+	}
+	if strings.TrimSpace(cfg.MasterToken) == "" {
+		return fmt.Errorf("selkiesconfig: MasterToken is required")
+	}
+	if strings.ContainsAny(cfg.MasterToken, "\r\n\x00") {
+		return fmt.Errorf("selkiesconfig: MasterToken must not contain newlines or NUL")
+	}
+	if !strings.HasPrefix(cfg.Subfolder, "/") {
+		return fmt.Errorf("selkiesconfig: Subfolder %q must start with /", cfg.Subfolder)
+	}
+	if strings.ContainsAny(cfg.Subfolder, "\r\n\x00") {
+		return fmt.Errorf("selkiesconfig: Subfolder must not contain newlines or NUL")
+	}
+	if strings.TrimSpace(cfg.Resolution) == "" {
+		return fmt.Errorf("selkiesconfig: Resolution is required")
+	}
+	if _, _, err := parseResolution(cfg.Resolution); err != nil {
+		return err
+	}
+	if cfg.HomeDir == "" {
+		return fmt.Errorf("selkiesconfig: HomeDir is required")
+	}
+	if !dnsLabel.MatchString(cfg.SessionName) {
+		return fmt.Errorf("selkiesconfig: SessionName %q is not a valid DNS label", cfg.SessionName)
+	}
+	return nil
+}
+
+func desiredHash(cfg Config) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%t:%s:%s:%s",
+		cfg.PosixUID, cfg.PosixGID, cfg.Resolution, cfg.MasterToken,
+		cfg.ClipboardEnabled, cfg.Subfolder, cfg.HomeDir, cfg.SessionName)))
+	return hex.EncodeToString(sum[:])
+}
+
+// parseResolution parses the heartbeat's "WIDTHxHEIGHT" resolution string
+// (same contract as kasmconfig's).
+func parseResolution(resolution string) (width, height int, err error) {
+	w, h, ok := strings.Cut(resolution, "x")
+	if !ok {
+		return 0, 0, fmt.Errorf("selkiesconfig: invalid resolution %q, want WIDTHxHEIGHT", resolution)
+	}
+	width, err = strconv.Atoi(w)
+	if err != nil || width <= 0 {
+		return 0, 0, fmt.Errorf("selkiesconfig: invalid resolution width %q", w)
+	}
+	height, err = strconv.Atoi(h)
+	if err != nil || height <= 0 {
+		return 0, 0, fmt.Errorf("selkiesconfig: invalid resolution height %q", h)
+	}
+	return width, height, nil
+}
+
+// renderEnv builds selkies.env verbatim (order fixed for byte-stable output).
+// The master token lives only here; selkies.service reads it via
+// EnvironmentFile, never via ExecStart.
+func renderEnv(cfg Config) string {
+	lines := []string{
+		"DISPLAY=:1",
+		"XDG_RUNTIME_DIR=/run/vdi-selkies",
+		"SELKIES_MASTER_TOKEN=" + cfg.MasterToken,
+		"SELKIES_PUBLIC=true",
+		"SELKIES_HTTPS_PORT=6901",
+		"SELKIES_ENABLE_BASIC_AUTH=false",
+		"SELKIES_SUBFOLDER=" + cfg.Subfolder,
+		"SELKIES_MODE=websockets",
+		"SELKIES_ENABLE_RESIZE=false",
+		fmt.Sprintf("SELKIES_ENABLE_CLIPBOARD=%t", cfg.ClipboardEnabled),
+		"SELKIES_ENABLE_BINARY_CLIPBOARD=false",
+		"SELKIES_FILE_TRANSFERS=none",
+		"SELKIES_PRINTING_ENABLED=false",
+		"SELKIES_MICROPHONE_ENABLED=false",
+		"SELKIES_WEBCAM_ENABLED=false",
+		"SELKIES_AUDIO_ENABLED=false",
+		"SELKIES_AUDIT_WEBHOOK_URL=http://127.0.0.1:19001/audit",
+		"SELKIES_AUDIT_WEBHOOK_TOKEN=" + AuditToken(cfg.MasterToken),
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func writeUnits(cfg Config) error {
+	xserver := fmt.Sprintf(`[Unit]
+Description=VDI X server (Xvfb :1)
+After=network.target
+
+[Service]
+Type=simple
+User=vdi-selkies
+RuntimeDirectory=vdi-selkies
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/Xvfb :1 -screen 0 %sx24 -ac -nolisten tcp
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+`, cfg.Resolution)
+
+	const desktop = `[Unit]
+Description=VDI Xfce desktop (kasm-user)
+After=vdi-xserver.service
+Requires=vdi-xserver.service
+
+[Service]
+Type=simple
+User=kasm-user
+Environment=DISPLAY=:1
+Environment=XDG_RUNTIME_DIR=/run/kasm-desktop
+RuntimeDirectory=kasm-desktop
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/startxfce4
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+`
+
+	const selkies = `[Unit]
+Description=Selkies streaming server
+After=vdi-xserver.service vdi-desktop.service
+Requires=vdi-xserver.service
+
+[Service]
+Type=simple
+User=vdi-selkies
+EnvironmentFile=/etc/vdi/selkies.env
+ExecStart=/opt/selkies/venv/bin/selkies
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+`
+
+	units := []struct {
+		path    string
+		content string
+	}{
+		{xserverUnitPath, xserver},
+		{desktopUnitPath, desktop},
+		{unitPath, selkies},
+	}
+	for _, u := range units {
+		if err := os.WriteFile(u.path, []byte(u.content), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func restartServices() error {
+	if err := runCmd("systemctl", "daemon-reload"); err != nil {
+		return err
+	}
+	if err := runCmd("systemctl", "enable", "--now", "vdi-xserver", "vdi-desktop"); err != nil {
+		return err
+	}
+	return runCmd("systemctl", "restart", "selkies")
+}
+
+// writeAtomic writes content to path via temp-file-then-rename, root-owned
+// (matching kasmconfig's bookkeeping writer).
+func writeAtomic(path string, content []byte, perm os.FileMode) error {
+	//nolint:gosec // G301: /etc/vdi is world-traversable by design; the secret-bearing files themselves are 0600
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}()
+
+	if _, err := tmp.Write(content); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
