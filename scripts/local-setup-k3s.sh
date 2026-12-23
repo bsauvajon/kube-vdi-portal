@@ -88,8 +88,16 @@ kubectl rollout status deployment/traefik -n kube-system --timeout=5m
 echo "  [OK] Traefik configuré."
 
 echo "==> [5/11] Déploiement des CRDs Gateway API..."
-kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.1.0/standard-install.yaml
-echo "  [OK] Gateway API CRDs déployées."
+# k3s récent (≥ v1.37) installe déjà le bundle Gateway API (chart gateway-api-crd
+# ≥ v1.7.1) et bloque par ValidatingAdmissionPolicy l'installation d'un bundle
+# antérieur comme le v1.1.0 historique. On ne pose donc le bundle v1.1.0 que si
+# les CRDs Gateway API sont absentes (k3s plus ancien).
+if kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
+    echo "  [OK] CRDs Gateway API déjà fournies par k3s (bundle ≥ v1.7.1), installation v1.1.0 ignorée."
+else
+    kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.1.0/standard-install.yaml
+    echo "  [OK] Gateway API CRDs déployées."
+fi
 
 echo "==> [6/11] Installation de l'opérateur KubeVirt..."
 KV_VERSION="v1.8.4"
