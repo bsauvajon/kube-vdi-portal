@@ -1,6 +1,10 @@
-# Route Traefik (bundlé avec k3s) avec TLS auto-signé natif. La route
-# /keycloak traverse vers le namespace keycloak — nécessite le HelmChartConfig
-# allowCrossNamespace: true appliqué par scripts/local-setup-k3s.sh.
+# Route Traefik (bundlé avec k3s) avec TLS auto-signé natif.
+# En local, l'accès navigateur passe par le vhost wildcard nginx de l'hôte
+# (*.k3s.hermes.local.sauvajon.net, certificat Let's Encrypt) qui relaie vers
+# Traefik en 8443 avec le Host d'origine ; Traefik sert donc son certificat
+# interne à nginx uniquement. La route /keycloak traverse vers le namespace
+# keycloak — nécessite le HelmChartConfig allowCrossNamespace: true appliqué
+# par scripts/local-setup-k3s.sh.
 apiVersion: traefik.io/v1alpha1
 kind: IngressRoute
 metadata:
@@ -11,9 +15,9 @@ spec:
   tls: {}
   routes:
     - kind: Rule
-      # __LOCAL_HOST__ substitué par scripts/local-setup-k3s.sh (IP externe +
-      # sslip.io) — accès par IP nue sans ce Host() donnait un 404 sur le
-      # SNI/vhost par défaut de Traefik.
+      # __LOCAL_HOST__ substitué par scripts/local-setup-k3s.sh (sous-domaine
+      # vdi.k3s.hermes.local.sauvajon.net) — accès par IP nue sans ce Host()
+      # donnait un 404 sur le SNI/vhost par défaut de Traefik.
       match: Host(`__LOCAL_HOST__`) && PathPrefix(`/keycloak`)
       services:
         - name: keycloak
@@ -41,23 +45,23 @@ spec:
       services:
         - name: portal-frontend
           port: 8080
-    # CAP-14 (issue #13) : proxy de port applicatif. <port>-<slug>.__LOCAL_HOST__
-    # (ex. 8888-<32hex>.<ip>.sslip.io) est routé vers portal-backend, qui
-    # n'accepte que les hosts "<port>-<32hex>" (internal/proxy/port_proxy.go)
+    # CAP-14 (issue #13) : proxy de port applicatif. <port>-<slug>.<domaine>
+    # (ex. 8888-<32hex>.k3s.hermes.local.sauvajon.net) routé vers portal-backend,
+    # qui n'accepte que les hosts "<port>-<32hex>" (internal/proxy/port_proxy.go)
     # et répond 404 sinon. Priorité basse explicite : Traefik ordonne par
     # longueur de règle et cette HostRegexp ne doit jamais concurrencer les
     # règles Host() exactes ci-dessus.
     #
-    # ⚠️ __LOCAL_HOST__ est substitué par scripts/local-setup-k3s.sh (IP externe
-    # + sslip.io) sans échappement regex : dans cette expression, `.` matche
-    # n'importe quel caractère. Inoffensif ici — le suffixe reste ancré par le
-    # `$` final — mais ne pas y voir un ancrage DNS strict.
+    # ⚠️ __PORT_PROXY_DOMAIN__ est substitué par scripts/local-setup-k3s.sh sans
+    # échappement regex : dans cette expression, `.` matche n'importe quel
+    # caractère. Inoffensif ici — le suffixe reste ancré par le `$` final — mais
+    # ne pas y voir un ancrage DNS strict.
     # ⚠️ Syntaxe Traefik v3 (HostRegexp + regex Go). En v2, la forme serait
-    # HostRegexp(`{sub:[0-9]+-[0-9a-f]{32}}.apps.__LOCAL_HOST__`).
-    # Le domaine proxy est apps.__LOCAL_HOST__ (kustomization.yaml, review
-    # fix : PAS __LOCAL_HOST__ lui-même, qui est le host du portail).
+    # HostRegexp(`{sub:[0-9]+-[0-9a-f]{32}}.__PORT_PROXY_DOMAIN__`).
+    # PORT_PROXY_DOMAIN (k3s.hermes.local.sauvajon.net) est distinct du host du
+    # portail (vdi.k3s…) et un seul label sous le wildcard : cert couvert.
     - kind: Rule
-      match: HostRegexp(`^[0-9]+-[0-9a-f]{32}\.apps\.__LOCAL_HOST__$`)
+      match: HostRegexp(`^[0-9]+-[0-9a-f]{32}[.]__PORT_PROXY_DOMAIN__$`)
       priority: 10
       services:
         - name: portal-backend

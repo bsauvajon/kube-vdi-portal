@@ -35,10 +35,16 @@ make local-down-k3s  # désinstalle k3s et tout ce qu'il héberge
 make local-status    # nœuds, CRD, VdiProfiles, VdiSessions (détecte k3d/k3s)
 ```
 
-`deploy/local-k3s/` ne dépend d'aucun service/paquet hôte au-delà de k3s.
-Traefik est exposé sur **8080/8443** (et non 80/443, réservés à un éventuel
-nginx de l'hôte) : l'URL locale est `https://<ip>.sslip.io:8443/`. Surchargez
-les ports via `TRAEFIK_HTTP_PORT` / `TRAEFIK_HTTPS_PORT` si besoin.
+`deploy/local-k3s/` ne déploie aucun service/paquet hôte au-delà de k3s.
+Traefik est exposé sur **8080/8443** (et non 80/443, réservés au nginx de
+l'hôte) ; l'accès navigateur se fait par le vhost wildcard nginx de l'hôte
+`*.k3s.hermes.local.sauvajon.net` (certificat Let's Encrypt wildcard, proxy
+HTTPS vers `127.0.0.1:8443` avec conservation du `Host` et WebSocket), d'où
+l'URL locale **`https://vdi.k3s.hermes.local.sauvajon.net/`** (port 443,
+sans avertissement de certificat). Surchargez l'hôte via `LOCAL_HOST`,
+le domaine des proxys d'app via `PORT_PROXY_DOMAIN`, et les ports internes
+via `TRAEFIK_HTTP_PORT` / `TRAEFIK_HTTPS_PORT`.
+DNS requis : wildcard `*.k3s.hermes.local.sauvajon.net` → IP de l'hôte.
 
 ## Lancer la stack
 
@@ -58,12 +64,12 @@ make run-operator    # console opérateur :5174
   `:8080`, donc l'URL d'accès est `http://<port>-<slug>.vdi.localtest.me:8080/`
   (le cookie perd son flag `Secure`, comportement du chemin VNC en dev).
 - **k3s complet** : la règle Traefik de `deploy/local-k3s/ingressroute.yaml`
-  route `<port>-<slug>.<ip>.sslip.io` (servi sur le port 8443 de Traefik) vers
-  `portal-backend` (`sslip.io` résout n'importe quel préfixe) ;
-  `PORT_PROXY_DOMAIN` vaut le nom d'hôte sans port (`__LOCAL_HOST__`). Le
-  certificat auto-signé par défaut de Traefik ne couvre
-  pas le wildcard : le navigateur affichera un avertissement — à accepter en
-  dev.
+  route `<port>-<slug>.<domaine>` vers `portal-backend` ; `PORT_PROXY_DOMAIN`
+  vaut `apps.k3s.hermes.local.sauvajon.net`, distinct du host du portail
+  `vdi.k3s…` (PortProxyMiddleware refuse en 404 tout host sous ce domaine qui
+  n'est pas `<port>-<32hex>`). Les hôtes apps étant sur deux labels sous
+  `*.k3s…`, ils nécessitent un wildcard DNS/certificat `*.apps.k3s…` dédié —
+  non couverts par le certificat `*.k3s…` (un seul label).
 - Calculer son slug : `printf '%s' "<user-id>" | md5sum` (les 32 hex).
 - E2E sans cluster : `make e2e-port-proxy` (stub local en guise de VM, voir
   `scripts/e2e-port-proxy.sh`).

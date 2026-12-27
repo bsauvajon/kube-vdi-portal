@@ -21,22 +21,25 @@ else
     USE_EMULATION="true"
 fi
 
-# IP de la route par défaut (pas `hostname -I`, qui peut lister docker0/cbr0
-# avant l'interface réellement joignable depuis l'extérieur) + sslip.io pour
-# obtenir un FQDN stable sans DNS custom : nécessaire pour que Traefik route
-# par Host() et que Keycloak (KC_HOSTNAME/redirectUris) reste cohérent quand
-# l'accès se fait par l'IP externe plutôt que localhost.
-EXTERNAL_IP=$(ip route get 1.1.1.1 | awk '{print $7; exit}')
+# IP de la route par défaut (pour référence / diagnostic).
+EXTERNAL_IP=$(ip route get 1.1.1.1 | awk '{print $7; exit}' 2>/dev/null || true)
 # L'hôte peut déjà servir 80/443 (nginx reverse-proxy d'autres services) :
 # Traefik du cluster local est donc exposé sur 8080/8443 (ports surchargeables).
-# LOCAL_HOST reste le nom seul pour les règles Host()/HostRegexp Traefik ;
-# LOCAL_ORIGIN porte le port pour toutes les URLs publiques (Keycloak, OIDC,
-# CORS, redirections), qui doivent correspondre à ce que le navigateur appelle.
+# L'accès public se fait via le vhost wildcard nginx de l'hôte
+# *.k3s.hermes.local.sauvajon.net -> https://127.0.0.1:8443 (certificat
+# Let's Encrypt wildcard) : LOCAL_ORIGIN ne porte donc pas de port.
+# LOCAL_HOST reste le nom seul pour les règles Host()/HostRegexp Traefik.
 TRAEFIK_HTTP_PORT="${TRAEFIK_HTTP_PORT:-8080}"
 TRAEFIK_HTTPS_PORT="${TRAEFIK_HTTPS_PORT:-8443}"
-LOCAL_HOST="${EXTERNAL_IP}.sslip.io"
-LOCAL_ORIGIN="https://${LOCAL_HOST}:${TRAEFIK_HTTPS_PORT}"
-echo "  [OK] Hostname local : ${LOCAL_HOST} (URL publique ${LOCAL_ORIGIN})"
+LOCAL_HOST="${LOCAL_HOST:-vdi.k3s.hermes.local.sauvajon.net}"
+LOCAL_ORIGIN="https://${LOCAL_HOST}"
+# Domaine des proxys de port applicatif (<port>-<slug>.<domaine>). Choisi hors
+# du suffixe du portail (vdi.k3s…) : PortProxyMiddleware répond 404 à tout host
+# sous ce domaine qui n'est pas <port>-<32hex>. Les hôtes apps sont sous
+# *.apps.k3s… (wildcard DNS/cert dédié requis ; non couvert par le certificat
+# *.k3s… à un label près).
+PORT_PROXY_DOMAIN="${PORT_PROXY_DOMAIN:-apps.k3s.hermes.local.sauvajon.net}"
+echo "  [OK] Hostname local : ${LOCAL_HOST} (URL publique ${LOCAL_ORIGIN}, apps *.${PORT_PROXY_DOMAIN})"
 
 echo "==> [2/11] Installation de k3s (Traefik + servicelb actifs, CNI désactivé)..."
 if command -v k3s &>/dev/null; then
@@ -239,6 +242,7 @@ echo "  Application de la stack (deploy/local-k3s)..."
 # d'où le passage par kubectl kustomize | kubectl apply -f -.
 kubectl kustomize --load-restrictor LoadRestrictionsNone "${PROJECT_ROOT}/deploy/local-k3s" \
     | sed -e "s|__LOCAL_ORIGIN__|${LOCAL_ORIGIN}|g" -e "s|__LOCAL_HOST__|${LOCAL_HOST}|g" \
+          -e "s|__PORT_PROXY_DOMAIN__|${PORT_PROXY_DOMAIN}|g" \
     | kubectl apply -f -
 
 # Le tag `:local` est identique à chaque run : k3s ne re-pull jamais l'image,
