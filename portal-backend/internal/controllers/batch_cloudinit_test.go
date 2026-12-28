@@ -147,10 +147,13 @@ func TestBuildBatchCloudInitUserData_CreatesGuestAccount(t *testing.T) {
 	}
 
 	// Chantier 1: the headless VMI creates the same <username> account with
-	// the same uid/gid as the desktop session (groups + users modules).
+	// the same uid/gid as the desktop session. The group is created with its
+	// explicit gid in bootcmd and linked by name through primary_group -
+	// the shape cloud-init actually accepts (review C1/C2/C3).
 	for _, want := range []string{
+		"getent group brice >/dev/null || groupadd --gid 1001 brice",
 		"name: brice",
-		"gid: 1001",
+		"primary_group: brice",
 		"uid: 1001",
 		"homedir: /home/brice",
 		"shell: /bin/bash",
@@ -159,16 +162,37 @@ func TestBuildBatchCloudInitUserData_CreatesGuestAccount(t *testing.T) {
 		"path: /etc/vdi/agent.env",
 		"owner: root:root",
 		"path: /etc/vdi-env",
-		"owner: brice:1001",
+		"owner: brice:brice",
 	} {
 		if !strings.Contains(userData, want) {
 			t.Errorf("expected rendered userData to contain %q, got:\n%s", want, userData)
 		}
 	}
 
-	// The batch unit reads agent.env and runs the entrypoint as the login name.
-	if !strings.Contains(userData, "EnvironmentFile=-/etc/vdi/agent.env") {
-		t.Errorf("expected batch unit to read /etc/vdi/agent.env, got:\n%s", userData)
+	// No `gid:` key anywhere: cloud-init's users/groups schema rejects it.
+	if strings.Contains(userData, "gid: 1001") {
+		t.Errorf("cloud-init rejects a gid key in users/groups, got:\n%s", userData)
+	}
+}
+
+// TestBatchSystemdUnit_NoAgentSecretInJobEnvironment pins the C4 fix: the
+// batch unit must NOT declare an EnvironmentFile. `runuser -u` without
+// --login inherits the unit's whole environment (it only overrides
+// HOME/SHELL/USER/LOGNAME), so an EnvironmentFile=/etc/vdi/agent.env would
+// hand AGENT_SECRET to the unprivileged job via /proc/self/environ.
+// `runuser -l -u` is not usable either: util-linux rejects --login together
+// with --user.
+func TestBatchSystemdUnit_NoAgentSecretInJobEnvironment(t *testing.T) {
+	unit := batchSystemdUnit("/home/brice", "brice")
+
+	if strings.Contains(unit, "EnvironmentFile") {
+		t.Errorf("the batch unit must not read /etc/vdi/agent.env (AGENT_SECRET would reach the job), got:\n%s", unit)
+	}
+	if strings.Contains(unit, "AGENT_SECRET") {
+		t.Errorf("the batch unit must not mention AGENT_SECRET, got:\n%s", unit)
+	}
+	if !strings.Contains(unit, "ExecStart=/usr/sbin/runuser -u brice -- "+batchEntrypointPath) {
+		t.Errorf("expected ExecStart via runuser -u brice, got:\n%s", unit)
 	}
 }
 
@@ -189,9 +213,6 @@ func TestBatchSystemdUnit_PoweroffAsRoot(t *testing.T) {
 	}
 	if !strings.Contains(unit, "RequiresMountsFor=/home/brice") {
 		t.Errorf("expected RequiresMountsFor, got:\n%s", unit)
-	}
-	if !strings.Contains(unit, "EnvironmentFile=-/etc/vdi/agent.env") {
-		t.Errorf("expected batch unit to read /etc/vdi/agent.env (chantier 1), got:\n%s", unit)
 	}
 }
 

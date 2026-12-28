@@ -809,8 +809,8 @@ func TestReconcileSession_AgentSystemdUnitWiredAndEnabled(t *testing.T) {
 	if !strings.Contains(userData, "path: "+agentUnitPath) {
 		t.Errorf("Expected cloud-init userData to write the agent systemd unit at %s, got:\n%s", agentUnitPath, userData)
 	}
-	if !strings.Contains(userData, "EnvironmentFile=-/etc/vdi/agent.env") {
-		t.Errorf("Expected the agent unit to read /etc/vdi/agent.env (chantier 1), got:\n%s", userData)
+	if !strings.Contains(userData, "EnvironmentFile=/etc/vdi/agent.env") {
+		t.Errorf("Expected the agent unit to read /etc/vdi/agent.env without the optional '-' prefix (chantier 1, review M1), got:\n%s", userData)
 	}
 	if !strings.Contains(userData, "ExecStart="+agentBinaryPath) {
 		t.Errorf("Expected the agent unit to exec %s, got:\n%s", agentBinaryPath, userData)

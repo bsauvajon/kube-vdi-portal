@@ -175,21 +175,22 @@ type CloudInitWriteFile struct {
 	Defer bool `json:"defer,omitempty"`
 }
 
-// CloudInitGroup is a cloud-init "groups" entry: the guest account's primary
-// group, named after the login and carrying the IdP gid.
-type CloudInitGroup struct {
-	Name string `json:"name"`
-	GID  int64  `json:"gid"`
-}
-
 // CloudInitUser is a cloud-init "users" entry: the guest account named after
 // the real login. lock_passwd: true and the absent sudo field mean no
 // password and no privilege; no_create_home: true means the NFS-mounted home
 // is never recreated or skeleton-copied (EnsureUserHomeDir already chowned it).
+//
+// Chantier 1 review (C1/C2): cloud-init's users schema is
+// additionalProperties:false and has NO "gid" key (cc_users_groups /
+// ug_util._normalize_users reject it), and its "groups" module cannot pin a
+// gid at all (Distro.create_group shells out to a bare `groupadd <name>`).
+// The primary group is therefore created with its explicit gid by a bootcmd
+// line (init stage, before users_groups) and linked here by NAME via the
+// valid `primary_group` key.
 type CloudInitUser struct {
 	Name         string `json:"name"`
 	UID          int64  `json:"uid"`
-	GID          int64  `json:"gid"`
+	PrimaryGroup string `json:"primary_group"`
 	HomeDir      string `json:"homedir"`
 	Shell        string `json:"shell"`
 	LockPasswd   bool   `json:"lock_passwd"`
@@ -200,10 +201,33 @@ type CloudInitUser struct {
 type CloudInitConfig struct {
 	Mounts     [][]string           `json:"mounts,omitempty"`
 	BootCmd    []string             `json:"bootcmd,omitempty"`
-	Groups     []CloudInitGroup     `json:"groups,omitempty"`
 	Users      []CloudInitUser      `json:"users,omitempty"`
 	WriteFiles []CloudInitWriteFile `json:"write_files,omitempty"`
 	RunCmd     []string             `json:"runcmd,omitempty"`
+}
+
+// guestGroupBootCmd creates the guest account's primary group with its
+// explicit gid, at cloud-init's init stage (bootcmd runs before the
+// users_groups module), so the `primary_group: <username>` link in the users
+// entry resolves to a group that already carries the IdP gid.
+//
+// It is the only way to pin a gid: cloud-init's own `groups` module calls
+// `groupadd <name>` without -g, so the system would pick the gid. Idempotent
+// (`getent || groupadd`), because bootcmd runs on every boot.
+func guestGroupBootCmd(username string, gid int64) string {
+	safeUser := sanitizeShellArg(username)
+	return fmt.Sprintf("getent group %s >/dev/null || groupadd --gid %d %s", safeUser, gid, safeUser)
+}
+
+// guestOwner is the write_files owner for user-owned files. cloud-init
+// resolves BOTH halves by name (util.chownbyname -> grp.getgrnam), so a
+// numeric gid (`brice:1001`) raises OSError and the whole write_files module
+// fails - leaving /etc/vdi-env root:root and never creating /run/secrets/*
+// (chantier 1 review C3). The group carries the account's name, so
+// `<username>:<username>` resolves to exactly `<uid>:<gid>`.
+func guestOwner(username string) string {
+	safeUser := sanitizeShellArg(username)
+	return safeUser + ":" + safeUser
 }
 
 // Story 9.1: where the kube-vdi-agent binary and its systemd unit land on
@@ -220,6 +244,11 @@ const (
 // root:root, chantier 1) - never /etc/vdi-env, which is user-owned and carries
 // only the user's own variables.
 //
+// EnvironmentFile uses `=` (no leading `-`): the file is written by the same
+// cloud-init payload, so a missing one means a broken bootstrap and the unit
+// must fail loudly rather than start an agent without AGENT_SECRET and loop on
+// 401s (chantier 1 review M1; the batch unit keeps `-`, see §3.3).
+//
 // RequiresMountsFor pins the unit's start to the NFS home mount (implies
 // After= on the generated .mount unit too). Without it the agent can start
 // before the mount lands, apply KasmVNC's first config against the local
@@ -235,7 +264,7 @@ RequiresMountsFor=%s
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/vdi/agent.env
+EnvironmentFile=/etc/vdi/agent.env
 ExecStart=%s
 Restart=always
 RestartSec=5
@@ -951,9 +980,10 @@ func clusterDNSAddr() string {
 // agent from the heartbeat leg (internal/agent/kasmconfig).
 //
 // Chantier 1: it also creates the guest account named after the real login
-// (username, uid/gid from the spec) via cloud-init's groups/users modules, and
-// splits the bootstrap files into /etc/vdi/agent.env (root:root, agent
-// secrets) and /etc/vdi-env (username:gid, user variables only).
+// (username, uid/gid from the spec) - the primary group with its explicit gid
+// via bootcmd, the account via the users module - and splits the bootstrap
+// files into /etc/vdi/agent.env (root:root, agent secrets) and /etc/vdi-env
+// (<username>:<username>, user variables only).
 func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, username string, uid, gid int64, agentEnvLines, userEnvLines []string, files []cloudInitFile) (string, error) {
 	// Sanitize variables to prevent shell injection (Finding 2)
 	safeHome := sanitizeShellArg(homeMountPath)
@@ -969,10 +999,11 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 	// Files owned by the cloud-init-created account must defer to the final
 	// stage: write_files runs before users-groups, so a <username>-owned file
 	// can only be written after the users module has created the account.
-	userOwner := fmt.Sprintf("%s:%d", username, gid)
+	// Both halves of the owner are resolved BY NAME by cloud-init (C3).
+	userOwner := guestOwner(username)
 
 	config := CloudInitConfig{
-		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr())},
+		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr()), guestGroupBootCmd(username, gid)},
 		Mounts: [][]string{
 			// Guest mounts the home export directly over the pod network with its
 			// own kernel NFS client, authenticating as its real uid/gid (AUTH_SYS) -
@@ -981,11 +1012,10 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 			// writes with EPERM. See https://kubevirt.io/user-guide/storage/disks_and_volumes/#sharing-directories-with-vms
 			{nfsSource, safeHome, "nfs4", "defaults,_netdev,nfsvers=4.2", "0", "0"},
 		},
-		Groups: []CloudInitGroup{{Name: username, GID: gid}},
 		Users: []CloudInitUser{{
 			Name:         username,
 			UID:          uid,
-			GID:          gid,
+			PrimaryGroup: username,
 			HomeDir:      safeHome,
 			Shell:        "/bin/bash",
 			LockPasswd:   true,

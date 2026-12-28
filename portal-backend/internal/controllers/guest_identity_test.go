@@ -96,10 +96,16 @@ func TestReconcileSession_ReservedUIDRejected(t *testing.T) {
 }
 
 // TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles covers the
-// chantier-1 desktop cloud-init contract: groups/users modules create the
-// <username> account with the spec's uid/gid/home/shell, and the bootstrap
-// files split into /etc/vdi/agent.env (root:root) and /etc/vdi-env
-// (username:gid), with no kasm-user reference anywhere.
+// chantier-1 desktop cloud-init contract: the bootcmd stage creates the
+// <username> group with its explicit gid, the users module creates the account
+// (uid/home/shell, primary group linked by name), and the bootstrap files
+// split into /etc/vdi/agent.env (root:root) and /etc/vdi-env
+// (<username>:<username>), with no kasm-user reference anywhere.
+//
+// The shape asserted here is the one cloud-init actually accepts (chantier 1
+// review C1/C2/C3): no `gid` key in groups/users, and an owner whose group
+// half is a NAME. TestCloudInitUserData_IsSchemaValid re-validates the real
+// emitted payload against `cloud-init schema`.
 func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) {
 	agentEnvLines := []string{
 		`AGENT_SECRET="s3cr3t"`,
@@ -123,7 +129,7 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 	}
 
 	var parsed struct {
-		Groups     []CloudInitGroup     `json:"groups"`
+		BootCmd    []string             `json:"bootcmd"`
 		Users      []CloudInitUser      `json:"users"`
 		WriteFiles []CloudInitWriteFile `json:"write_files"`
 		RunCmd     []string             `json:"runcmd"`
@@ -132,16 +138,21 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 		t.Fatalf("generated userData is not valid YAML: %v\n%s", err, userData)
 	}
 
-	if len(parsed.Groups) != 1 || parsed.Groups[0].Name != "brice" || parsed.Groups[0].GID != 1001 {
-		t.Errorf("groups = %+v, want [{brice 1001}]", parsed.Groups)
+	// The group is created with its explicit gid at the init stage, before
+	// cloud-init's users_groups module runs (cloud-init's own groups module
+	// cannot pin a gid: it shells out to a bare `groupadd <name>`).
+	boot := strings.Join(parsed.BootCmd, "\n")
+	if !strings.Contains(boot, "getent group brice >/dev/null || groupadd --gid 1001 brice") {
+		t.Errorf("bootcmd must create the primary group with its explicit gid, got:\n%s", boot)
 	}
+
 	if len(parsed.Users) != 1 {
 		t.Fatalf("users = %+v, want exactly one", parsed.Users)
 	}
 	u := parsed.Users[0]
-	if u.Name != "brice" || u.UID != 1001 || u.GID != 1001 || u.HomeDir != "/home/brice" ||
+	if u.Name != "brice" || u.UID != 1001 || u.PrimaryGroup != "brice" || u.HomeDir != "/home/brice" ||
 		u.Shell != "/bin/bash" || !u.LockPasswd || !u.NoCreateHome {
-		t.Errorf("user = %+v, want name=brice uid=1001 gid=1001 home=/home/brice shell=/bin/bash lock_passwd no_create_home", u)
+		t.Errorf("user = %+v, want name=brice uid=1001 primary_group=brice home=/home/brice shell=/bin/bash lock_passwd no_create_home", u)
 	}
 
 	var agentEnv, vdiEnv, secretFile *CloudInitWriteFile
@@ -169,8 +180,10 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 	if vdiEnv == nil {
 		t.Fatalf("missing /etc/vdi-env write_files entry:\n%s", userData)
 	}
-	if vdiEnv.Owner != "brice:1001" || vdiEnv.Permissions != "0600" || !vdiEnv.Defer {
-		t.Errorf("vdi-env owner/perms/defer = %q/%q/%v, want brice:1001/0600/true", vdiEnv.Owner, vdiEnv.Permissions, vdiEnv.Defer)
+	// Owner group half must be the group NAME: cloud-init resolves it with
+	// grp.getgrnam, so a numeric gid fails the whole write_files module.
+	if vdiEnv.Owner != "brice:brice" || vdiEnv.Permissions != "0600" || !vdiEnv.Defer {
+		t.Errorf("vdi-env owner/perms/defer = %q/%q/%v, want brice:brice/0600/true", vdiEnv.Owner, vdiEnv.Permissions, vdiEnv.Defer)
 	}
 	if !strings.Contains(vdiEnv.Content, `VDI_USERNAME="brice"`) || !strings.Contains(vdiEnv.Content, `API_TOKEN="secret-token"`) {
 		t.Errorf("vdi-env missing user variables:\n%s", vdiEnv.Content)
@@ -179,8 +192,8 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 		t.Errorf("AGENT_SECRET must not leak into /etc/vdi-env:\n%s", vdiEnv.Content)
 	}
 
-	if secretFile == nil || secretFile.Owner != "brice:1001" || secretFile.Permissions != "0400" || !secretFile.Defer {
-		t.Errorf("secret file entry = %+v, want owner brice:1001 perms 0400 defer true", secretFile)
+	if secretFile == nil || secretFile.Owner != "brice:brice" || secretFile.Permissions != "0400" || !secretFile.Defer {
+		t.Errorf("secret file entry = %+v, want owner brice:brice perms 0400 defer true", secretFile)
 	}
 
 	// No kasm-user reference anywhere (chantier 1).

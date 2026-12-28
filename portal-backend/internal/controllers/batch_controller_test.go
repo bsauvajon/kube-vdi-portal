@@ -448,9 +448,11 @@ func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
 
 	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
 
-	// Chantier 1: the account carries the spec's uid/gid, and the unit runs
-	// the entrypoint as the login name (runuser -u <username>).
-	if !strings.Contains(userData, "uid: 1001") || !strings.Contains(userData, "gid: 1001") {
+	// Chantier 1: the account carries the spec's uid, its primary group is
+	// created with the spec's gid in bootcmd (cloud-init's users/groups
+	// modules cannot pin a gid), and the unit runs the entrypoint as the
+	// login name (runuser -u <username>).
+	if !strings.Contains(userData, "uid: 1001") || !strings.Contains(userData, "groupadd --gid 1001 brice") {
 		t.Errorf("Expected the guest account to carry the spec's uid/gid (1001), got:\n%s", userData)
 	}
 	if !strings.Contains(userData, "runuser -u brice") || !strings.Contains(userData, "ExecStartPost=/bin/systemctl poweroff") {

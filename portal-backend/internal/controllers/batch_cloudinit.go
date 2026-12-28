@@ -74,7 +74,8 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 
 	// /etc/vdi-env is user-owned and carries only the user's own variables
 	// (chantier 1): HOME_MOUNT_PATH + VDI_USERNAME. No AGENT_SECRET leaks here.
-	userOwner := fmt.Sprintf("%s:%d", opts.Username, opts.GID)
+	// cloud-init resolves both halves of the owner BY NAME (review C3).
+	userOwner := guestOwner(opts.Username)
 	userEnvContent := func() string {
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("HOME_MOUNT_PATH=%q\n", safeHome))
@@ -83,7 +84,7 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 	}()
 
 	config := CloudInitConfig{
-		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr())},
+		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr()), guestGroupBootCmd(opts.Username, opts.GID)},
 		Mounts: [][]string{
 			// Same rationale as the desktop path (buildCloudInitUserData):
 			// the guest mounts its home directly with its own kernel NFS
@@ -91,12 +92,13 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 			{nfsSource, safeHome, "nfs4", "defaults,_netdev,nfsvers=4.2", "0", "0"},
 		},
 		// Chantier 1: the headless VMI creates the same <username> account
-		// with the same uid/gid as the desktop session.
-		Groups: []CloudInitGroup{{Name: opts.Username, GID: opts.GID}},
+		// with the same uid/gid as the desktop session. The group is created
+		// with its explicit gid by the bootcmd line above (cloud-init's
+		// groups module cannot pin a gid) and linked by name here.
 		Users: []CloudInitUser{{
 			Name:         opts.Username,
 			UID:          opts.UID,
-			GID:          opts.GID,
+			PrimaryGroup: opts.Username,
 			HomeDir:      safeHome,
 			Shell:        "/bin/bash",
 			LockPasswd:   true,
@@ -217,6 +219,15 @@ exit "$rc"
 // itself runs as root so ExecStartPost can poweroff the guest with
 // privileges; the user command is executed via runuser (Option A - issue #16).
 //
+// No EnvironmentFile (chantier 1 review C4): `runuser -u` without --login does
+// NOT clear the environment (runuser(1): it only sets HOME/SHELL/USER/LOGNAME
+// on top of the inherited one), so an `EnvironmentFile=/etc/vdi/agent.env` on
+// this unit would hand AGENT_SECRET to the unprivileged job, readable through
+// /proc/self/environ. `runuser -l -u` is not an option either - util-linux
+// rejects it ("options --{shell,fast,command,session-command,login} and --user
+// are mutually exclusive"). The entrypoint needs none of those variables: its
+// job dir, log path, sentinel and command path are all baked into the script.
+//
 // Dependency note: ExecStart shells out to runuser(1) from util-linux, which
 // is a Debian/Ubuntu essential package — the packer base image must keep
 // util-linux installed (packer/scripts/provision.sh pins it explicitly) or
@@ -230,7 +241,6 @@ RequiresMountsFor=%s
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/vdi/agent.env
 ExecStart=/usr/sbin/runuser -u %s -- %s
 ExecStartPost=/bin/systemctl poweroff
 RemainAfterExit=yes
