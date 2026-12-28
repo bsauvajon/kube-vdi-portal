@@ -315,7 +315,7 @@ func TestReconcileSession_CloudInitDeliveredViaSecretRef(t *testing.T) {
 // to run before cloud-init's "mounts" module, so runcmd is too late.
 func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 	userData, err := buildCloudInitUserData(
-		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", nil, nil,
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData returned an error: %v", err)
@@ -351,7 +351,7 @@ func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 // actual credential is delivered later, over the heartbeat leg, into tmpfs.
 func TestBuildCloudInitUserData_DeclaresGitCredentialHelper(t *testing.T) {
 	userData, err := buildCloudInitUserData(
-		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", nil, nil,
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData returned an error: %v", err)
@@ -752,15 +752,13 @@ func TestReconcileSession_AgentCredentialSecretCreatedAndProjected(t *testing.T)
 	if !strings.Contains(userData, `VDI_USER_ID="brice"`) {
 		t.Errorf("Expected cloud-init userData to carry VDI_USER_ID, got:\n%s", userData)
 	}
-	if !strings.Contains(userData, `DISPLAY=":1"`) {
-		t.Errorf("Expected cloud-init userData to carry DISPLAY, got:\n%s", userData)
+	// Chantier 1: DISPLAY/XAUTHORITY are no longer projected via cloud-init -
+	// the activity leg derives them from VDI_USERNAME (internal/agent/activity).
+	if strings.Contains(userData, `DISPLAY=":1"`) {
+		t.Errorf("Expected DISPLAY to be dropped from cloud-init (derived in the activity leg), got:\n%s", userData)
 	}
-	// The X cookie lives under the mounted home, not kasm-user's local one:
-	// Xvnc runs with "-auth $HOME/.Xauthority" and $HOME is the NFS mount.
-	// Pointing the detector elsewhere fails X auth on every tick, so a user
-	// reading a document with no CPU load reads as idle to the sweeper.
-	if !strings.Contains(userData, `XAUTHORITY="/home/brice/.Xauthority"`) {
-		t.Errorf("Expected cloud-init userData to point XAUTHORITY at the mounted home, got:\n%s", userData)
+	if strings.Contains(userData, `XAUTHORITY=`) {
+		t.Errorf("Expected XAUTHORITY to be dropped from cloud-init (derived in the activity leg), got:\n%s", userData)
 	}
 }
 
@@ -811,8 +809,8 @@ func TestReconcileSession_AgentSystemdUnitWiredAndEnabled(t *testing.T) {
 	if !strings.Contains(userData, "path: "+agentUnitPath) {
 		t.Errorf("Expected cloud-init userData to write the agent systemd unit at %s, got:\n%s", agentUnitPath, userData)
 	}
-	if !strings.Contains(userData, "EnvironmentFile=-/etc/vdi-env") {
-		t.Errorf("Expected the agent unit to reuse /etc/vdi-env, got:\n%s", userData)
+	if !strings.Contains(userData, "EnvironmentFile=-/etc/vdi/agent.env") {
+		t.Errorf("Expected the agent unit to read /etc/vdi/agent.env (chantier 1), got:\n%s", userData)
 	}
 	if !strings.Contains(userData, "ExecStart="+agentBinaryPath) {
 		t.Errorf("Expected the agent unit to exec %s, got:\n%s", agentBinaryPath, userData)

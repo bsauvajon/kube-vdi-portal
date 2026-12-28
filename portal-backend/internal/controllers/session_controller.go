@@ -168,12 +168,40 @@ type CloudInitWriteFile struct {
 	// image may already provide one (corporate proxy, safe.directory,
 	// http.sslCAInfo, mirrors).
 	Append bool `json:"append,omitempty"`
+	// Defer mirrors cloud-init's write_files defer: true. Chantier 1: files
+	// owned by the cloud-init-created <username> account (not baked into the
+	// image) must defer to the final stage, because write_files runs before
+	// users-groups and would otherwise fail to resolve the owner.
+	Defer bool `json:"defer,omitempty"`
+}
+
+// CloudInitGroup is a cloud-init "groups" entry: the guest account's primary
+// group, named after the login and carrying the IdP gid.
+type CloudInitGroup struct {
+	Name string `json:"name"`
+	GID  int64  `json:"gid"`
+}
+
+// CloudInitUser is a cloud-init "users" entry: the guest account named after
+// the real login. lock_passwd: true and the absent sudo field mean no
+// password and no privilege; no_create_home: true means the NFS-mounted home
+// is never recreated or skeleton-copied (EnsureUserHomeDir already chowned it).
+type CloudInitUser struct {
+	Name         string `json:"name"`
+	UID          int64  `json:"uid"`
+	GID          int64  `json:"gid"`
+	HomeDir      string `json:"homedir"`
+	Shell        string `json:"shell"`
+	LockPasswd   bool   `json:"lock_passwd"`
+	NoCreateHome bool   `json:"no_create_home"`
 }
 
 // CloudInitConfig represents the structure of the cloud-init YAML.
 type CloudInitConfig struct {
 	Mounts     [][]string           `json:"mounts,omitempty"`
 	BootCmd    []string             `json:"bootcmd,omitempty"`
+	Groups     []CloudInitGroup     `json:"groups,omitempty"`
+	Users      []CloudInitUser      `json:"users,omitempty"`
 	WriteFiles []CloudInitWriteFile `json:"write_files,omitempty"`
 	RunCmd     []string             `json:"runcmd,omitempty"`
 }
@@ -188,9 +216,9 @@ const (
 )
 
 // agentSystemdUnit is the kube-vdi-agent.service definition dropped by
-// cloud-init. It reuses /etc/vdi-env verbatim (the same file the desktop's
-// AGENT_SECRET/VDI_SESSION_NAMESPACE/VDI_SESSION_NAME are already projected
-// into) - no new secret scheme, per AD-2 / Consistency Conventions.
+// cloud-init. It reads its bootstrap secrets from /etc/vdi/agent.env (0600
+// root:root, chantier 1) - never /etc/vdi-env, which is user-owned and carries
+// only the user's own variables.
 //
 // RequiresMountsFor pins the unit's start to the NFS home mount (implies
 // After= on the generated .mount unit too). Without it the agent can start
@@ -207,7 +235,7 @@ RequiresMountsFor=%s
 
 [Service]
 Type=simple
-EnvironmentFile=-/etc/vdi-env
+EnvironmentFile=-/etc/vdi/agent.env
 ExecStart=%s
 Restart=always
 RestartSec=5
@@ -314,6 +342,25 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	gid, foundGID, _ := unstructured.NestedInt64(session.Object, "spec", "posixGid")
 	if !foundGID {
 		gid = 1000
+	}
+
+	// Chantier 1: defense-in-depth re-validation of the guest identity. The
+	// API already rejects reserved names/ids, but the CRD can be edited
+	// out-of-band; on violation the VMI must never be created and the session
+	// moves to Error with an explicit warning instead.
+	if err := security.ValidateGuestIdentity(username, uid, gid); err != nil {
+		slog.Error("VdiSession has invalid guest identity; refusing to create VMI",
+			"namespace", namespace, "name", name, "error", err)
+		if setErr := unstructured.SetNestedField(session.Object, v1alpha1.VdiSessionStatusError, "status", "status"); setErr != nil {
+			return fmt.Errorf("failed to set error status: %w", setErr)
+		}
+		if setErr := unstructured.SetNestedField(session.Object, fmt.Sprintf("Identité invalide : %v", err), "status", "warningMessage"); setErr != nil {
+			return fmt.Errorf("failed to set warningMessage: %w", setErr)
+		}
+		if _, uerr := c.DynamicClient.Resource(gvr.Session).Namespace(namespace).UpdateStatus(ctx, session, metav1.UpdateOptions{}); uerr != nil {
+			return fmt.Errorf("failed to persist invalid-identity error status: %w", uerr)
+		}
+		return nil
 	}
 
 	skelPath := c.SkelPath
@@ -467,7 +514,9 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 			}
 			value := SecretValue(item)
 			if secType == "env" {
-				// Use double quotes for shell safety of secret values (Finding 6)
+				// Use double quotes for shell safety of secret values (Finding 6).
+				// Env-style secrets are user-facing: they land in /etc/vdi-env
+				// (0600 <username>:<gid>), never in the root-only agent.env.
 				envLines = append(envLines, fmt.Sprintf("%s=%q", strings.ToUpper(strings.ReplaceAll(secretName, "-", "_")), value))
 			} else {
 				cloudInitFiles = append(cloudInitFiles, cloudInitFile{
@@ -487,7 +536,11 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	if err != nil {
 		return fmt.Errorf("failed to ensure agent credential secret: %w", err)
 	}
-	envLines = append(envLines,
+	// Chantier 1: agent bootstrap secrets live in /etc/vdi/agent.env (0600
+	// root:root, the kube-vdi-agent unit's EnvironmentFile). DISPLAY/XAUTHORITY
+	// are no longer projected here: the activity leg derives them from
+	// VDI_USERNAME (see internal/agent/activity).
+	agentEnvLines := []string{
 		fmt.Sprintf("AGENT_SECRET=%q", agentSecretValue),
 		// Guest desktop stack selection ("kasmvnc" or "selkies"), always
 		// projected so the agent on the guest agrees with the backend.
@@ -506,27 +559,17 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		// Story 6.1 AC4: raw userId for the activity leg's X-User-Id header;
 		// VDI_SESSION_NAMESPACE is a one-way md5 hash and cannot be reversed.
 		fmt.Sprintf("VDI_USER_ID=%q", userObj),
-		// The sanitized, filesystem-safe name - kube-vdi-agent needs this
-		// (not VDI_USER_ID/userObj, which can be a Dex base64 protobuf blob)
-		// to build the same "/home/<username>" path homeMountPath already
-		// uses above, or kasmvncserver tries to create ~/.vnc under a path
-		// that was never mounted.
+		// The sanitized, filesystem-safe name the guest account is created
+		// under - the agent uses it to build the same "/home/<username>" path
+		// homeMountPath already uses above and to run the desktop/activity
+		// legs under the real login.
 		fmt.Sprintf("VDI_USERNAME=%q", username),
-		// Display settings projected for the visual idle detector (xprintidle).
-		// The cookie lives under the *mounted* home, which is /home/<username>
-		// (homeMountPath) - Xvnc is started with "-auth $HOME/.Xauthority" and
-		// $HOME is the NFS mount, never kasm-user's local home. Pointing the
-		// detector at /home/kasm-user makes every X connection fail auth, the
-		// detector reports "unavailable", and a user reading a document with no
-		// CPU load looks idle to the sweeper.
-		fmt.Sprintf("DISPLAY=%q", ":1"),
-		fmt.Sprintf("XAUTHORITY=%q", filepath.Join(homeMountPath, ".Xauthority")),
-	)
+	}
 	if os.Getenv("AGENT_INSECURE_TLS") == "true" {
 		// Dev/sandbox opt-out for self-signed VDI_API_BASE certs (AGENT_
 		// INSECURE_TLS must be set explicitly on the backend; real
 		// deployments with a CA-signed cert never set it).
-		envLines = append(envLines, fmt.Sprintf("VDI_INSECURE_TLS=%q", "true"))
+		agentEnvLines = append(agentEnvLines, fmt.Sprintf("VDI_INSECURE_TLS=%q", "true"))
 	}
 
 	// The NFS export root (deploy-demo-sandbox.sh:510) is published with
@@ -534,7 +577,7 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	// must mount a path relative to that root, not the real host path, or
 	// the mount fails with ENOENT even though the directory exists on disk.
 	nfsClientExportPath := filepath.Join("/users", username)
-	cloudInitUserData, err := buildCloudInitUserData(homeMountPath, c.NfsServerAddr, nfsClientExportPath, username, envLines, cloudInitFiles)
+	cloudInitUserData, err := buildCloudInitUserData(homeMountPath, c.NfsServerAddr, nfsClientExportPath, username, uid, gid, agentEnvLines, envLines, cloudInitFiles)
 	if err != nil {
 		return fmt.Errorf("failed to build cloud-init userData: %w", err) // Finding 5
 	}
@@ -906,7 +949,12 @@ func clusterDNSAddr() string {
 // get their own write_files entry. KasmVNC's own config (UID/GID, VNC password,
 // resolution) is no longer delivered here — it's applied continuously by the guest
 // agent from the heartbeat leg (internal/agent/kasmconfig).
-func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, userObj string, envLines []string, files []cloudInitFile) (string, error) {
+//
+// Chantier 1: it also creates the guest account named after the real login
+// (username, uid/gid from the spec) via cloud-init's groups/users modules, and
+// splits the bootstrap files into /etc/vdi/agent.env (root:root, agent
+// secrets) and /etc/vdi-env (username:gid, user variables only).
+func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, username string, uid, gid int64, agentEnvLines, userEnvLines []string, files []cloudInitFile) (string, error) {
 	// Sanitize variables to prevent shell injection (Finding 2)
 	safeHome := sanitizeShellArg(homeMountPath)
 	if strings.TrimSpace(nfsServerAddr) == "" {
@@ -918,6 +966,11 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 	// source by dropping the separator.
 	nfsSource := fmt.Sprintf("%s:%s", sanitizeShellArg(nfsServerAddr), sanitizeShellArg(nfsExportPath))
 
+	// Files owned by the cloud-init-created account must defer to the final
+	// stage: write_files runs before users-groups, so a <username>-owned file
+	// can only be written after the users module has created the account.
+	userOwner := fmt.Sprintf("%s:%d", username, gid)
+
 	config := CloudInitConfig{
 		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr())},
 		Mounts: [][]string{
@@ -928,15 +981,41 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 			// writes with EPERM. See https://kubevirt.io/user-guide/storage/disks_and_volumes/#sharing-directories-with-vms
 			{nfsSource, safeHome, "nfs4", "defaults,_netdev,nfsvers=4.2", "0", "0"},
 		},
+		Groups: []CloudInitGroup{{Name: username, GID: gid}},
+		Users: []CloudInitUser{{
+			Name:         username,
+			UID:          uid,
+			GID:          gid,
+			HomeDir:      safeHome,
+			Shell:        "/bin/bash",
+			LockPasswd:   true,
+			NoCreateHome: true,
+		}},
 		WriteFiles: []CloudInitWriteFile{
 			{
-				Path:        "/etc/vdi-env",
-				Owner:       "kasm-user:kasm-user",
+				Path:        "/etc/vdi/agent.env",
+				Owner:       "root:root",
 				Permissions: "0600",
 				Content: func() string {
 					var sb strings.Builder
 					sb.WriteString(fmt.Sprintf("HOME_MOUNT_PATH=%q\n", safeHome))
-					for _, line := range envLines {
+					for _, line := range agentEnvLines {
+						sb.WriteString(line)
+						sb.WriteByte('\n')
+					}
+					return sb.String()
+				}(),
+			},
+			{
+				Path:        "/etc/vdi-env",
+				Owner:       userOwner,
+				Permissions: "0600",
+				Defer:       true,
+				Content: func() string {
+					var sb strings.Builder
+					sb.WriteString(fmt.Sprintf("HOME_MOUNT_PATH=%q\n", safeHome))
+					sb.WriteString(fmt.Sprintf("VDI_USERNAME=%q\n", username))
+					for _, line := range userEnvLines {
 						sb.WriteString(line)
 						sb.WriteByte('\n')
 					}
@@ -944,17 +1023,18 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath string, 
 				}(),
 			},
 		},
-		RunCmd: []string{
-			"chown kasm-user:$(id -gn kasm-user) /etc/vdi-env",
-			"if [ -d /run/secrets ]; then chown -R kasm-user:$(id -gn kasm-user) /run/secrets; fi",
-		},
+		// No more `chown kasm-user` runcmd: /etc/vdi-env and /run/secrets are
+		// carried by write_files with the right owner (deferred to the final
+		// stage, after the users module created <username>).
+		RunCmd: []string{},
 	}
 
 	for _, f := range files {
 		config.WriteFiles = append(config.WriteFiles, CloudInitWriteFile{
 			Path:        f.path,
-			Owner:       "kasm-user:kasm-user",
+			Owner:       userOwner,
 			Permissions: "0400",
+			Defer:       true,
 			Content:     f.content,
 		})
 	}

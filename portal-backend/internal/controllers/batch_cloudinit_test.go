@@ -8,11 +8,12 @@ import (
 func TestBuildBatchCloudInitUserData_RequiresNfsServerAddr(t *testing.T) {
 	_, err := buildBatchCloudInitUserData(batchCloudInitOptions{
 		JobName:       "train-job",
+		Username:      "brice",
 		HomeMountPath: "/home/brice",
 		NfsExportPath: "/users/brice",
 		Command:       "echo hi",
-		UID:           1000,
-		GID:           1000,
+		UID:           1001,
+		GID:           1001,
 		LogPath:       DefaultBatchLogPath,
 	})
 	if err == nil {
@@ -24,12 +25,13 @@ func TestBuildBatchCloudInitUserData_CommandIsVerbatim(t *testing.T) {
 	command := "echo 'a'; rm -rf /"
 	userData, err := buildBatchCloudInitUserData(batchCloudInitOptions{
 		JobName:       "train-job",
+		Username:      "brice",
 		HomeMountPath: "/home/brice",
 		NfsServerAddr: "10.0.0.10",
 		NfsExportPath: "/users/brice",
 		Command:       command,
-		UID:           1000,
-		GID:           1000,
+		UID:           1001,
+		GID:           1001,
 		LogPath:       DefaultBatchLogPath,
 	})
 	if err != nil {
@@ -79,21 +81,22 @@ func TestBatchEntrypoint_PurgesStaleExitCodeSentinelBeforeRunning(t *testing.T) 
 }
 
 func TestBuildBatchCloudInitUserData_IsHeadless(t *testing.T) {
-	envLines := []string{
+	agentEnvLines := []string{
 		`AGENT_SECRET="s3cr3t"`,
 		`VDI_BATCH_MODE="true"`,
 		`VDI_BATCH_LOG_PATH="` + DefaultBatchLogPath + `"`,
 	}
 	userData, err := buildBatchCloudInitUserData(batchCloudInitOptions{
 		JobName:       "train-job",
+		Username:      "brice",
 		HomeMountPath: "/home/brice",
 		NfsServerAddr: "10.0.0.10",
 		NfsExportPath: "/users/brice",
 		Command:       "python train.py",
-		UID:           1500,
-		GID:           1600,
+		UID:           1001,
+		GID:           1001,
 		LogPath:       DefaultBatchLogPath,
-		EnvLines:      envLines,
+		AgentEnvLines: agentEnvLines,
 	})
 	if err != nil {
 		t.Fatalf("buildBatchCloudInitUserData failed: %v", err)
@@ -105,7 +108,7 @@ func TestBuildBatchCloudInitUserData_IsHeadless(t *testing.T) {
 		"VDI_BATCH_LOG_PATH",
 		"jobs/train-job",
 		"nfs4",
-		"runuser -u #1500",
+		"runuser -u brice",
 		"ExecStartPost=/bin/systemctl poweroff",
 	} {
 		if !strings.Contains(userData, want) {
@@ -114,7 +117,7 @@ func TestBuildBatchCloudInitUserData_IsHeadless(t *testing.T) {
 	}
 
 	// User=/Group= must not be on the service itself - privileges are via runuser
-	for _, unwanted := range []string{"\nUser=1500", "\nGroup=1600"} {
+	for _, unwanted := range []string{"\nUser=1001", "\nGroup=1001"} {
 		if strings.Contains(userData, unwanted) {
 			t.Errorf("did not expect service-level %q in headless userData (should use runuser), got:\n%s", unwanted, userData)
 		}
@@ -127,11 +130,53 @@ func TestBuildBatchCloudInitUserData_IsHeadless(t *testing.T) {
 	}
 }
 
-func TestBatchSystemdUnit_PoweroffAsRoot(t *testing.T) {
-	unit := batchSystemdUnit("/home/brice", 1500, 1600)
+func TestBuildBatchCloudInitUserData_CreatesGuestAccount(t *testing.T) {
+	userData, err := buildBatchCloudInitUserData(batchCloudInitOptions{
+		JobName:       "train-job",
+		Username:      "brice",
+		HomeMountPath: "/home/brice",
+		NfsServerAddr: "10.0.0.10",
+		NfsExportPath: "/users/brice",
+		Command:       "id",
+		UID:           1001,
+		GID:           1001,
+		LogPath:       DefaultBatchLogPath,
+	})
+	if err != nil {
+		t.Fatalf("buildBatchCloudInitUserData failed: %v", err)
+	}
 
-	if !strings.Contains(unit, "ExecStart=/usr/sbin/runuser -u #1500 -- "+batchEntrypointPath) {
-		t.Errorf("expected ExecStart via runuser -u #1500, got:\n%s", unit)
+	// Chantier 1: the headless VMI creates the same <username> account with
+	// the same uid/gid as the desktop session (groups + users modules).
+	for _, want := range []string{
+		"name: brice",
+		"gid: 1001",
+		"uid: 1001",
+		"homedir: /home/brice",
+		"shell: /bin/bash",
+		"lock_passwd: true",
+		"no_create_home: true",
+		"path: /etc/vdi/agent.env",
+		"owner: root:root",
+		"path: /etc/vdi-env",
+		"owner: brice:1001",
+	} {
+		if !strings.Contains(userData, want) {
+			t.Errorf("expected rendered userData to contain %q, got:\n%s", want, userData)
+		}
+	}
+
+	// The batch unit reads agent.env and runs the entrypoint as the login name.
+	if !strings.Contains(userData, "EnvironmentFile=-/etc/vdi/agent.env") {
+		t.Errorf("expected batch unit to read /etc/vdi/agent.env, got:\n%s", userData)
+	}
+}
+
+func TestBatchSystemdUnit_PoweroffAsRoot(t *testing.T) {
+	unit := batchSystemdUnit("/home/brice", "brice")
+
+	if !strings.Contains(unit, "ExecStart=/usr/sbin/runuser -u brice -- "+batchEntrypointPath) {
+		t.Errorf("expected ExecStart via runuser -u brice, got:\n%s", unit)
 	}
 	if !strings.Contains(unit, "ExecStartPost=/bin/systemctl poweroff") {
 		t.Errorf("expected ExecStartPost poweroff (root), got:\n%s", unit)
@@ -144,6 +189,9 @@ func TestBatchSystemdUnit_PoweroffAsRoot(t *testing.T) {
 	}
 	if !strings.Contains(unit, "RequiresMountsFor=/home/brice") {
 		t.Errorf("expected RequiresMountsFor, got:\n%s", unit)
+	}
+	if !strings.Contains(unit, "EnvironmentFile=-/etc/vdi/agent.env") {
+		t.Errorf("expected batch unit to read /etc/vdi/agent.env (chantier 1), got:\n%s", unit)
 	}
 }
 

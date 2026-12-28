@@ -105,6 +105,14 @@ func (c *BatchController) reconcileBatchJobAt(ctx context.Context, namespace, na
 
 	spec := readBatchJobSpec(batchJob)
 
+	// Chantier 1: defense-in-depth re-validation of the guest identity (the
+	// API already rejects reserved names/ids, but the CRD can be edited
+	// out-of-band). On violation the VMI is never created and the job moves
+	// to Failed with an explicit summary.
+	if err := security.ValidateGuestIdentity(spec.Username, spec.UID, spec.GID); err != nil {
+		return c.markTerminal(ctx, namespace, batchJob, "Failed", fmt.Sprintf("Identité invalide : %v", err), now)
+	}
+
 	// Planification différée : si scheduledAt est dans le futur, ne pas
 	// créer le VMI et maintenir le statut Scheduled.
 	if spec.ScheduledAt != nil && now.Before(*spec.ScheduledAt) {
@@ -303,6 +311,7 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 
 	userData, err := buildBatchCloudInitUserData(batchCloudInitOptions{
 		JobName:       name,
+		Username:      spec.Username,
 		HomeMountPath: fmt.Sprintf("/home/%s", spec.Username),
 		NfsServerAddr: c.NfsServerAddr,
 		NfsExportPath: filepath.Join("/users", spec.Username),
@@ -310,7 +319,7 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 		UID:           spec.UID,
 		GID:           spec.GID,
 		LogPath:       DefaultBatchLogPath,
-		EnvLines:      c.batchEnvLines(ctx, namespace, name, spec, agentSecret),
+		AgentEnvLines: c.batchEnvLines(ctx, namespace, name, spec, agentSecret),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to build batch cloud-init userData: %w", err)

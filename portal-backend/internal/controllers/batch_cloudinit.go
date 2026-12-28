@@ -28,24 +28,29 @@ const (
 
 // batchCloudInitOptions carries everything the headless guest needs. It is
 // deliberately separate from the desktop path's buildCloudInitUserData
-// arguments: same bootstrap primitives (NFS mount, /etc/vdi-env, agent unit),
-// different entrypoint - AD-3's "distinction portée par le userData".
+// arguments: same bootstrap primitives (NFS mount, account creation,
+// /etc/vdi/agent.env + /etc/vdi-env, agent unit), different entrypoint -
+// AD-3's "distinction portée par le userData".
 type batchCloudInitOptions struct {
 	JobName       string
+	Username      string // guest account name (same identity as the desktop session)
 	HomeMountPath string // /home/<username>
 	NfsServerAddr string
 	NfsExportPath string // /users/<username>
 	Command       string // verbatim user command - never shell-interpolated (D5)
 	UID, GID      int64
 	LogPath       string // logstream's tail target
-	EnvLines      []string
+	// AgentEnvLines are the /etc/vdi/agent.env (0600 root:root) bootstrap
+	// lines: AGENT_SECRET, VDI_BATCH_MODE, VDI_BATCH_LOG_PATH, … (chantier 1).
+	AgentEnvLines []string
 }
 
 // buildBatchCloudInitUserData builds the #cloud-config userData delivered to
 // a headless batch VMI. It shares its bootstrap primitives (NFS home mount,
-// /etc/vdi-env, kube-vdi-agent unit) with buildCloudInitUserData, but never
-// starts KasmVNC and runs the user's command through a dedicated oneshot
-// systemd unit instead of a login session.
+// guest account creation, /etc/vdi/agent.env + /etc/vdi-env, kube-vdi-agent
+// unit) with buildCloudInitUserData, but never starts KasmVNC and runs the
+// user's command through a dedicated oneshot systemd unit instead of a login
+// session.
 func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 	// Sanitize variables to prevent shell injection (Finding 2, same
 	// guard as the desktop path).
@@ -57,13 +62,23 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 	safeJob := sanitizeShellArg(opts.JobName)
 	jobDir := fmt.Sprintf("%s/jobs/%s", safeHome, safeJob)
 
-	envContent := func() string {
+	agentEnvContent := func() string {
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("HOME_MOUNT_PATH=%q\n", safeHome))
-		for _, line := range opts.EnvLines {
+		for _, line := range opts.AgentEnvLines {
 			sb.WriteString(line)
 			sb.WriteByte('\n')
 		}
+		return sb.String()
+	}()
+
+	// /etc/vdi-env is user-owned and carries only the user's own variables
+	// (chantier 1): HOME_MOUNT_PATH + VDI_USERNAME. No AGENT_SECRET leaks here.
+	userOwner := fmt.Sprintf("%s:%d", opts.Username, opts.GID)
+	userEnvContent := func() string {
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("HOME_MOUNT_PATH=%q\n", safeHome))
+		sb.WriteString(fmt.Sprintf("VDI_USERNAME=%q\n", opts.Username))
 		return sb.String()
 	}()
 
@@ -75,12 +90,31 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 			// client, authenticating as its real uid/gid.
 			{nfsSource, safeHome, "nfs4", "defaults,_netdev,nfsvers=4.2", "0", "0"},
 		},
+		// Chantier 1: the headless VMI creates the same <username> account
+		// with the same uid/gid as the desktop session.
+		Groups: []CloudInitGroup{{Name: opts.Username, GID: opts.GID}},
+		Users: []CloudInitUser{{
+			Name:         opts.Username,
+			UID:          opts.UID,
+			GID:          opts.GID,
+			HomeDir:      safeHome,
+			Shell:        "/bin/bash",
+			LockPasswd:   true,
+			NoCreateHome: true,
+		}},
 		WriteFiles: []CloudInitWriteFile{
 			{
-				Path:        "/etc/vdi-env",
+				Path:        "/etc/vdi/agent.env",
 				Owner:       "root:root",
 				Permissions: "0600",
-				Content:     envContent,
+				Content:     agentEnvContent,
+			},
+			{
+				Path:        "/etc/vdi-env",
+				Owner:       userOwner,
+				Permissions: "0600",
+				Defer:       true,
+				Content:     userEnvContent,
 			},
 			{
 				// D5: the user command lands verbatim in its own file, never
@@ -101,7 +135,7 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 				Path:        batchUnitPath,
 				Owner:       "root:root",
 				Permissions: "0644",
-				Content:     batchSystemdUnit(safeHome, opts.UID, opts.GID),
+				Content:     batchSystemdUnit(safeHome, opts.Username),
 			},
 			{
 				// Story 9.1 AC1: the batch VMI also runs the heartbeat/
@@ -177,22 +211,17 @@ exit "$rc"
 `, jobDir, logPath, exitCodeFile, batchCommandPath)
 }
 
-// batchSystemdUnit runs the entrypoint under the job's own uid/gid (there is
-// no VMI-level securityContext to carry it - D3/point 4 of the plan) once the
+// batchSystemdUnit runs the entrypoint under the job's own account
+// (chantier 1: runuser -u <username> instead of runuser -u #<uid>) once the
 // NFS home is mounted and the agent's logstream listener is up. The service
-// itself runs as root so ExecStartPost can poweroff the guest with privileges;
-// the user command is executed via runuser (Option A - issue #16).
+// itself runs as root so ExecStartPost can poweroff the guest with
+// privileges; the user command is executed via runuser (Option A - issue #16).
 //
 // Dependency note: ExecStart shells out to runuser(1) from util-linux, which
 // is a Debian/Ubuntu essential package — the packer base image must keep
 // util-linux installed (packer/scripts/provision.sh pins it explicitly) or
 // ExecStart will fail and the VMI will never power off.
-func batchSystemdUnit(homeMountPath string, uid, gid int64) string {
-	// gid is deliberately unused: runuser -u drops to the uid's primary
-	// group from /etc/passwd, so the explicit GID cannot be applied here.
-	// It is kept in the signature only for API compatibility with the
-	// VdiBatchJob spec (posixGid is still validated and stored).
-	_ = gid
+func batchSystemdUnit(homeMountPath, username string) string {
 	return fmt.Sprintf(`[Unit]
 Description=kube-vdi headless batch job
 After=network-online.target cloud-init.service kube-vdi-agent.service
@@ -201,12 +230,12 @@ RequiresMountsFor=%s
 
 [Service]
 Type=oneshot
-EnvironmentFile=-/etc/vdi-env
-ExecStart=/usr/sbin/runuser -u #%d -- %s
+EnvironmentFile=-/etc/vdi/agent.env
+ExecStart=/usr/sbin/runuser -u %s -- %s
 ExecStartPost=/bin/systemctl poweroff
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
-`, homeMountPath, uid, batchEntrypointPath)
+`, homeMountPath, username, batchEntrypointPath)
 }
