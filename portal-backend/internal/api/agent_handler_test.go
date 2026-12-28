@@ -1719,3 +1719,147 @@ func TestHandleAgentHeartbeat_LiveMode_BatchJobSelkiesEmptyToken(t *testing.T) {
 		t.Errorf("selkiesMasterToken = %v (exists=%v), want present empty string for batch", val, exists)
 	}
 }
+
+// --- Chantier 2: heartbeat sessionOptions ---
+
+func TestHandleAgentHeartbeat_MockMode_ResponseIncludesSessionOptions(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "")
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-options"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "profile-session-options",
+		"vncToken":    "mock-vnc-token-options",
+	}
+	store.profiles["profile-session-options"] = map[string]interface{}{
+		"clipboardEnabled":  false,
+		"printingEnabled":   true,
+		"microphoneEnabled": true,
+		"webcamEnabled":     false,
+		"audioEnabled":      true,
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'data' field: %s", w.Body.String())
+	}
+	opts, ok := data["sessionOptions"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'sessionOptions' object: %s", w.Body.String())
+	}
+	want := map[string]bool{
+		"printingEnabled":   true,
+		"microphoneEnabled": true,
+		"webcamEnabled":     false,
+		"audioEnabled":      true,
+	}
+	for field, wantVal := range want {
+		got, exists := opts[field]
+		if !exists {
+			t.Errorf("sessionOptions.%s missing", field)
+			continue
+		}
+		if got != wantVal {
+			t.Errorf("sessionOptions.%s = %v, want %v", field, got, wantVal)
+		}
+	}
+	if len(opts) != len(want) {
+		t.Errorf("sessionOptions has %d keys, want %d: %v", len(opts), len(want), opts)
+	}
+
+	// Non-regression of the existing heartbeat response fields.
+	if data["clipboardEnabled"] != false {
+		t.Errorf("clipboardEnabled = %v, want false", data["clipboardEnabled"])
+	}
+	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
+		t.Errorf("expected posixUid/posixGid 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["vncPassword"] != "mock-vnc-token-options" {
+		t.Errorf("vncPassword = %v, want mock-vnc-token-options", data["vncPassword"])
+	}
+	if data["resolution"] != defaultKasmResolution {
+		t.Errorf("resolution = %v, want %q", data["resolution"], defaultKasmResolution)
+	}
+	if hash, _ := data["policyHash"].(string); len(hash) != 64 {
+		t.Errorf("policyHash = %q, want 64-char hash", hash)
+	}
+	if _, exists := data["desktopStack"]; !exists {
+		t.Error("desktopStack missing")
+	}
+	if _, exists := data["selkiesMasterToken"]; !exists {
+		t.Error("selkiesMasterToken missing")
+	}
+	if _, exists := data["gitAccess"]; !exists {
+		t.Error("gitAccess missing")
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_ResponseIncludesSessionOptions(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "")
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	profile := agentProfileObject("cuda-profile", boolPtr(true))
+	_ = unstructured.SetNestedField(profile.Object, true, "spec", "printingEnabled")
+	_ = unstructured.SetNestedField(profile.Object, false, "spec", "microphoneEnabled")
+	_ = unstructured.SetNestedField(profile.Object, true, "spec", "webcamEnabled")
+	_ = unstructured.SetNestedField(profile.Object, false, "spec", "audioEnabled")
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		profile,
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	opts, ok := data["sessionOptions"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'sessionOptions' object: %s", w.Body.String())
+	}
+	if opts["printingEnabled"] != true || opts["microphoneEnabled"] != false ||
+		opts["webcamEnabled"] != true || opts["audioEnabled"] != false {
+		t.Errorf("sessionOptions = %v, want printing=true microphone=false webcam=true audio=false", opts)
+	}
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true", data["clipboardEnabled"])
+	}
+}

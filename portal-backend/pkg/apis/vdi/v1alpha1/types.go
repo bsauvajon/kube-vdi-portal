@@ -35,6 +35,15 @@ type VdiProfileSpec struct {
 	// resolves to enabled - callers must check for nil to distinguish
 	// "not configured" from an explicit false.
 	ClipboardEnabled *bool `json:"clipboardEnabled,omitempty"`
+	// PrintingEnabled, MicrophoneEnabled, WebcamEnabled and AudioEnabled are
+	// the operator-configured (GPO) Selkies session options served on the
+	// heartbeat response. Same *bool semantics as ClipboardEnabled: nil
+	// falls through to the next link in the resolution chain (built-in
+	// default false).
+	PrintingEnabled   *bool `json:"printingEnabled,omitempty"`
+	MicrophoneEnabled *bool `json:"microphoneEnabled,omitempty"`
+	WebcamEnabled     *bool `json:"webcamEnabled,omitempty"`
+	AudioEnabled      *bool `json:"audioEnabled,omitempty"`
 }
 
 type VdiProfile struct {
@@ -220,9 +229,9 @@ type VdiBatchJobSpec struct {
 	// Username is the sanitized, filesystem-safe name (Claims.Username()) used
 	// for the NFS home export path. spec.user is the opaque OIDC sub claim and
 	// is never usable as a path segment - same split as VdiSessionSpec.
-	Username        string             `json:"username,omitempty"`
-	DisplayName     string             `json:"displayName"`
-	CustomImageName string             `json:"customImageName"`
+	Username        string `json:"username,omitempty"`
+	DisplayName     string `json:"displayName"`
+	CustomImageName string `json:"customImageName"`
 	// ProfileName selects the base VdiProfile whose spec.image boots when no
 	// custom image is set (AD-3: the batch VMI boots the same disk artifact as
 	// the interactive session).
@@ -237,7 +246,7 @@ type VdiBatchJobSpec struct {
 const BatchJobStatusScheduled = "Scheduled"
 
 type BatchJobStatus struct {
-	Status         string `json:"status"` // "Pending" | "Scheduled" | "Running" | "Completed" | "Failed"
+	Status         string `json:"status"`                // "Pending" | "Scheduled" | "Running" | "Completed" | "Failed"
 	ExecutionID    string `json:"executionId,omitempty"` // VMI UID
 	IP             string `json:"ip,omitempty"`
 	StartTime      string `json:"startTime,omitempty"`

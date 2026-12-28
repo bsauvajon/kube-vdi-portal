@@ -3,6 +3,10 @@ import { ApiError, operatorFetch } from '../lib/api';
 
 interface GPOPolicy {
   clipboardEnabled: boolean;
+  printingEnabled: boolean;
+  microphoneEnabled: boolean;
+  webcamEnabled: boolean;
+  audioEnabled: boolean;
   autoApproveMaxSizeBytes: number;
   sensitiveFilePatterns: string[];
   policyHash: string;
@@ -84,6 +88,10 @@ export default function PolicyConfig() {
   // blockClipboard is the console's own framing ("Bloquer le presse-papier
   // entrant"); the backend field is the inverse (clipboardEnabled = allowed).
   const [blockClipboard, setBlockClipboard] = useState(false);
+  const [printingEnabled, setPrintingEnabled] = useState(false);
+  const [microphoneEnabled, setMicrophoneEnabled] = useState(false);
+  const [webcamEnabled, setWebcamEnabled] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(false);
   const [thresholdMiB, setThresholdMiB] = useState('');
   const [patterns, setPatterns] = useState<string[]>([]);
   const [newPattern, setNewPattern] = useState('');
@@ -97,6 +105,10 @@ export default function PolicyConfig() {
   const applyPolicyToForm = (data: GPOPolicy) => {
     setPolicy(data);
     setBlockClipboard(!data.clipboardEnabled);
+    setPrintingEnabled(Boolean(data.printingEnabled));
+    setMicrophoneEnabled(Boolean(data.microphoneEnabled));
+    setWebcamEnabled(Boolean(data.webcamEnabled));
+    setAudioEnabled(Boolean(data.audioEnabled));
     setThresholdMiB(bytesToMiB(data.autoApproveMaxSizeBytes));
     setPatterns(data.sensitiveFilePatterns ?? []);
   };
@@ -173,6 +185,10 @@ export default function PolicyConfig() {
         method: 'PUT',
         body: JSON.stringify({
           clipboardEnabled: !blockClipboard,
+          printingEnabled,
+          microphoneEnabled,
+          webcamEnabled,
+          audioEnabled,
           autoApproveMaxSizeBytes: bytes,
           sensitiveFilePatterns: patterns,
         }),
@@ -223,6 +239,46 @@ export default function PolicyConfig() {
               />
               Bloquer le presse-papier entrant
             </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+              <input
+                type="checkbox"
+                checked={printingEnabled}
+                onChange={(e) => setPrintingEnabled(e.target.checked)}
+              />
+              Activer l'impression
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+              <input
+                type="checkbox"
+                checked={microphoneEnabled}
+                onChange={(e) => setMicrophoneEnabled(e.target.checked)}
+              />
+              Activer le microphone
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+              <input
+                type="checkbox"
+                checked={webcamEnabled}
+                onChange={(e) => setWebcamEnabled(e.target.checked)}
+              />
+              Activer la caméra
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+              <input
+                type="checkbox"
+                checked={audioEnabled}
+                onChange={(e) => setAudioEnabled(e.target.checked)}
+              />
+              Activer l'audio
+            </label>
+
+            <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: 0 }}>
+              Capacité effective seulement si la VM/le poste la supporte.
+            </p>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
               Seuil d'approbation automatique des transferts (Mio)

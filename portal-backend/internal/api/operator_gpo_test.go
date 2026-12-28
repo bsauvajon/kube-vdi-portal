@@ -2,11 +2,13 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -302,5 +304,267 @@ func TestOperatorGPO_SyncState_LiveMode(t *testing.T) {
 	row := resp.Data.Sessions[0]
 	if row.Namespace != "vdi-xyz" || row.Name != "desktop-2" || row.User != "bob" || row.State != "Running" {
 		t.Errorf("unexpected row: %+v", row)
+	}
+}
+
+// --- Chantier 2: session options GPO ---
+
+func TestOperatorGPO_GetExposesSessionOptionsResolved(t *testing.T) {
+	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("OIDC_OPERATOR_GROUP", "")
+	t.Setenv("OPERATOR_EMAILS", "")
+	t.Setenv("OPERATOR_SUBJECTS", "brice")
+	ClearMockStore()
+	delete(store.profiles, GlobalProfileName)
+	store.mu.Lock()
+	store.profiles[GlobalProfileName] = map[string]interface{}{
+		"printingEnabled":   true,
+		"microphoneEnabled": false,
+		"webcamEnabled":     true,
+		"audioEnabled":      false,
+	}
+	store.mu.Unlock()
+
+	r := SetupRouter()
+	req, _ := http.NewRequest(http.MethodGet, "/api/v1/operator/gpo", nil)
+	req.Header.Set("Authorization", "Bearer mock-token-brice")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			ClipboardEnabled  bool   `json:"clipboardEnabled"`
+			PrintingEnabled   bool   `json:"printingEnabled"`
+			MicrophoneEnabled bool   `json:"microphoneEnabled"`
+			WebcamEnabled     bool   `json:"webcamEnabled"`
+			AudioEnabled      bool   `json:"audioEnabled"`
+			PolicyHash        string `json:"policyHash"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v (%s)", err, w.Body.String())
+	}
+	if !resp.Data.ClipboardEnabled {
+		t.Errorf("ClipboardEnabled = false, want true (built-in default)")
+	}
+	if !resp.Data.PrintingEnabled {
+		t.Errorf("PrintingEnabled = false, want true (from global)")
+	}
+	if resp.Data.MicrophoneEnabled {
+		t.Errorf("MicrophoneEnabled = true, want false (from global)")
+	}
+	if !resp.Data.WebcamEnabled {
+		t.Errorf("WebcamEnabled = false, want true (from global)")
+	}
+	if resp.Data.AudioEnabled {
+		t.Errorf("AudioEnabled = true, want false (from global)")
+	}
+	if len(resp.Data.PolicyHash) != 64 {
+		t.Errorf("PolicyHash length = %d, want 64", len(resp.Data.PolicyHash))
+	}
+}
+
+func TestOperatorGPO_PutWritesEachSessionOptionCombination(t *testing.T) {
+	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("OIDC_OPERATOR_GROUP", "")
+	t.Setenv("OPERATOR_EMAILS", "")
+	t.Setenv("OPERATOR_SUBJECTS", "brice")
+	r := SetupRouter()
+
+	optionFields := []string{"printingEnabled", "microphoneEnabled", "webcamEnabled", "audioEnabled"}
+	for mask := 0; mask < 16; mask++ {
+		ClearMockStore()
+		delete(store.profiles, GlobalProfileName)
+
+		payload := map[string]interface{}{
+			"clipboardEnabled":        mask%2 == 0,
+			"printingEnabled":         mask&1 != 0,
+			"microphoneEnabled":       mask&2 != 0,
+			"webcamEnabled":           mask&4 != 0,
+			"audioEnabled":            mask&8 != 0,
+			"autoApproveMaxSizeBytes": 1024,
+		}
+		raw, _ := json.Marshal(payload)
+		req, _ := http.NewRequest(http.MethodPut, "/api/v1/operator/gpo", bytes.NewBuffer(raw))
+		req.Header.Set("Authorization", "Bearer mock-token-brice")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("mask %d: expected 200, got %d (%s)", mask, w.Code, w.Body.String())
+		}
+		var resp struct {
+			Data map[string]interface{} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("mask %d: unmarshal: %v", mask, err)
+		}
+		for _, field := range optionFields {
+			if resp.Data[field] != payload[field] {
+				t.Errorf("mask %d: response %s = %v, want %v", mask, field, resp.Data[field], payload[field])
+			}
+		}
+		if resp.Data["clipboardEnabled"] != payload["clipboardEnabled"] {
+			t.Errorf("mask %d: response clipboardEnabled = %v, want %v", mask, resp.Data["clipboardEnabled"], payload["clipboardEnabled"])
+		}
+
+		store.mu.RLock()
+		got, ok := store.profiles[GlobalProfileName]
+		store.mu.RUnlock()
+		if !ok {
+			t.Fatalf("mask %d: global profile was not written", mask)
+		}
+		for _, field := range optionFields {
+			if got[field] != payload[field] {
+				t.Errorf("mask %d: global spec %s = %v, want %v", mask, field, got[field], payload[field])
+			}
+		}
+	}
+}
+
+func TestOperatorGPO_PutNullOmittedLeavesSessionOptionsUnset(t *testing.T) {
+	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("OIDC_OPERATOR_GROUP", "")
+	t.Setenv("OPERATOR_EMAILS", "")
+	t.Setenv("OPERATOR_SUBJECTS", "brice")
+	ClearMockStore()
+	delete(store.profiles, GlobalProfileName)
+	r := SetupRouter()
+
+	req, _ := http.NewRequest(http.MethodPut, "/api/v1/operator/gpo",
+		bytes.NewBufferString(`{"clipboardEnabled":true,"printingEnabled":null,"autoApproveMaxSizeBytes":1024}`))
+	req.Header.Set("Authorization", "Bearer mock-token-brice")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	store.mu.RLock()
+	got := store.profiles[GlobalProfileName]
+	store.mu.RUnlock()
+	for _, field := range []string{"printingEnabled", "microphoneEnabled", "webcamEnabled", "audioEnabled"} {
+		if _, exists := got[field]; exists {
+			t.Errorf("global spec field %q = %v, want absent (null/omitted)", field, got[field])
+		}
+	}
+
+	// Resolved GET falls back to the built-in defaults (all false).
+	reqGet, _ := http.NewRequest(http.MethodGet, "/api/v1/operator/gpo", nil)
+	reqGet.Header.Set("Authorization", "Bearer mock-token-brice")
+	wGet := httptest.NewRecorder()
+	r.ServeHTTP(wGet, reqGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET expected 200, got %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			PrintingEnabled   bool `json:"printingEnabled"`
+			MicrophoneEnabled bool `json:"microphoneEnabled"`
+			WebcamEnabled     bool `json:"webcamEnabled"`
+			AudioEnabled      bool `json:"audioEnabled"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wGet.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal GET: %v", err)
+	}
+	if resp.Data.PrintingEnabled || resp.Data.MicrophoneEnabled || resp.Data.WebcamEnabled || resp.Data.AudioEnabled {
+		t.Errorf("unset session options = %+v, want all false defaults", resp.Data)
+	}
+}
+
+func TestOperatorGPO_NonBooleanSessionOption400(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"printing string", `{"printingEnabled":"true"}`},
+		{"microphone number", `{"microphoneEnabled":1}`},
+		{"webcam string", `{"webcamEnabled":"yes"}`},
+		{"audio number", `{"audioEnabled":0}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := gpoOperatorRequest(t, http.MethodPut, "/api/v1/operator/gpo", []byte(tc.body), "brice")
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d (%s)", w.Code, w.Body.String())
+			}
+			var resp map[string]map[string]string
+			_ = json.Unmarshal(w.Body.Bytes(), &resp)
+			if resp["error"]["code"] != "INVALID_PARAMETERS" {
+				t.Fatalf("expected INVALID_PARAMETERS, got %v", resp["error"])
+			}
+			store.mu.RLock()
+			_, exists := store.profiles[GlobalProfileName]
+			store.mu.RUnlock()
+			if exists {
+				t.Fatalf("global profile was written despite invalid payload")
+			}
+		})
+	}
+}
+
+func TestOperatorGPO_LiveMode_PutSessionOptionsRoundTrip(t *testing.T) {
+	_, cleanup := newAgentFakeClient()
+	defer cleanup()
+	t.Setenv("OIDC_JWKS_URL", "")
+	t.Setenv("OIDC_OPERATOR_GROUP", "")
+	t.Setenv("OPERATOR_EMAILS", "")
+	t.Setenv("OPERATOR_SUBJECTS", "brice")
+	r := SetupRouter()
+
+	putBody := `{"clipboardEnabled":false,"printingEnabled":true,"microphoneEnabled":true,"webcamEnabled":false,"audioEnabled":true,"autoApproveMaxSizeBytes":2048}`
+	reqPut, _ := http.NewRequest(http.MethodPut, "/api/v1/operator/gpo", bytes.NewBufferString(putBody))
+	reqPut.Header.Set("Authorization", "Bearer mock-token-brice")
+	wPut := httptest.NewRecorder()
+	r.ServeHTTP(wPut, reqPut)
+	if wPut.Code != http.StatusOK {
+		t.Fatalf("PUT expected 200, got %d (%s)", wPut.Code, wPut.Body.String())
+	}
+
+	obj, err := DynamicClient.Resource(ProfileGVR).Get(context.Background(), GlobalProfileName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("global profile Get() error = %v", err)
+	}
+	want := map[string]bool{
+		"clipboardEnabled":  false,
+		"printingEnabled":   true,
+		"microphoneEnabled": true,
+		"webcamEnabled":     false,
+		"audioEnabled":      true,
+	}
+	for field, wantVal := range want {
+		got, found, _ := unstructured.NestedBool(obj.Object, "spec", field)
+		if !found || got != wantVal {
+			t.Errorf("global spec %s = %v (found=%v), want %v", field, got, found, wantVal)
+		}
+	}
+
+	reqGet, _ := http.NewRequest(http.MethodGet, "/api/v1/operator/gpo", nil)
+	reqGet.Header.Set("Authorization", "Bearer mock-token-brice")
+	wGet := httptest.NewRecorder()
+	r.ServeHTTP(wGet, reqGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("GET expected 200, got %d (%s)", wGet.Code, wGet.Body.String())
+	}
+	var resp struct {
+		Data struct {
+			ClipboardEnabled  bool `json:"clipboardEnabled"`
+			PrintingEnabled   bool `json:"printingEnabled"`
+			MicrophoneEnabled bool `json:"microphoneEnabled"`
+			WebcamEnabled     bool `json:"webcamEnabled"`
+			AudioEnabled      bool `json:"audioEnabled"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(wGet.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal GET: %v", err)
+	}
+	if resp.Data.ClipboardEnabled != want["clipboardEnabled"] ||
+		resp.Data.PrintingEnabled != want["printingEnabled"] ||
+		resp.Data.MicrophoneEnabled != want["microphoneEnabled"] ||
+		resp.Data.WebcamEnabled != want["webcamEnabled"] ||
+		resp.Data.AudioEnabled != want["audioEnabled"] {
+		t.Errorf("GET after PUT = %+v, want %+v", resp.Data, want)
 	}
 }

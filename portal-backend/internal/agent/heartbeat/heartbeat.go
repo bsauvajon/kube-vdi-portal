@@ -49,6 +49,10 @@ type KasmConfig struct {
 	Resolution         string
 	SelkiesMasterToken string
 	ClipboardEnabled   bool
+	PrintingEnabled    bool
+	MicrophoneEnabled  bool
+	WebcamEnabled      bool
+	AudioEnabled       bool
 }
 
 // GitAccess is the transient git credential delivered on the heartbeat leg
@@ -167,6 +171,12 @@ func Run(ctx context.Context, cfg Config) {
 		if cfg.ApplyKasmConfig != nil {
 			if err := cfg.ApplyKasmConfig(result.kasmConfig); err != nil {
 				slog.Error("failed to apply KasmVNC config", "error", err)
+			} else if cfg.ApplyClipboard == nil && result.policyHash != "" {
+				// Selkies stack: the policy rides ApplyKasmConfig (ApplyClipboard
+				// is nil), so a successful apply is what proves the policy is
+				// live. The KasmVNC path keeps its ApplyClipboard-based ack
+				// unchanged.
+				appliedPolicyHash = result.policyHash
 			}
 		}
 
@@ -268,7 +278,13 @@ type heartbeatResponse struct {
 		Resolution         string `json:"resolution"`
 		SelkiesMasterToken string `json:"selkiesMasterToken"`
 		PolicyHash         string `json:"policyHash"`
-		GitAccess          struct {
+		SessionOptions     struct {
+			PrintingEnabled   bool `json:"printingEnabled"`
+			MicrophoneEnabled bool `json:"microphoneEnabled"`
+			WebcamEnabled     bool `json:"webcamEnabled"`
+			AudioEnabled      bool `json:"audioEnabled"`
+		} `json:"sessionOptions"`
+		GitAccess struct {
 			Active    bool   `json:"active"`
 			Username  string `json:"username"`
 			Token     string `json:"token"`
@@ -389,6 +405,10 @@ func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, app
 			Resolution:         hr.Data.Resolution,
 			SelkiesMasterToken: hr.Data.SelkiesMasterToken,
 			ClipboardEnabled:   hr.Data.ClipboardEnabled,
+			PrintingEnabled:    hr.Data.SessionOptions.PrintingEnabled,
+			MicrophoneEnabled:  hr.Data.SessionOptions.MicrophoneEnabled,
+			WebcamEnabled:      hr.Data.SessionOptions.WebcamEnabled,
+			AudioEnabled:       hr.Data.SessionOptions.AudioEnabled,
 		},
 		policyHash: hr.Data.PolicyHash,
 		gitAccess:  gitAccess,

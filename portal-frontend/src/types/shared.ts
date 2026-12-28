@@ -35,6 +35,10 @@ export interface VdiProfileSpec {
   autoApproveMaxSizeBytes?: number;
   sensitiveFilePatterns?: string[];
   clipboardEnabled?: boolean;
+  printingEnabled?: boolean;
+  microphoneEnabled?: boolean;
+  webcamEnabled?: boolean;
+  audioEnabled?: boolean;
 }
 
 export interface VdiProfile {

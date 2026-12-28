@@ -33,6 +33,10 @@ func gpoResponseData(ctx context.Context) (gin.H, error) {
 	}
 	return gin.H{
 		"clipboardEnabled":        policy.ClipboardEnabled,
+		"printingEnabled":         policy.PrintingEnabled,
+		"microphoneEnabled":       policy.MicrophoneEnabled,
+		"webcamEnabled":           policy.WebcamEnabled,
+		"audioEnabled":            policy.AudioEnabled,
 		"autoApproveMaxSizeBytes": policy.AutoApproveMaxSizeBytes,
 		"sensitiveFilePatterns":   patterns,
 		"policyHash":              hash,
@@ -62,6 +66,10 @@ func GetOperatorGPO(c *gin.Context) {
 // is a *bool, mirroring buildGlobalProfileSpec's own "unset" semantics.
 type gpoWritePayload struct {
 	ClipboardEnabled        *bool    `json:"clipboardEnabled"`
+	PrintingEnabled         *bool    `json:"printingEnabled"`
+	MicrophoneEnabled       *bool    `json:"microphoneEnabled"`
+	WebcamEnabled           *bool    `json:"webcamEnabled"`
+	AudioEnabled            *bool    `json:"audioEnabled"`
 	AutoApproveMaxSizeBytes int64    `json:"autoApproveMaxSizeBytes"`
 	SensitiveFilePatterns   []string `json:"sensitiveFilePatterns"`
 }
@@ -95,7 +103,10 @@ func UpdateOperatorGPO(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), operatorWriteTimeout)
 	defer cancel()
 
-	spec := buildGlobalProfileSpec(body.ClipboardEnabled, body.AutoApproveMaxSizeBytes, body.SensitiveFilePatterns)
+	spec := buildGlobalProfileSpec(
+		body.ClipboardEnabled, body.PrintingEnabled, body.MicrophoneEnabled, body.WebcamEnabled, body.AudioEnabled,
+		body.AutoApproveMaxSizeBytes, body.SensitiveFilePatterns,
+	)
 	if err := upsertGlobalProfile(ctx, spec); err != nil {
 		if apierrors.IsInvalid(err) {
 			operatorInvalidParameters(c, fmt.Sprintf("Les politiques ont été refusées par le cluster : %s", err.Error()))

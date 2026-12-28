@@ -49,6 +49,14 @@ spec:
                     type: string
                 clipboardEnabled:
                   type: boolean
+                printingEnabled:
+                  type: boolean
+                microphoneEnabled:
+                  type: boolean
+                webcamEnabled:
+                  type: boolean
+                audioEnabled:
+                  type: boolean
   scope: Cluster
   names:
     plural: vdiprofiles

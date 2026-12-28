@@ -802,3 +802,273 @@ func TestHeartbeatCarriesBufferedAuditEvents(t *testing.T) {
 		t.Fatalf("buffer not drained, len=%d", buf.Len())
 	}
 }
+
+// --- Chantier 2: sessionOptions transport and Selkies policy ack ---
+
+func TestHeartbeat_DecodesSessionOptionsIntoKasmConfig(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var got KasmConfig
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.ClipboardEnabled = false
+			hr.Data.PosixUID = 2000
+			hr.Data.PosixGID = 2001
+			hr.Data.VncPassword = "vnc"
+			hr.Data.Resolution = "1920x1080"
+			hr.Data.SelkiesMasterToken = "master"
+			hr.Data.PolicyHash = "hash-1"
+			hr.Data.SessionOptions.PrintingEnabled = true
+			hr.Data.SessionOptions.MicrophoneEnabled = false
+			hr.Data.SessionOptions.WebcamEnabled = true
+			hr.Data.SessionOptions.AudioEnabled = false
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-brice",
+		Name:      "session-test",
+		Secret:    "s3cr3t",
+		ApplyKasmConfig: func(kc KasmConfig) error {
+			mu.Lock()
+			got = kc
+			mu.Unlock()
+			return nil
+		},
+		interval: 10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 1 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := KasmConfig{
+		PosixUID:           2000,
+		PosixGID:           2001,
+		VncPassword:        "vnc",
+		Resolution:         "1920x1080",
+		SelkiesMasterToken: "master",
+		ClipboardEnabled:   false,
+		PrintingEnabled:    true,
+		MicrophoneEnabled:  false,
+		WebcamEnabled:      true,
+		AudioEnabled:       false,
+	}
+	if got != want {
+		t.Fatalf("ApplyKasmConfig got %+v, want %+v", got, want)
+	}
+}
+
+func TestRun_SelkiesAckPolicyHashAfterSuccessfulKasmConfigApply(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var bodies []heartbeatRequest
+	var hadBody []bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			var req heartbeatRequest
+			mu.Lock()
+			if r.ContentLength == 0 {
+				hadBody = append(hadBody, false)
+			} else {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				hadBody = append(hadBody, true)
+			}
+			bodies = append(bodies, req)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.PolicyHash = "hash-1"
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-brice",
+		Name:      "session-test",
+		Secret:    "s3cr3t",
+		// Selkies stack: ApplyClipboard is nil, the policy rides ApplyKasmConfig.
+		ApplyClipboard:  nil,
+		ApplyKasmConfig: func(KasmConfig) error { return nil },
+		interval:        10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 3 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hadBody) < 3 {
+		t.Fatalf("expected at least 3 heartbeat requests, got %d", len(hadBody))
+	}
+	if hadBody[0] {
+		t.Fatalf("expected cold-start heartbeat to carry no body, got %+v", bodies[0])
+	}
+	if !hadBody[1] || bodies[1].AppliedPolicyHash != "hash-1" {
+		t.Fatalf("expected second heartbeat to report policyHash after successful ApplyKasmConfig, got hadBody=%v body=%+v", hadBody[1], bodies[1])
+	}
+}
+
+func TestRun_SelkiesNeverReportsPolicyHashWhenKasmConfigApplyFails(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var sawNonEmptyHash bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			var req heartbeatRequest
+			if r.ContentLength != 0 {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+			}
+			mu.Lock()
+			if req.AppliedPolicyHash != "" {
+				sawNonEmptyHash = true
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.PolicyHash = "hash-1"
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:         srv.URL,
+		Namespace:       "vdi-brice",
+		Name:            "session-test",
+		Secret:          "s3cr3t",
+		ApplyClipboard:  nil,
+		ApplyKasmConfig: func(KasmConfig) error { return fmt.Errorf("selkiesconfig apply failed") },
+		interval:        10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 3 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sawNonEmptyHash {
+		t.Fatal("expected appliedPolicyHash to never be sent when ApplyKasmConfig always fails")
+	}
+}
+
+// KasmVNC path unchanged: both callbacks are wired and the acknowledgement
+// still requires ApplyClipboard to succeed, even if ApplyKasmConfig succeeds.
+func TestRun_KasmVncPathAckStillRequiresApplyClipboardSuccess(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var sawNonEmptyHash bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			var req heartbeatRequest
+			if r.ContentLength != 0 {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+			}
+			mu.Lock()
+			if req.AppliedPolicyHash != "" {
+				sawNonEmptyHash = true
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.PolicyHash = "hash-1"
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:         srv.URL,
+		Namespace:       "vdi-brice",
+		Name:            "session-test",
+		Secret:          "s3cr3t",
+		ApplyClipboard:  func(bool, int64, int64) error { return fmt.Errorf("clipboard apply failed") },
+		ApplyKasmConfig: func(KasmConfig) error { return nil },
+		interval:        10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 3 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sawNonEmptyHash {
+		t.Fatal("KasmVNC path acked a policy hash despite ApplyClipboard failure")
+	}
+}
