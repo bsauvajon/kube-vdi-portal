@@ -1161,7 +1161,7 @@ func TestReconcileSession_SelkiesMasterSecretAndDesktopStack(t *testing.T) {
 }
 
 func TestReconcileSession_KasmVncHasNoSelkiesMasterSecret(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	scheme := runtime.NewScheme()
 
 	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")

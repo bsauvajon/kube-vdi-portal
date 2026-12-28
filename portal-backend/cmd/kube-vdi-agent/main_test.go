@@ -25,6 +25,7 @@ func TestLoadConfig_RequiresIdentityEnv(t *testing.T) {
 }
 
 func TestLoadConfig_DefaultsAPIBase(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
@@ -295,13 +296,36 @@ func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
 	}
 }
 
-func TestLoadConfig_DefaultStackIsKasmVNC(t *testing.T) {
+func TestLoadConfig_DefaultStackIsSelkies(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Stack != desktop.StackSelkies {
+		t.Errorf("Stack = %q, want %q", cfg.Stack, desktop.StackSelkies)
+	}
+	if cfg.Heartbeat.ApplyClipboard != nil {
+		t.Error("expected ApplyClipboard to stay nil on selkies path")
+	}
+	if cfg.AuditReceiver == nil {
+		t.Error("expected Selkies audit receiver on default selkies path")
+	}
+}
+
+func TestLoadConfig_KasmVNCRollbackStack(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 
 	cfg, err := loadConfig()
 	if err != nil {

@@ -241,9 +241,8 @@ func loadConfig() (Config, error) {
 	secret := os.Getenv("AGENT_SECRET")
 	userID := os.Getenv("VDI_USER_ID")
 	batchMode := os.Getenv("VDI_BATCH_MODE") == "true"
-	// Desktop stack selection (kasmvnc historical, selkies POC): anything
-	// other than "selkies" falls back to kasmvnc so a typo never cuts console
-	// access.
+	// Desktop stack selection: Selkies is the default, only an exact
+	// "kasmvnc" selects the KasmVNC rollback stack.
 	stack := desktop.Current()
 	// VDI_USERNAME is the sanitized, filesystem-safe name (session_controller.
 	// go's Username()-derived value) - VDI_USER_ID/userID is the opaque OIDC

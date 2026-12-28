@@ -300,6 +300,7 @@ func TestHandleAgentHeartbeat_CrossSessionForgedTokenRejected(t *testing.T) {
 // --- HandleAgentHeartbeat: live (Kubernetes) mode ---
 
 func TestHandleAgentHeartbeat_LiveMode_ValidTokenReturnsClipboardPolicy(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -401,6 +402,7 @@ func TestHandleAgentHeartbeat_MockMode_KasmConfigDefaultsToUid1000(t *testing.T)
 }
 
 func TestHandleAgentHeartbeat_LiveMode_ReturnsKasmConfigDefaults(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -440,6 +442,7 @@ func TestHandleAgentHeartbeat_LiveMode_ReturnsKasmConfigDefaults(t *testing.T) {
 }
 
 func TestHandleAgentHeartbeat_LiveMode_ReturnsExplicitUidGidAndVncToken(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -714,6 +717,7 @@ func TestHandleAgentHeartbeat_MockMode_AppliedPolicyHash_InvalidShapeIgnored(t *
 }
 
 func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_WritesOnChange(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -756,6 +760,7 @@ func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_WritesOnChange(t *testi
 }
 
 func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_NoWriteWhenUnchanged(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -1005,6 +1010,7 @@ func TestHandleAgentToken_LiveMode_WrongSecretRejected(t *testing.T) {
 }
 
 func TestHandleAgentHeartbeat_LiveMode_MissingProfileDefaultsEnabled(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -1632,7 +1638,7 @@ func TestHandleAgentHeartbeat_MockMode_SelkiesDeliversMasterTokenAndStack(t *tes
 }
 
 func TestHandleAgentHeartbeat_LiveMode_KasmVncEmptySelkiesToken(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 

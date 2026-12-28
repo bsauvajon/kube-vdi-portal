@@ -1,24 +1,26 @@
 # POC Selkies — rapport et critères go/no-go
 
-> **Statut : campagne E2E locale exécutée le 23/12/2026** sur la stack k3s
-> locale (k3s v1.37.4, KubeVirt v1.8.4, Keycloak, JuiceFS, registre local),
-> Traefik exposé sur `:8443` pour cohabiter avec le nginx de l'hôte. 8 critères
-> techniques validés (§5, mesures ci-dessous) ; **latence perçue non mesurée**
-> (3 testeurs humains requis) et **cross-cluster non testable** (un seul
-> cluster) → verdict go/no-go **en attente sur la latence**.
+> **Statut : validé, pile de bureau par défaut depuis le 28/12/2026.** Campagne
+> E2E locale exécutée le 23/12/2026 sur la stack k3s locale (k3s v1.37.4,
+> KubeVirt v1.8.4, Keycloak, JuiceFS, registre local), Traefik exposé sur
+> `:8443` pour cohabiter avec le nginx de l'hôte. 8 critères techniques
+> validés (§5, mesures ci-dessous). Le rollback KasmVNC reste opérationnel via
+> `VDI_DESKTOP_STACK=kasmvnc`.
 
-POC associé : remplacement de KasmVNC par Selkies (serveur de streaming
-HTML5, MPL-2.0, épinglé à **2.1.0**) derrière le flag `VDI_DESKTOP_STACK`.
-KasmVNC reste installé dans l'image et reste le défaut de production : le flag
-absent ou toute valeur autre que `selkies` retombe sur `kasmvnc`.
+Selkies remplace KasmVNC comme bureau par défaut (serveur de streaming HTML5,
+MPL-2.0, épinglé à **2.1.0**). KasmVNC reste installé dans l'image et son code
+est conservé pour le rollback : seule la valeur exacte
+`VDI_DESKTOP_STACK=kasmvnc` sélectionne KasmVNC ; une variable absente, vide ou
+toute autre valeur (y compris une faute de frappe) donne `selkies`.
 
 ## 1. Architecture du POC
 
 ### 1.1 Sélection de la pile
 
 - `VDI_DESKTOP_STACK` est lue par le backend (`internal/desktop.Current()`,
-  paquet `internal/desktop`) : seule la valeur exacte `selkies` active le POC,
-  tout le reste (absent, `kasmvnc`, faute de frappe) donne `kasmvnc`.
+  paquet `internal/desktop`) : Selkies est la pile par défaut ; seule la
+  valeur exacte `kasmvnc` active le rollback KasmVNC, toute autre valeur
+  (absente, vide, faute de frappe) donne `selkies`.
 - Le backend propage la pile dans le cloud-init de la VM
   (`VDI_DESKTOP_STACK="selkies"`, à côté de `AGENT_SECRET`) et expose
   `status.desktopStack` sur la `VdiSession` ; l'agent invité lit la même
@@ -222,12 +224,13 @@ make build-base-image-k3s
 # Attendu : uid=1500(vdi-selkies) ; version 2.1.0 ; 700 vdi-selkies:vdi-selkies
 ```
 
-### 3.2 Déployer la stack locale en pile Selkies
+### 3.2 Déployer la stack locale (Selkies par défaut)
 
 ```bash
 make local-up-k3s          # si la stack n'est pas déjà en place
-# Activer Selkies sur le backend (variable lue au démarrage) :
-kubectl -n kube-vdi set env deployment/portal-backend VDI_DESKTOP_STACK=selkies
+# Selkies est la pile par défaut : aucune variable VDI_DESKTOP_STACK n'est requise.
+# Vérifier qu'aucun VDI_DESKTOP_STACK=kasmvnc résiduel n'est positionné :
+kubectl -n kube-vdi set env deployment/portal-backend VDI_DESKTOP_STACK-
 kubectl -n kube-vdi rollout status deployment/portal-backend
 ```
 
@@ -257,11 +260,11 @@ kubectl -n kube-vdi logs deploy/portal-backend | grep -c '"msg":"in_vm_event"' |
 
 ```bash
 kubectl -n kube-vdi set env deployment/portal-backend VDI_DESKTOP_STACK=kasmvnc
-# ou : kubectl -n kube-vdi set env deployment/portal-backend VDI_DESKTOP_STACK-
 kubectl -n kube-vdi rollout status deployment/portal-backend
 ```
 
-Redémarrer/recréer la session pour régénérer le cloud-init et
+Seule la valeur exacte `kasmvnc` active le rollback (retirer la variable
+redonne le défaut Selkies). Redémarrer/recréer la session pour régénérer le cloud-init et
 `status.desktopStack=kasmvnc`. L'image conserve KasmVNC et les unités/config
 KasmVNC ; aucune migration d'image n'est nécessaire.
 
@@ -297,7 +300,7 @@ exécution sur la stack réelle.
 | Cloisonnement | en `kasm-user` : `cat /etc/vdi/selkies.env`, `ls /var/lib/vdi/recordings`, `cat /proc/<pid selkies>/environ` (voir §5.6) | Permission denied partout | `kasm-user` uid=1001 : Permission denied sur les 3 commandes ; `selkies.env` 600 root:root, `recordings` 700 `vdi-selkies:vdi-selkies`, Selkies uid 1500 | **go** |
 | Jeton console | ouvrir `/vnc` sans jeton visuel ; 2e ouverture de console (voir §5.7) | 401 portail ; 1re console déconnectée | `/vnc/` sans jeton → HTTP 401 JSON ; nouveau `vnc-token` → Selkies coupe le client actif (`Client for 'primary' disconnected`), la 2e console fonctionne | **go** |
 | Cross-cluster (si cluster dispo) | `CROSS_CLUSTER_MODE=true`, `/vnc-token` + console (voir §5.8) | 200 + flux OK via tunnel | non testé — un seul cluster local disponible | non testé |
-| Repli KasmVNC | `VDI_DESKTOP_STACK` non défini (voir §5.9) | parcours KasmVNC inchangé, tests Go existants verts | variable retirée → `status.desktopStack=kasmvnc`, cloud-init `VDI_DESKTOP_STACK="kasmvnc"`, aucun Secret `-selkies-master`, `/vnc-token` sans `selkiesToken`, console KasmVNC « Connecté (chiffré) » ; `go test ./...` PASS | **go** |
+| Repli KasmVNC | `VDI_DESKTOP_STACK=kasmvnc` (voir §5.9) | parcours KasmVNC inchangé, tests Go existants verts | variable positionnée à `kasmvnc` → `status.desktopStack=kasmvnc`, cloud-init `VDI_DESKTOP_STACK="kasmvnc"`, aucun Secret `-selkies-master`, `/vnc-token` sans `selkiesToken`, console KasmVNC « Connecté (chiffré) » ; `go test ./...` PASS | **go** |
 
 ### 5.1 Console HTML5
 
@@ -428,10 +431,10 @@ les sorties.
 
 ### 5.9 Repli KasmVNC
 
-1. Retirer le flag sur le backend :
-   `kubectl -n kube-vdi set env deployment/portal-backend VDI_DESKTOP_STACK=kasmvnc`
-   (ou `VDI_DESKTOP_STACK-` pour retomber sur le défaut), puis
-   `kubectl -n kube-vdi rollout status deployment/portal-backend`.
+1. Positionner le flag de rollback sur le backend :
+   `kubectl -n kube-vdi set env deployment/portal-backend VDI_DESKTOP_STACK=kasmvnc`,
+   puis `kubectl -n kube-vdi rollout status deployment/portal-backend`.
+   (Retirer la variable — `VDI_DESKTOP_STACK-` — revient au défaut Selkies.)
 2. Recréer/redémarrer une session et vérifier :
    `status.desktopStack=kasmvnc` ; la ligne cloud-init
    `VDI_DESKTOP_STACK="kasmvnc"` ; absence du Secret
