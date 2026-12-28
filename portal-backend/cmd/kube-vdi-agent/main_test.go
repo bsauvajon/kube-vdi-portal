@@ -59,6 +59,7 @@ func TestLoadConfig_CustomAPIBase(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "https://portal.internal")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -78,6 +79,7 @@ func TestLoadConfig_DesktopPopulatesActivity(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "https://portal.internal")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -190,6 +192,7 @@ func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 
 	cfg, err := loadConfig()
@@ -303,6 +306,7 @@ func TestLoadConfig_DefaultStackIsSelkies(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "")
 
@@ -440,8 +444,9 @@ func TestLoadConfig_SelkiesRequiresUsername(t *testing.T) {
 	}
 }
 
-// Chantier 1: on the KasmVNC stack (or legacy sessions) VDI_USERNAME is not
-// mandatory and falls back to kasm-user.
+// Chantier 1: on the KasmVNC rollback stack (or legacy sessions) VDI_USERNAME
+// is not mandatory and falls back to kasm-user. Chantier 4A made Selkies the
+// default stack, so the rollback stack must be selected explicitly.
 func TestLoadConfig_KasmVNCUsernameFallsBackToKasmUser(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
@@ -449,7 +454,7 @@ func TestLoadConfig_KasmVNCUsernameFallsBackToKasmUser(t *testing.T) {
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_USERNAME", "")
 	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 
 	cfg, err := loadConfig()
 	if err != nil {

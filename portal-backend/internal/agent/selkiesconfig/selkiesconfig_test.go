@@ -359,7 +359,7 @@ func TestApply_PolicyChangeRestartsSelkiesNotDesktop(t *testing.T) {
 	dir := t.TempDir()
 	calls := stubPaths(t, dir)
 	cfg := Config{
-		PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080",
+		PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080",
 		MasterToken: "m", ClipboardEnabled: true,
 		Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1",
 	}
