@@ -73,9 +73,11 @@ func assertCloudInitShape(t *testing.T, name, userData string) {
 
 	// (C2) No `gid` key on the user entry: users_users_groups.user is
 	// additionalProperties:false without a gid property, and Distro.add_user
-	// has no gid option (it would be silently dropped anyway).
-	if strings.Contains(userData, "gid: ") && !strings.Contains(userData, "groupadd --gid ") {
-		t.Errorf("%s: must not emit a `gid` key on the user entry:\n%s", name, userData)
+	// has no gid option (it would be silently dropped anyway). The only
+	// "--gid" in the payload is the bootcmd groupadd flag, which carries no
+	// colon and therefore cannot match this key pattern.
+	if strings.Contains(userData, "gid: ") {
+		t.Errorf("%s: must not emit a `gid` key (cloud-init rejects it in groups/users):\n%s", name, userData)
 	}
 	if !strings.Contains(userData, "primary_group: brice") {
 		t.Errorf("%s: the account must be linked to its group by name via primary_group:\n%s", name, userData)

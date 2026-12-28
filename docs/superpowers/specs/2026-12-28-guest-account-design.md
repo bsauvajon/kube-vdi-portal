@@ -215,8 +215,9 @@ Le groupe s'écrit par **nom** (`<username>:<username>`) et non par gid
 numérique : `write_files` le résout via `getgrnam`. Le gid effectif reste
 `<gid>` puisque le groupe `<username>` est créé avec ce gid en bootcmd.
 
-L'unité `kube-vdi-agent.service` desktop lit `EnvironmentFile=/etc/vdi/agent.env`
-(sans `-`) ; l'unité batch n'en déclare aucune (voir §3.3). Le fichier
+L'unité `kube-vdi-agent.service` (desktop et batch : c'est la même, partagée)
+lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
+`kube-vdi-batch.service` n'en déclare aucune (voir §3.3). Le fichier
 `/etc/vdi/` est créé par cloud-init (`0755 root:root`).
 
 ### 3.7 Types et frontend
