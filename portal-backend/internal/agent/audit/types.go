@@ -60,8 +60,8 @@ type InVmEvent struct {
 	MimeType  string `json:"mimeType,omitempty"` // Selkies webhook mime_type (metadata, never content)
 
 	// Recording (Type == EventRecording, Selkies).
-	Action    string  `json:"action,omitempty"`          // "start" | "stop"
-	Filename  string  `json:"filename,omitempty"`        // basename
+	Action    string  `json:"action,omitempty"`   // "start" | "stop"
+	Filename  string  `json:"filename,omitempty"` // basename
 	DurationS float64 `json:"durationSeconds,omitempty"`
 
 	// Exec (Type == EventExec).

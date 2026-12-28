@@ -34,7 +34,6 @@ import (
 	"kube-vdi/backend/internal/agent/logstream"
 	"kube-vdi/backend/internal/agent/selkiesconfig"
 	"kube-vdi/backend/internal/desktop"
-	"kube-vdi/backend/internal/desktop/selkies"
 )
 
 // defaultAPIBase is the fallback when cloud-init did not project VDI_API_BASE.
@@ -146,61 +145,9 @@ func run(ctx context.Context, cfg Config) {
 		}
 	}
 
-	// POC Selkies: once the first heartbeat has delivered the master token
-	// and ApplyKasmConfig succeeded, supervise the session recording with a
-	// single goroutine for the lifetime of run (cancelled on SIGTERM →
-	// StopRecording). The master token is used only by the HTTP client and
-	// never logged.
-	var recorderWG sync.WaitGroup
-	if !cfg.BatchMode && cfg.Stack == desktop.StackSelkies && cfg.Heartbeat.ApplyKasmConfig != nil {
-		baseApply := cfg.Heartbeat.ApplyKasmConfig
-		name := cfg.Heartbeat.Name
-		subfolder := "/api/v1/vdi-sessions/" + name + "/vnc"
-		var recorderOnce sync.Once
-		cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
-			// Avant un restart de Selkies déclenché par un changement de config,
-			// demander l'arrêt de l'enregistrement via l'API : Selkies n'émet
-			// recording.stop que sur DELETE /api/recording, pas sur SIGTERM.
-			selkiesconfig.StopRecordingBeforeRestart = func(sc selkiesconfig.Config) error {
-				c := &selkies.Client{
-					Origin:      "https://127.0.0.1:6901",
-					Subfolder:   sc.Subfolder,
-					MasterToken: sc.MasterToken,
-					HTTP: &http.Client{
-						Timeout:   5 * time.Second,
-						Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // loopback Selkies self-signed cert
-					},
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				defer cancel()
-				return c.StopRecording(ctx)
-			}
-			if err := baseApply(kc); err != nil {
-				return err
-			}
-			recorderOnce.Do(func() {
-				rc := &selkiesconfig.Recorder{
-					Client: &selkies.Client{
-						Origin:      "https://127.0.0.1:6901",
-						Subfolder:   subfolder,
-						MasterToken: kc.SelkiesMasterToken,
-						HTTP: &http.Client{
-							Timeout:   10 * time.Second,
-							Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, //nolint:gosec // loopback Selkies self-signed cert
-						},
-					},
-					Dir:     "/var/lib/vdi/recordings",
-					Session: name,
-				}
-				recorderWG.Add(1)
-				go func() {
-					defer recorderWG.Done()
-					_ = rc.Run(ctx)
-				}()
-			})
-			return nil
-		}
-	}
+	// Chantier 3: GPO-driven recorder + segment uploader + bounded final
+	// flush. nil on KasmVNC and on batch VMIs (no recorder there).
+	leg := startRecordingsLeg(ctx, &cfg)
 
 	if cfg.BatchMode {
 		go func() {
@@ -216,19 +163,27 @@ func run(ctx context.Context, cfg Config) {
 	}
 
 	// Selkies audit webhook receiver: a separate loopback-only leg feeding
-	// the heartbeat's EventsSource buffer (desktop selkies stack only).
+	// the heartbeat's EventsSource buffer (desktop selkies stack only). It
+	// runs on a context of its own so it stays alive during the final flush
+	// (it must still receive the recording.stop emitted by Selkies).
+	receiverCtx := ctx
+	if leg != nil {
+		receiverCtx = context.WithoutCancel(ctx)
+	}
 	if cfg.AuditReceiver != nil {
 		go func() {
-			if err := cfg.AuditReceiver.Serve(ctx); err != nil && ctx.Err() == nil {
+			if err := cfg.AuditReceiver.Serve(receiverCtx); err != nil && ctx.Err() == nil {
 				slog.Error("selkies audit receiver failed", "error", err)
 			}
 		}()
 	}
 
+	if leg != nil {
+		leg.runner.Run(ctx)
+		leg.flushFinal(ctx)
+		return
+	}
 	heartbeat.Run(ctx, cfg.Heartbeat)
-	// Wait for the recorder's best-effort StopRecording (5s timeout) to finish
-	// before main exits, so a SIGTERM does not cut the final DELETE short.
-	recorderWG.Wait()
 }
 
 // loadConfig reads the identity/credential cloud-init projects into

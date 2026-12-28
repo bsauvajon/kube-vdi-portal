@@ -1,8 +1,3 @@
-// Package heartbeat implements the kube-vdi-agent's outbound-only heartbeat/GPO
-// leg (Story 2.6's contract, packaged by Story 9.1): it recovers a JWT from the
-// per-VM agent secret, polls the heartbeat endpoint every Interval, adopts the
-// rotated token, and applies the returned clipboard GPO policy. It never opens
-// an inbound listener and never talks to the Kubernetes API (AD-2).
 package heartbeat
 
 import (
@@ -53,6 +48,10 @@ type KasmConfig struct {
 	MicrophoneEnabled  bool
 	WebcamEnabled      bool
 	AudioEnabled       bool
+	// RecordingEnabled is the GPO recording policy (chantier 3). It drives
+	// the Selkies recorder: true starts a segment whenever none is active,
+	// false finalizes the running one and starts nothing new.
+	RecordingEnabled bool
 }
 
 // GitAccess is the transient git credential delivered on the heartbeat leg
@@ -109,41 +108,60 @@ type Config struct {
 	interval time.Duration
 }
 
-// Run drives the recovery/heartbeat loop until ctx is cancelled. It never
-// returns an error: failures are logged and retried with backoff, matching
-// the workload-agent's resilience pattern (cmd/workload-agent/main.go).
-func Run(ctx context.Context, cfg Config) {
+// Runner owns the heartbeat leg's mutable state (the rotated token and the
+// last successfully applied policy hash) so the agent can send ONE FINAL
+// heartbeat after its shutdown flush (chantier 3 §3): that last poll must
+// carry the accumulated events — including the recording.stop emitted by
+// Selkies — and the applied policy hash.
+type Runner struct {
+	cfg    Config
+	client *http.Client
+
+	token             string
+	appliedPolicyHash string
+}
+
+// NewRunner builds a Runner for cfg.
+func NewRunner(cfg Config) *Runner {
 	client := cfg.Client
 	if client == nil {
 		client = &http.Client{Timeout: requestTimeout}
 	}
+	return &Runner{cfg: cfg, client: client}
+}
 
-	interval := cfg.interval
+// Run drives the recovery/heartbeat loop until ctx is cancelled. It never
+// returns an error: failures are logged and retried with backoff, matching
+// the workload-agent's resilience pattern (cmd/workload-agent/main.go).
+func Run(ctx context.Context, cfg Config) {
+	NewRunner(cfg).Run(ctx)
+}
+
+// Run drives the recovery/heartbeat loop until ctx is cancelled.
+func (r *Runner) Run(ctx context.Context) {
+	interval := r.cfg.interval
 	if interval == 0 {
 		interval = Interval
 	}
-
-	var token string
-	var appliedPolicyHash string
 	backoff := minBackoff
 
 	for ctx.Err() == nil {
-		if token == "" {
-			t, err := recoverToken(ctx, client, cfg)
+		if r.token == "" {
+			t, err := recoverToken(ctx, r.client, r.cfg)
 			if err != nil {
 				slog.Error("agent token recovery failed", "error", err)
 				backoff = sleepBackoff(ctx, backoff)
 				continue
 			}
-			token = t
+			r.token = t
 			backoff = minBackoff
 		}
 
-		result, err := sendHeartbeat(ctx, client, cfg.APIBase, token, appliedPolicyHash, collectEvents(cfg.EventsSource))
+		result, err := sendHeartbeat(ctx, r.client, r.cfg.APIBase, r.token, r.appliedPolicyHash, collectEvents(r.cfg.EventsSource))
 		if err != nil {
 			if errors.Is(err, errUnauthorized) {
 				slog.Warn("agent heartbeat unauthorized, recovering credential")
-				token = ""
+				r.token = ""
 				backoff = sleepBackoff(ctx, backoff)
 				continue
 			}
@@ -153,34 +171,34 @@ func Run(ctx context.Context, cfg Config) {
 		}
 		backoff = minBackoff
 		if result.rotatedToken != "" {
-			token = result.rotatedToken
+			r.token = result.rotatedToken
 		}
 
-		if cfg.ApplyClipboard != nil {
+		if r.cfg.ApplyClipboard != nil {
 			// Never report a hash for a policy that failed to apply - a false
 			// "Synchronise" is worse than none, so appliedPolicyHash is only
 			// advanced on success, and left untouched (not reset) on failure
 			// since the previously-applied policy is still in effect.
-			if err := cfg.ApplyClipboard(result.clipboardEnabled, result.kasmConfig.PosixUID, result.kasmConfig.PosixGID); err != nil {
+			if err := r.cfg.ApplyClipboard(result.clipboardEnabled, result.kasmConfig.PosixUID, result.kasmConfig.PosixGID); err != nil {
 				slog.Error("failed to apply clipboard policy", "error", err)
 			} else if result.policyHash != "" {
-				appliedPolicyHash = result.policyHash
+				r.appliedPolicyHash = result.policyHash
 			}
 		}
 
-		if cfg.ApplyKasmConfig != nil {
-			if err := cfg.ApplyKasmConfig(result.kasmConfig); err != nil {
+		if r.cfg.ApplyKasmConfig != nil {
+			if err := r.cfg.ApplyKasmConfig(result.kasmConfig); err != nil {
 				slog.Error("failed to apply KasmVNC config", "error", err)
-			} else if cfg.ApplyClipboard == nil && result.policyHash != "" {
+			} else if r.cfg.ApplyClipboard == nil && result.policyHash != "" {
 				// Selkies stack: the policy rides ApplyKasmConfig (ApplyClipboard
 				// is nil), so a successful apply is what proves the policy is
 				// live. The KasmVNC path keeps its ApplyClipboard-based ack
 				// unchanged.
-				appliedPolicyHash = result.policyHash
+				r.appliedPolicyHash = result.policyHash
 			}
 		}
 
-		if cfg.ApplyGitAccess != nil {
+		if r.cfg.ApplyGitAccess != nil {
 			// Review fix: an active=true grant with a missing/malformed
 			// expiresAt (zero time) would be written to disk and then
 			// immediately treated as expired by gitcred.Load - a credential
@@ -193,7 +211,7 @@ func Run(ctx context.Context, cfg Config) {
 			}
 			// The token itself must never reach a log line - only whether
 			// application succeeded and whether a grant is active.
-			if err := cfg.ApplyGitAccess(result.gitAccess); err != nil {
+			if err := r.cfg.ApplyGitAccess(result.gitAccess); err != nil {
 				slog.Error("failed to apply git credential", "error", err, "active", result.gitAccess.Active)
 			}
 		}
@@ -204,6 +222,50 @@ func Run(ctx context.Context, cfg Config) {
 		case <-time.After(interval):
 		}
 	}
+}
+
+// FinalFlush sends ONE last heartbeat carrying the accumulated events (the
+// recording.stop emitted at shutdown in particular) and the last successfully
+// applied policy hash. It never applies anything: the VM is going away.
+//
+// The call is bounded by ctx: a backend that is unreachable must not keep the
+// agent alive past its shutdown budget.
+func (r *Runner) FinalFlush(ctx context.Context) error {
+	if r.token == "" {
+		t, err := recoverToken(ctx, r.client, r.cfg)
+		if err != nil {
+			return fmt.Errorf("heartbeat final flush: token recovery failed: %w", err)
+		}
+		r.token = t
+	}
+	result, err := sendHeartbeat(ctx, r.client, r.cfg.APIBase, r.token, r.appliedPolicyHash, collectEvents(r.cfg.EventsSource))
+	if err != nil {
+		return fmt.Errorf("heartbeat final flush failed: %w", err)
+	}
+	if result.rotatedToken != "" {
+		r.token = result.rotatedToken
+	}
+	return nil
+}
+
+// Token returns the agent credential currently held, for legs that must
+// authenticate with the same per-VM credential (recording upload).
+func (r *Runner) Token() string { return r.token }
+
+// Config returns the heartbeat configuration the Runner drives. The agent
+// re-reads it to wrap ApplyKasmConfig (recording leg) without losing the
+// Runner's token state.
+func (r *Runner) Config() Config { return r.cfg }
+
+// RecoverCredential re-mints the agent token from the raw per-VM secret, for
+// legs that got a 401 (the recording uploader reuses this exact path).
+func (r *Runner) RecoverCredential(ctx context.Context) error {
+	t, err := recoverToken(ctx, r.client, r.cfg)
+	if err != nil {
+		return err
+	}
+	r.token = t
+	return nil
 }
 
 func sleepBackoff(ctx context.Context, backoff time.Duration) time.Duration {
@@ -283,6 +345,7 @@ type heartbeatResponse struct {
 			MicrophoneEnabled bool `json:"microphoneEnabled"`
 			WebcamEnabled     bool `json:"webcamEnabled"`
 			AudioEnabled      bool `json:"audioEnabled"`
+			RecordingEnabled  bool `json:"recordingEnabled"`
 		} `json:"sessionOptions"`
 		GitAccess struct {
 			Active    bool   `json:"active"`
@@ -409,6 +472,7 @@ func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, app
 			MicrophoneEnabled:  hr.Data.SessionOptions.MicrophoneEnabled,
 			WebcamEnabled:      hr.Data.SessionOptions.WebcamEnabled,
 			AudioEnabled:       hr.Data.SessionOptions.AudioEnabled,
+			RecordingEnabled:   hr.Data.SessionOptions.RecordingEnabled,
 		},
 		policyHash: hr.Data.PolicyHash,
 		gitAccess:  gitAccess,

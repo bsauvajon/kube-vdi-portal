@@ -35,6 +35,15 @@ func (b *Buffer) Drain() []InVmEvent {
 	return out
 }
 
+// Peek returns a copy of the queued events WITHOUT draining them. The agent's
+// final flush needs to observe a recording.stop event while leaving it queued
+// for the last heartbeat (which must carry it to the backend).
+func (b *Buffer) Peek() []InVmEvent {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]InVmEvent(nil), b.events...)
+}
+
 // Dropped reports how many events were lost to the capacity bound.
 func (b *Buffer) Dropped() int64 {
 	b.mu.Lock()
