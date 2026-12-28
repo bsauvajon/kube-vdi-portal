@@ -26,6 +26,10 @@ const GlobalProfileName = "global"
 // (Story 7.5, AC2).
 type EffectivePolicy struct {
 	ClipboardEnabled        bool
+	PrintingEnabled         bool
+	MicrophoneEnabled       bool
+	WebcamEnabled           bool
+	AudioEnabled            bool
 	AutoApproveMaxSizeBytes int64
 	SensitiveFilePatterns   []string
 }
@@ -34,6 +38,10 @@ type EffectivePolicy struct {
 // when neither the image profile nor the global profile set a field.
 var builtInDefaultPolicy = EffectivePolicy{
 	ClipboardEnabled:        true,
+	PrintingEnabled:         false,
+	MicrophoneEnabled:       false,
+	WebcamEnabled:           false,
+	AudioEnabled:            false,
 	AutoApproveMaxSizeBytes: DefaultAutoApproveMaxSizeBytes,
 	SensitiveFilePatterns:   nil,
 }
@@ -44,6 +52,10 @@ var builtInDefaultPolicy = EffectivePolicy{
 // can tell whether to fall through to the next link in the chain.
 type policyOverride struct {
 	ClipboardEnabled        *bool
+	PrintingEnabled         *bool
+	MicrophoneEnabled       *bool
+	WebcamEnabled           *bool
+	AudioEnabled            *bool
 	AutoApproveMaxSizeBytes *int64
 	SensitiveFilePatterns   []string
 	HasPatterns             bool
@@ -67,6 +79,18 @@ func getProfileOverride(ctx context.Context, profileName string) (policyOverride
 		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "clipboardEnabled"); found {
 			ov.ClipboardEnabled = &enabled
 		}
+		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "printingEnabled"); found {
+			ov.PrintingEnabled = &enabled
+		}
+		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "microphoneEnabled"); found {
+			ov.MicrophoneEnabled = &enabled
+		}
+		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "webcamEnabled"); found {
+			ov.WebcamEnabled = &enabled
+		}
+		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "audioEnabled"); found {
+			ov.AudioEnabled = &enabled
+		}
 		if maxSize, found, _ := unstructured.NestedInt64(profile.Object, "spec", "autoApproveMaxSizeBytes"); found {
 			ov.AutoApproveMaxSizeBytes = &maxSize
 		}
@@ -87,6 +111,18 @@ func getProfileOverride(ctx context.Context, profileName string) (policyOverride
 	var ov policyOverride
 	if enabled, ok := profile["clipboardEnabled"].(bool); ok {
 		ov.ClipboardEnabled = &enabled
+	}
+	if enabled, ok := profile["printingEnabled"].(bool); ok {
+		ov.PrintingEnabled = &enabled
+	}
+	if enabled, ok := profile["microphoneEnabled"].(bool); ok {
+		ov.MicrophoneEnabled = &enabled
+	}
+	if enabled, ok := profile["webcamEnabled"].(bool); ok {
+		ov.WebcamEnabled = &enabled
+	}
+	if enabled, ok := profile["audioEnabled"].(bool); ok {
+		ov.AudioEnabled = &enabled
 	}
 	if val, found := profile["autoApproveMaxSizeBytes"]; found {
 		switch v := val.(type) {
@@ -126,6 +162,18 @@ func getProfileOverride(ctx context.Context, profileName string) (policyOverride
 func applyOverride(base EffectivePolicy, ov policyOverride) EffectivePolicy {
 	if ov.ClipboardEnabled != nil {
 		base.ClipboardEnabled = *ov.ClipboardEnabled
+	}
+	if ov.PrintingEnabled != nil {
+		base.PrintingEnabled = *ov.PrintingEnabled
+	}
+	if ov.MicrophoneEnabled != nil {
+		base.MicrophoneEnabled = *ov.MicrophoneEnabled
+	}
+	if ov.WebcamEnabled != nil {
+		base.WebcamEnabled = *ov.WebcamEnabled
+	}
+	if ov.AudioEnabled != nil {
+		base.AudioEnabled = *ov.AudioEnabled
 	}
 	if ov.AutoApproveMaxSizeBytes != nil {
 		base.AutoApproveMaxSizeBytes = *ov.AutoApproveMaxSizeBytes
@@ -173,17 +221,23 @@ func hashPolicy(p EffectivePolicy) string {
 	sort.Strings(patterns)
 
 	h := sha256.New()
-	fmt.Fprintf(h, "clipboardEnabled=%v;autoApproveMaxSizeBytes=%d;sensitiveFilePatterns=%s",
-		p.ClipboardEnabled, p.AutoApproveMaxSizeBytes, strings.Join(patterns, ","))
+	fmt.Fprintf(h, "clipboardEnabled=%v;printingEnabled=%v;microphoneEnabled=%v;webcamEnabled=%v;audioEnabled=%v;autoApproveMaxSizeBytes=%d;sensitiveFilePatterns=%s",
+		p.ClipboardEnabled, p.PrintingEnabled, p.MicrophoneEnabled, p.WebcamEnabled, p.AudioEnabled,
+		p.AutoApproveMaxSizeBytes, strings.Join(patterns, ","))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 // buildGlobalProfileSpec assembles the VdiProfile.spec payload for the
 // reserved global profile from operator-console input (Story 7.5, Task 6).
-// A nil clipboardEnabled or a non-positive/empty field is omitted entirely
-// rather than written as an explicit zero value, preserving the *bool /
-// "unset" semantics the resolution chain depends on.
-func buildGlobalProfileSpec(clipboardEnabled *bool, autoApproveMaxSizeBytes int64, sensitiveFilePatterns []string) map[string]interface{} {
+// A nil boolean session option (clipboardEnabled or the four Selkies options)
+// or a non-positive/empty field is omitted entirely rather than written as an
+// explicit zero value, preserving the *bool / "unset" semantics the
+// resolution chain depends on.
+func buildGlobalProfileSpec(
+	clipboardEnabled, printingEnabled, microphoneEnabled, webcamEnabled, audioEnabled *bool,
+	autoApproveMaxSizeBytes int64,
+	sensitiveFilePatterns []string,
+) map[string]interface{} {
 	// image/displayName/description/defaultResources are required by the
 	// VdiProfile CRD schema (deploy/crds/vdiprofiles.yaml) even though the
 	// global profile is never used to boot a VM - documented sentinel
@@ -197,9 +251,16 @@ func buildGlobalProfileSpec(clipboardEnabled *bool, autoApproveMaxSizeBytes int6
 			"ram": "0",
 		},
 	}
-	if clipboardEnabled != nil {
-		spec["clipboardEnabled"] = *clipboardEnabled
+	writeBool := func(key string, value *bool) {
+		if value != nil {
+			spec[key] = *value
+		}
 	}
+	writeBool("clipboardEnabled", clipboardEnabled)
+	writeBool("printingEnabled", printingEnabled)
+	writeBool("microphoneEnabled", microphoneEnabled)
+	writeBool("webcamEnabled", webcamEnabled)
+	writeBool("audioEnabled", audioEnabled)
 	if autoApproveMaxSizeBytes >= 0 {
 		spec["autoApproveMaxSizeBytes"] = autoApproveMaxSizeBytes
 	}

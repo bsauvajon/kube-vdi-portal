@@ -126,7 +126,7 @@ type KasmConfig struct {
 // isBatchJob reports whether namespace/name identifies a VdiBatchJob rather
 // than a VdiSession. Headless batch VMIs run the same kube-vdi-agent binary
 // and heartbeat leg as desktop sessions (AD-2), but have no VdiSession to
-// poll: without this check, resolveClipboardPolicy/resolveKasmConfig's
+// poll: without this check, resolveSessionPolicy/resolveKasmConfig's
 // session Get 404s on every one of the agent's 30s polls for the job's
 // entire runtime.
 func isBatchJob(ctx context.Context, namespace, name string) bool {
@@ -141,7 +141,7 @@ func isBatchJob(ctx context.Context, namespace, name string) bool {
 }
 
 // resolveKasmConfig resolves the desired KasmVNC config (Story 9.3, AC3) for
-// the session, mirroring resolveClipboardPolicy's dual-mode shape. UID/GID
+// the session, mirroring resolveSessionPolicy's dual-mode shape. UID/GID
 // default to 1000 when unset, matching session_controller.go's own default
 // (ReconcileSession, spec.posixUid/posixGid).
 func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig, error) {
@@ -270,18 +270,19 @@ type agentError struct{ msg string }
 
 func (e *agentError) Error() string { return e.msg }
 
-// resolveClipboardPolicy resolves the operator-configured (GPO) clipboard
-// policy (Story 2.6 AC1; Story 7.5 AC2's image -> global -> default chain)
-// for the session's profile, alongside the policy's stable content hash
-// (Story 7.5 AC3 - the value HandleAgentHeartbeat pushes to the agent).
-func resolveClipboardPolicy(ctx context.Context, namespace, name string) (bool, string, error) {
+// resolveSessionPolicy resolves the operator-configured (GPO) policy for the
+// session's profile (Story 2.6 AC1; Story 7.5 AC2's image -> global -> default
+// chain), alongside the policy's stable content hash (Story 7.5 AC3 - the
+// value HandleAgentHeartbeat pushes to the agent). A single resolution feeds
+// every session option and the policy hash.
+func resolveSessionPolicy(ctx context.Context, namespace, name string) (EffectivePolicy, string, error) {
 	var profileName string
 
 	if DynamicClient != nil {
 		session, err := DynamicClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if !apierrors.IsNotFound(err) || !isBatchJob(ctx, namespace, name) {
-				return false, "", err
+				return EffectivePolicy{}, "", err
 			}
 			// Headless batch VMIs have no VdiSession and thus no
 			// profile-specific override to look up - ResolveEffectivePolicy
@@ -296,7 +297,7 @@ func resolveClipboardPolicy(ctx context.Context, namespace, name string) (bool, 
 		store.mu.RUnlock()
 		if !ok {
 			if !isBatchJob(ctx, namespace, name) {
-				return false, "", errAgentSecretNotFound
+				return EffectivePolicy{}, "", errAgentSecretNotFound
 			}
 		} else {
 			profileName, _ = sess["profileName"].(string)
@@ -305,9 +306,9 @@ func resolveClipboardPolicy(ctx context.Context, namespace, name string) (bool, 
 
 	policy, hash, err := ResolveEffectivePolicy(ctx, profileName)
 	if err != nil {
-		return false, "", err
+		return EffectivePolicy{}, "", err
 	}
-	return policy.ClipboardEnabled, hash, nil
+	return policy, hash, nil
 }
 
 // appliedPolicyHashPattern matches hashPolicy's SHA-256 hex digest shape.
@@ -412,16 +413,17 @@ func HandleAgentHeartbeat(c *gin.Context) {
 
 	recordFirstAgentHeartbeat(ctx, namespace, name)
 
-	clipboardEnabled, policyHash, err := resolveClipboardPolicy(ctx, namespace, name)
+	policy, policyHash, err := resolveSessionPolicy(ctx, namespace, name)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": gin.H{
 				"code":    "INTERNAL_ERROR",
-				"message": "Failed to resolve clipboard policy: " + err.Error(),
+				"message": "Failed to resolve session policy: " + err.Error(),
 			},
 		})
 		return
 	}
+	clipboardEnabled := policy.ClipboardEnabled
 
 	// The agent reports the hash of the policy it last successfully applied
 	// in an optional request body (Story 7.5 AC3), plus best-effort in-VM
@@ -527,7 +529,13 @@ func HandleAgentHeartbeat(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
-			"clipboardEnabled":   clipboardEnabled,
+			"clipboardEnabled": clipboardEnabled,
+			"sessionOptions": gin.H{
+				"printingEnabled":   policy.PrintingEnabled,
+				"microphoneEnabled": policy.MicrophoneEnabled,
+				"webcamEnabled":     policy.WebcamEnabled,
+				"audioEnabled":      policy.AudioEnabled,
+			},
 			"posixUid":           kasmConfig.PosixUID,
 			"posixGid":           kasmConfig.PosixGID,
 			"vncPassword":        kasmConfig.VncPassword,
