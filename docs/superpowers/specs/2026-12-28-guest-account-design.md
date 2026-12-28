@@ -1,0 +1,267 @@
+# Spec — Compte utilisateur invité nommé (chantier 1)
+
+> Statut : validé par Brice le 28/12/2026 (brainstorming), prêt pour plan
+> d'implémentation. Périmètre : pile **Selkies** uniquement ; le chemin KasmVNC
+> reste fonctionnel jusqu'au chantier final de retrait.
+
+## 1. Contexte et objectif
+
+Aujourd'hui, toutes les VM de session ouvrent un compte générique
+`kasm-user` (uid/gid 1000 dans l'image), remappé à chaud par l'agent
+(`usermod`/`groupmod` via `posixuser.RemapUser`) vers `spec.posixUid/Gid` —
+lui-même issu des claims Keycloak `uid_number`/`gid_number`. Le nom `kasm-user`
+est codé en dur dans les unités systemd, les détecteurs d'activité, les chemins
+`/home/kasm-user/.Xauthority` et `/run/kasm-desktop`. Le compte ne correspond
+donc jamais à l'utilisateur réel, et le remap au boot est une source de course
+(`usermod: user kasm-user is currently used by process`). Côté batch, le VMI
+headless exécute `runuser -u #<uid>` sans qu'aucun compte correspondant n'existe
+dans l'image.
+
+**Objectif** : dans une VM de session (desktop ou batch), le compte utilisateur
+porte le nom de login réel de l'utilisateur (`spec.username`), avec son uid/gid
+unique issus de l'IdP, pour toute la vie de la VM.
+
+**Non-objectifs / hors périmètre** :
+- compte technique `vdi-selkies` (uid/gid 1500, Xvfb/Selkies, enregistrements) :
+  inchangé ;
+- retrait de KasmVNC, de `VDI_DESKTOP_STACK`, de `kasmconfig`, `posixuser`,
+  `clipboard` : chantier final ultérieur ;
+- gestion de la configuration des sessions (GPO + préférences utilisateur NFS) :
+  chantier 2 ;
+- gestion des enregistrements : chantier 3 ;
+- unicité de `username` entre utilisateurs IdP : précondition déjà portée par
+  le home NFS `/users/<username>` et par l'IdP (username unique Keycloak).
+
+## 2. Décisions de conception
+
+1. **Source unique d'identité** : `spec.username` + `spec.posixUid`/`posixGid`
+   de la `VdiSession` (et de la `VdiBatchJob`). Le cloud-init et l'agent
+   dérivent la même identité de ces champs ; aucun nouveau champ heartbeat.
+2. **Compte créé par cloud-init au boot** : nom `<username>`, uid/gid du spec,
+   home `/home/<username>` (recouvert par le montage NFS), shell `/bin/bash`,
+   groupe primaire `<username>` de gid `<gid>`, mot de passe verrouillé, aucun
+   privilège sudo.
+3. **Image sans `kasm-user`** : `packer/scripts/provision.sh` ne crée plus
+   `kasm-user` ; le chemin KasmVNC (`kasmconfig`) crée le compte à la volée s'il
+   manque avant son remap, ce qui préserve le rollback sans collision d'uid
+   (notamment le fallback 1000) et sans suppression de compte au boot.
+4. **Batch aligné sur desktop** : le VMI headless crée le même compte
+   `<username>` avec les mêmes uid/gid ; son unité passe de
+   `runuser -u #<uid>` à `runuser -u <username>`.
+5. **Identité immuable au boot** : plus aucun `usermod`/`groupmod`/`pkill` à
+   chaud en pile Selkies. L'agent **vérifie** (`getent passwd`) que le compte
+   correspond exactement à l'uid/gid/home attendus et échoue explicitement
+   sinon (aucune écriture de configuration). Changer d'identité = recréer la VM
+   (nouveau cloud-init).
+6. **Séparation des secrets** : les secrets agent (`AGENT_SECRET`,
+   `VDI_VNC_TOKEN`, …) vivent dans `/etc/vdi/agent.env` (`0600 root:root`,
+   `EnvironmentFile` de l'unité agent) ; l'utilisateur ne lit que ses propres
+   variables et secrets dans `/etc/vdi-env` (`0600 <username>:<gid>`).
+7. **Validation fail-closed des noms/uid réservés** côté API (session et batch)
+   et re-vérifiée côté contrôleur avant création du VMI.
+
+## 3. Design détaillé
+
+### 3.1 Identité et validation
+
+- `VdiSessionSpec` (Go, `pkg/apis/vdi/v1alpha1/types.go`) gagne
+  `Username string \`json:"username,omitempty"\`` — le champ existe déjà dans
+  `deploy/crds/vdisessions.yaml` et dans `VdiBatchJobSpec`. `make generate-types`
+  régénère `portal-frontend/src/types/shared.ts` et
+  `portal-operator/src/types/shared.ts`.
+- Résolution du username (comportement existant conservé) : `spec.username`,
+  sinon `security.SanitizeUsername(spec.user)`, sinon `"user"` — puis validation
+  ci-dessous. La règle `^[a-z][a-z0-9_-]{0,31}$` (déjà appliquée par
+  `SanitizeUsername`) est la seule acceptée pour un compte POSIX.
+- **Noms réservés refusés** : `root`, `daemon`, `bin`, `sys`, `sync`, `games`,
+  `man`, `lp`, `mail`, `news`, `uucp`, `proxy`, `www-data`, `backup`, `list`,
+  `irc`, `_apt`, `nobody`, `messagebus`, `sshd`, `systemd-network`,
+  `systemd-timesync`, `systemd-resolve`, `systemd-coredump`, `tss`, `uuidd`,
+  `tcpdump`, `pollinate`, `ntp`, `debian`, `kasm-user`, `vdi-selkies`, ainsi
+  que tout nom commençant par `_` ou `systemd-`.
+- **uid/gid réservés refusés** : hors plage `1000..59999`, ou égal à `1500`
+  (`vdi-selkies`) ou `1600` (`debian`). Le fallback 1000 reste accepté (mode
+  local sans claims Keycloak) : l'image ne contient plus de compte à uid 1000.
+- Emplacements de validation :
+  - création de session (`internal/api`, handler des `VdiSession`) et création
+    de job batch : réponse `400` avec message explicite ;
+  - contrôleur (`ReconcileSession`, réconciliation batch) : re-vérification en
+    défense en profondeur ; en cas de violation, le VMI n'est pas créé et la
+    session passe en `Error` avec `warningMessage` explicite.
+
+### 3.2 Cloud-init desktop
+
+- `CloudInitConfig` (Go) gagne les sections `groups` et `users` nécessaires :
+  un groupe `<username>` de gid `<gid>`, un utilisateur `<username>` avec
+  `uid`, `gid` (groupe `<username>`), `homedir: /home/<username>`,
+  `shell: /bin/bash`, `lock_passwd: true`, `no_create_home: true`, sans
+  `sudo`. La création du home local est désactivée : le home NFS est déjà
+  créé et chowné `uid:gid`
+  par `EnsureUserHomeDir` côté backend, cloud-init ne doit ni le recréer ni
+  copier de squelette dedans.
+- `write_files` :
+  - `/etc/vdi/agent.env` (`0600 root:root`) : `AGENT_SECRET`, `VDI_VNC_TOKEN`,
+    `VDI_SESSION_NAMESPACE`, `VDI_SESSION_NAME`, `VDI_API_BASE`,
+    `VDI_USER_ID`, `VDI_USERNAME`, `VDI_DESKTOP_STACK`, `HOME_MOUNT_PATH`.
+  - `/etc/vdi-env` (`0600 <username>:<gid>`) : `HOME_MOUNT_PATH`,
+    `VDI_USERNAME`, et uniquement les variables d'environnement de type secret
+    utilisateur (`vdi.corp.internal/secret-key-type: env`).
+  - fichiers secrets (`/run/secrets/<nom>`) : `0400 <username>:<gid>`.
+- L'unité `kube-vdi-agent.service` lit `EnvironmentFile=/etc/vdi/agent.env`
+  au lieu de `/etc/vdi-env`.
+- `runcmd` ne fait plus `chown kasm-user` ; /etc/vdi-env et /run/secrets sont
+  déjà portés par `write_files` avec le bon owner.
+- Plus aucune référence à `kasm-user` dans le cloud-init desktop en pile
+  Selkies.
+
+### 3.3 Cloud-init batch
+
+- Même création de compte `<username>` (groupe + utilisateur, uid/gid du spec,
+  home `/home/<username>`, shell `/bin/bash`, `lock_passwd: true`).
+- Même séparation des fichiers : `/etc/vdi/agent.env` (`0600 root:root`, avec
+  `VDI_BATCH_MODE=true`, `VDI_BATCH_LOG_PATH`, …) et `/etc/vdi-env`
+  (`0600 <username>:<gid>`, variables utilisateur uniquement).
+- `kube-vdi-batch.service` : `EnvironmentFile=-/etc/vdi/agent.env` et
+  `ExecStart=/usr/sbin/runuser -u <username> -- /opt/vdi/batch-entrypoint.sh`
+  (le `runuser -u <username>` n'hérite pas des variables de l'unité : le job
+  s'exécute sans `AGENT_SECRET`).
+- `batchEnvLines` et le contrôleur batch transmettent `spec.Username` (déjà
+  présent dans la CRD) et appliquent la même validation noms/uid réservés.
+
+### 3.4 Image de base et compatibilité KasmVNC
+
+- `packer/scripts/provision.sh` : suppression de
+  `useradd -m -s /bin/bash -u 1000 kasm-user` et du
+  `usermod -aG ssl-cert kasm-user`. `vdi-selkies` (1500) et le groupe
+  `ssl-cert` pour lui restent inchangés.
+- `internal/agent/kasmconfig` (pile KasmVNC uniquement) : avant le remap,
+  ensure-account idempotent — si `getent passwd kasm-user` échoue, créer le
+  groupe et le compte `kasm-user` (uid/gid 1000, home `/home/kasm-user`,
+  shell `/bin/bash`, `ssl-cert`) puis poursuivre le remap existant. Le
+  comportement KasmVNC est inchangé par ailleurs.
+
+### 3.5 Agent et unités systemd (pile Selkies)
+
+- `selkiesconfig.Config` gagne `Username string` ; `cmd/kube-vdi-agent` le
+  remplit depuis `VDI_USERNAME` (déjà lu pour `homeDir`). En pile Selkies,
+  `VDI_USERNAME` est obligatoire et aucun fallback `kasm-user` n'est appliqué
+  (une session legacy sans compte `<username>` échoue explicitement, voir
+  §3.8). Le fallback `kasm-user` reste réservé au chemin KasmVNC et aux
+  détecteurs d'activité hors Selkies.
+- `selkiesconfig.Apply` :
+  - supprime l'appel à `posixuser.RemapUser` ;
+  - vérifie via `getent passwd <username>` (seam testable) que uid ==
+    `cfg.PosixUID`, gid == `cfg.PosixGID`, home == `cfg.HomeDir` ; en cas
+    d'absence ou d'écart, retourne une erreur explicite **sans** écrire
+    `selkies.env`, les unités ni le marqueur de hash ;
+  - `desiredHash` inclut `Username` (avec uid/gid/home/résolution/master/clipboard).
+- `vdi-desktop.service` : `User=<username>` (groupe primaire = groupe
+  `<username>`), description `VDI Xfce desktop (<username>)`,
+  `RuntimeDirectory=vdi-desktop`, `Environment=XDG_RUNTIME_DIR=/run/vdi-desktop`.
+  `vdi-xserver.service` et `selkies.service` restent `User=vdi-selkies`.
+- `activity/detectors.go` : `.Xauthority` par défaut =
+  `/home/<username>/.Xauthority` et `sudo -u <username>` pour `tmux`/`screen`,
+  avec `Username` injecté depuis `VDI_USERNAME` dans `activity.Config`
+  (fallback `kasm-user` pour la pile KasmVNC / sessions legacy).
+- `gitcred` et `selkiesconfig` continuent de chowner avec `PosixUID`/`PosixGID` ;
+  `/run/vdi` reste possédé par `uid:gid`.
+
+### 3.6 Séparation des secrets (détail des variables)
+
+| Fichier | Owner / mode | Contenu |
+|---|---|---|
+| `/etc/vdi/agent.env` | `root:root` `0600` | `AGENT_SECRET`, `VDI_VNC_TOKEN`, `VDI_SESSION_NAMESPACE`, `VDI_SESSION_NAME`, `VDI_API_BASE`, `VDI_USER_ID`, `VDI_USERNAME`, `VDI_DESKTOP_STACK`, `HOME_MOUNT_PATH`, et en batch `VDI_BATCH_MODE`, `VDI_BATCH_LOG_PATH` |
+| `/etc/vdi-env` | `<username>:<gid>` `0600` | `HOME_MOUNT_PATH`, `VDI_USERNAME`, variables d'env des secrets utilisateur (`secret-key-type: env`) |
+| `/etc/vdi/selkies.env` | `root:root` `0600` | inchangé (master token Selkies, webhook d'audit) |
+| `/run/secrets/<nom>` | `<username>:<gid>` `0400` | secrets fichiers utilisateur (inchangé, owner dynamique) |
+
+Les deux unités `kube-vdi-agent.service` (desktop et batch) lisent
+`EnvironmentFile=/etc/vdi/agent.env`. Le fichier `/etc/vdi/` est créé par
+cloud-init (`0755 root:root`).
+
+### 3.7 Types et frontend
+
+- Ajout de `Username` à `VdiSessionSpec` (Go) ; `make generate-types` met à
+  jour `shared.ts` dans `portal-frontend` et `portal-operator`.
+- Aucun changement fonctionnel UI dans ce chantier (le champ reste optionnel
+  côté affichage).
+
+### 3.8 Migration et compatibilité
+
+- Les sessions existantes gardent leur cloud-init et leur binaire agent
+  figés : aucune migration en place. Une session recréée/redémarrée avec le
+  nouveau contrôleur reçoit le nouveau cloud-init et le nouveau compte.
+- Les homes NFS ne bougent pas : `/users/<username>` est déjà chowné
+  `uid:gid` par `EnsureUserHomeDir`.
+- Compatibilité de lecture : si une session Selkies ancienne (cloud-init
+  sans compte `<username>`, contient encore `kasm-user`) fait tourner le
+  nouveau binaire agent, `Apply` échoue en erreur explicite `identity mismatch`
+  (fail-safe : la dernière config connue reste appliquée, aucun `usermod`) ;
+  la correction passe par un restart/recréation de session.
+- Rollback KasmVNC : une session créée avec `VDI_DESKTOP_STACK=kasmvnc` garde
+  `kasm-user` (créé dynamiquement par `kasmconfig`, remap inchangé) et les
+  unités/config KasmVNC actuelles.
+
+## 4. Tests et recette
+
+### 4.1 Tests unitaires Go (obligatoires, sans cluster)
+
+- **Validation identité** : noms réservés et uid/gid réservés refusés
+  (session + batch, API + contrôleur) ; nom valide accepté ; fallback
+  `spec.username` vide.
+- **Cloud-init desktop** (`session_controller_test.go`) : le YAML contient le
+  groupe et l'utilisateur `<username>` avec l'uid/gid/home/shell attendus,
+  `write_files` `/etc/vdi/agent.env` `0600 root:root` et `/etc/vdi-env`
+  `0600 <username>:<gid>`, aucun `kasm-user`, `EnvironmentFile` du service
+  agent pointe sur `/etc/vdi/agent.env`, `/run/secrets` possédé par
+  `<username>`.
+- **Cloud-init batch** (`batch_cloudinit_test.go`) : même compte créé, unité
+  `runuser -u <username>`, `EnvironmentFile=-/etc/vdi/agent.env`.
+- **`selkiesconfig`** : `writeUnits` rend `User=<username>` dans
+  `vdi-desktop.service` et `User=vdi-selkies` dans les deux autres ; `Apply`
+  échoue sans écrire fichier/unité/hash si `getent` échoue ou diffère
+  (uid/gid/home) ; `desiredHash` change quand `Username` change ; chemin
+  nominal avec compte conforme écrit tout.
+- **`kasmconfig`** : ensure-account crée groupe + compte `kasm-user` si absents,
+  no-op si présents ; tests existants du remap inchangés.
+- **Activity** : détecteur utilisateur `<username>` (`XAUTHORITY`,
+  `sudo -u`) et fallback `kasm-user` hors Selkies.
+- **Agent** : `loadConfig` exige `VDI_USERNAME` en pile Selkies ; le binaire
+  propage `Username` à `selkiesconfig` et `activity`.
+- **`go test ./... -count=1`** PASS et `make generate-types` idempotent ;
+  si types touchés `npm run build` dans `portal-frontend` et `portal-operator`.
+
+### 4.2 Recette E2E locale (k3s + VM)
+
+1. Reconstruire l'image de base (`make build-base-image-k3s`) et vérifier
+   l'absence de compte `kasm-user` dans l'image (`id kasm-user` échoue),
+   `vdi-selkies` en 1500 toujours présent.
+2. Créer une session Selkies avec un utilisateur Keycloak à uid 1001
+   (ex. `thomas`) : dans la VM, `id` affiche `uid=1001(<username>)`, `whoami`
+   et le prompt affichent `<username>` ; `/home/<username>` est le home NFS
+   persistant (fichier créé puis recréation de session → présent) ; Xfce et
+   console Selkies fonctionnels ; `systemctl show vdi-desktop -p User` vaut
+   `<username>`.
+3. Cloisonnement : en `<username>`, `cat /etc/vdi/agent.env` et
+   `cat /proc/<pid agent>/environ` → Permission denied ; `cat /etc/vdi-env`
+   et `ls /run/secrets` → accessibles à l'utilisateur ; en root :
+   `stat -c '%a %U:%G' /etc/vdi/agent.env /etc/vdi-env`.
+4. Enregistrements : `ls /var/lib/vdi/recordings` en `vdi-selkies` (inchangé,
+   refusé à `<username>`).
+5. Batch : lancer un `VdiBatchJob` pour le même utilisateur, vérifier que la
+   commande s'exécute en `<username>` (écrire `id > /home/<username>/batch-id`
+   et lire le fichier NFS), et que le job n'a pas accès à `AGENT_SECRET`.
+6. Rollback : session créée avec `VDI_DESKTOP_STACK=kasmvnc` → compte
+   `kasm-user` créé par l'agent, console KasmVNC fonctionnelle, `go test ./...`
+   PASS.
+
+## 5. Risques et parades
+
+| Risque | Parade |
+|---|---|
+| Collision de nom avec un compte système de l'image | Liste de noms réservés refusée en API/contrôleur + `getent` côté agent (échec explicite, pas d'usermod) |
+| Collision d'uid avec `kasm-user` (1000) ou `vdi-selkies` (1500) | `kasm-user` retiré de l'image (créé à la volée par KasmVNC seulement) ; 1500/1600 refusés par validation |
+| Ordre cloud-init vs montage NFS | Pas de création de contenu local dans le home ; home NFS chowné par le backend ; vérifié en E2E (fichier persistant) |
+| Sessions legacy Selkies avec l'ancien cloud-init | Échec explicite `identity mismatch`, config précédente conservée ; restart/recréation pour converger |
+| Régression KasmVNC (rollback) | Chemin KasmVNC isolé, ensure-account testé, recette E2E §4.2.6 |
+| Fuite de `AGENT_SECRET` via `/etc/vdi-env` | Split `agent.env` (root only) / `vdi-env` (utilisateur), test de cloisonnement E2E |
