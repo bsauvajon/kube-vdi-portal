@@ -483,3 +483,56 @@ func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
 		t.Errorf("Activity.Username = %q, want thomas", cfg.Activity.Username)
 	}
 }
+
+// Chantier 1 review M2: the binary must hand the guest login to
+// selkiesconfig.Apply. Without this the Selkies leg would verify (and run the
+// desktop as) the wrong account. The apply seam is stubbed so nothing touches
+// /etc or a real getent; the heartbeat payload carries a master token because
+// ApplyKasmConfig short-circuits without one.
+func TestLoadConfig_PropagatesUsernameToSelkiesConfig(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+
+	orig := applySelkiesConfig
+	t.Cleanup(func() { applySelkiesConfig = orig })
+
+	var got selkiesconfig.Config
+	var calls int
+	applySelkiesConfig = func(c selkiesconfig.Config) error {
+		calls++
+		got = c
+		return nil
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Heartbeat.ApplyKasmConfig == nil {
+		t.Fatal("expected ApplyKasmConfig to be wired on the selkies stack")
+	}
+	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{
+		PosixUID: 1001, PosixGID: 1001, Resolution: "1920x1080",
+		SelkiesMasterToken: "master-token",
+	}); err != nil {
+		t.Fatalf("ApplyKasmConfig: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("expected exactly one selkiesconfig.Apply call, got %d", calls)
+	}
+	if got.Username != "thomas" {
+		t.Errorf("selkiesconfig.Config.Username = %q, want thomas", got.Username)
+	}
+	if got.HomeDir != "/home/thomas" {
+		t.Errorf("selkiesconfig.Config.HomeDir = %q, want /home/thomas", got.HomeDir)
+	}
+	if got.PosixUID != 1001 || got.PosixGID != 1001 {
+		t.Errorf("selkiesconfig.Config uid/gid = %d/%d, want 1001/1001", got.PosixUID, got.PosixGID)
+	}
+}

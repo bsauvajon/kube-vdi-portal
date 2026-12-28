@@ -20,6 +20,11 @@ func xauthPath(username string) string {
 	return "/home/" + username + "/.Xauthority"
 }
 
+// execCommandContext is the seam over exec.CommandContext so tests can
+// observe the argv (and the env detectVisualIdle sets on the returned Cmd)
+// without spawning sudo/tmux/screen/xprintidle (chantier 1 review M3).
+var execCommandContext = exec.CommandContext
+
 // detectVisualIdle shells out to xprintidle (milliseconds of X11 idle time)
 // against the desktop's DISPLAY. A missing binary or absent X server surfaces
 // as an error, which evaluate() treats as "visual signal not active". The
@@ -33,7 +38,7 @@ func detectVisualIdle(ctx context.Context, username string) (time.Duration, erro
 	if xauth == "" {
 		xauth = xauthPath(username)
 	}
-	cmd := exec.CommandContext(ctx, "xprintidle")
+	cmd := execCommandContext(ctx, "xprintidle")
 	cmd.Env = append(os.Environ(),
 		"DISPLAY="+display,
 		"XAUTHORITY="+xauth,
@@ -188,7 +193,7 @@ func detectTerminalActive(ctx context.Context, username string) (bool, error) {
 // tmuxHasForegroundJob lists every tmux pane's current command; any pane whose
 // foreground process is not a plain shell counts as active work.
 func tmuxHasForegroundJob(ctx context.Context, username string) bool {
-	out, err := exec.CommandContext(ctx, "sudo", "-u", username, "tmux", "list-panes", "-a", "-F", "#{pane_current_command}").Output()
+	out, err := execCommandContext(ctx, "sudo", "-u", username, "tmux", "list-panes", "-a", "-F", "#{pane_current_command}").Output()
 	if err != nil {
 		return false
 	}
@@ -228,7 +233,7 @@ func isShell(cmd string) bool {
 func screenHasSession(ctx context.Context, username string) bool {
 	// `screen -ls` exits non-zero (1) when sessions exist and 0 when none do,
 	// so rely on the parsed output, not the exit code.
-	out, _ := exec.CommandContext(ctx, "sudo", "-u", username, "screen", "-ls").Output()
+	out, _ := execCommandContext(ctx, "sudo", "-u", username, "screen", "-ls").Output()
 	return parseScreenList(string(out))
 }
 

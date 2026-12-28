@@ -1,6 +1,9 @@
 package activity
 
 import (
+	"context"
+	"os/exec"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -165,5 +168,44 @@ func TestParseScreenList(t *testing.T) {
 func TestXauthPath(t *testing.T) {
 	if got := xauthPath("alice"); got != "/home/alice/.Xauthority" {
 		t.Errorf("xauthPath(alice) = %q, want /home/alice/.Xauthority", got)
+	}
+}
+
+// Chantier 1 review M3: the terminal detectors must run tmux/screen as the
+// guest login, never as the retired kasm-user. The exec seam records the argv
+// and returns canned output so no sudo/tmux/screen is spawned.
+func TestDetectTerminalActive_RunsAsGuestLogin(t *testing.T) {
+	orig := execCommandContext
+	t.Cleanup(func() { execCommandContext = orig })
+
+	var argvs [][]string
+	execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		argvs = append(argvs, append([]string{name}, args...))
+		// `true` stands in for sudo/tmux/screen: exit 0, empty stdout, so
+		// both detectors report "no activity" and both argv are recorded.
+		return exec.CommandContext(ctx, "true")
+	}
+
+	if _, err := detectTerminalActive(context.Background(), "alice"); err != nil {
+		t.Fatalf("detectTerminalActive: %v", err)
+	}
+
+	if len(argvs) != 2 {
+		t.Fatalf("expected one tmux and one screen invocation, got %v", argvs)
+	}
+	wantTmux := []string{"sudo", "-u", "alice", "tmux", "list-panes", "-a", "-F", "#{pane_current_command}"}
+	if !reflect.DeepEqual(argvs[0], wantTmux) {
+		t.Errorf("tmux argv = %v, want %v", argvs[0], wantTmux)
+	}
+	wantScreen := []string{"sudo", "-u", "alice", "screen", "-ls"}
+	if !reflect.DeepEqual(argvs[1], wantScreen) {
+		t.Errorf("screen argv = %v, want %v", argvs[1], wantScreen)
+	}
+	for _, argv := range argvs {
+		for _, a := range argv {
+			if a == "kasm-user" {
+				t.Errorf("detector argv must not reference kasm-user: %v", argv)
+			}
+		}
 	}
 }

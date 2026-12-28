@@ -49,6 +49,11 @@ const defaultAPIBase = "http://portal-backend.kube-vdi.svc.cluster.local:8080"
 const defaultBatchLogPath = "/var/log/vdi-batch/output.log"
 const defaultKasmResolution = "1920x1080"
 
+// applySelkiesConfig is the seam over selkiesconfig.Apply, so a test can
+// observe the Config the binary actually hands to the Selkies leg (chantier 1
+// review M2) without touching /etc or a real getent.
+var applySelkiesConfig = selkiesconfig.Apply
+
 // Config is the agent's full runtime configuration: the heartbeat leg (always
 // on), the activity-tracking leg (desktop VMIs only, Story 6.1), plus the
 // optional log-listener leg (batch/headless VMIs only).
@@ -382,7 +387,7 @@ func loadConfig() (Config, error) {
 					return fmt.Errorf("selkies: waiting for master token from heartbeat")
 				}
 				appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
-				return selkiesconfig.Apply(selkiesconfig.Config{
+				return applySelkiesConfig(selkiesconfig.Config{
 					PosixUID:          kc.PosixUID,
 					PosixGID:          kc.PosixGID,
 					Username:          username,

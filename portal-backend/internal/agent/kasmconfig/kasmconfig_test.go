@@ -377,6 +377,36 @@ func TestEnsureAccount_SkipsGroupaddWhenGroupPresent(t *testing.T) {
 	}
 }
 
+// TestEnsureAccount_ContextualizesGidCollision covers review M4: a gid-1000
+// collision (another group already holding 1000) must surface an explicit,
+// actionable message instead of a bare command failure.
+func TestEnsureAccount_ContextualizesGidCollision(t *testing.T) {
+	_, _ = withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+	runCmd = func(name string, args ...string) error {
+		if name == "groupadd" {
+			return errors.New("groupadd: GID '1000' already exists")
+		}
+		return nil
+	}
+
+	err := ensureAccount()
+	if err == nil {
+		t.Fatal("expected ensureAccount to fail on a gid 1000 collision")
+	}
+	if !strings.Contains(err.Error(), "gid 1000") {
+		t.Errorf("error must name the colliding gid, got %q", err)
+	}
+	if !strings.Contains(err.Error(), "groupadd -g 1000 kasm-user") {
+		t.Errorf("error must name the failing command, got %q", err)
+	}
+	// The underlying failure must stay wrapped, not swallowed.
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("error must wrap the underlying groupadd failure, got %q", err)
+	}
+}
+
 // TestApply_CreatesAccountBeforeRemap: on a fresh image the account creation
 // runs before the remap (groupmod/usermod), so the remap always has a
 // kasm-user to operate on.

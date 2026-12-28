@@ -95,6 +95,15 @@ func Apply(cfg Config) error {
 
 	// Chantier 1: provision.sh no longer creates kasm-user, so the KasmVNC
 	// rollback path recreates the account idempotently before remapping it.
+	//
+	// Ordering (chantier 1 review M4, arbitrated): ensureAccount stays AFTER
+	// the hash short-circuit on purpose. An already-applied config must stay a
+	// true no-op - no account probing, no groupadd/useradd, no service
+	// restart - otherwise every heartbeat would risk interrupting a live VNC
+	// session. The accepted trade-off is that an account deleted out-of-band
+	// after a successful apply is NOT recreated until the config drifts again;
+	// in that case remapUser fails loudly on the next drift rather than
+	// silently re-adding an account.
 	if err := ensureAccount(); err != nil {
 		return fmt.Errorf("kasmconfig: ensure account: %w", err)
 	}
@@ -141,21 +150,30 @@ func remapUser(uid, gid int64, home string) error {
 // longer ships it (chantier 1 removed provision.sh's useradd -m kasm-user).
 // Idempotent: a present account is a no-op. Only the KasmVNC stack reaches
 // this path; the Selkies stack creates its <username> account via cloud-init's
-// users/groups modules instead.
+// users module instead.
+//
+// uid/gid 1000 are pinned because the KasmVNC units and the remap that
+// follows assume them. A gid-1000 collision (another group already holding
+// it) is not expected on an image built by provision.sh, so groupadd's raw
+// exit status is contextualized rather than handled: the operator needs to
+// know the image is off-contract, not just that a command failed.
 func ensureAccount() error {
 	if kasmUserExists() {
 		return nil
 	}
 	if !kasmGroupExists() {
 		if err := runCmd("groupadd", "-g", "1000", "kasm-user"); err != nil {
-			return err
+			return fmt.Errorf("groupadd -g 1000 kasm-user: %w (gid 1000 is probably already taken by another group - the base image must not ship any account or group at uid/gid 1000)", err)
 		}
 	}
 	if err := runCmd("useradd", "-m", "-s", "/bin/bash", "-u", "1000", "-g", "1000", "-d", "/home/kasm-user", "kasm-user"); err != nil {
-		return err
+		return fmt.Errorf("useradd -u 1000 -g 1000 kasm-user: %w (uid 1000 is probably already taken - the base image must not ship any account at uid/gid 1000)", err)
 	}
 	// ssl-cert membership mirrors provision.sh's removed usermod -aG.
-	return runCmd("usermod", "-aG", "ssl-cert", "kasm-user")
+	if err := runCmd("usermod", "-aG", "ssl-cert", "kasm-user"); err != nil {
+		return fmt.Errorf("usermod -aG ssl-cert kasm-user: %w (the base image must ship the ssl-cert group)", err)
+	}
+	return nil
 }
 
 // writeVncDir ports configure-kasmvnc.sh's file setup into Go. kasmvncserver
