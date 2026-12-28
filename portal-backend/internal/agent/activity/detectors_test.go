@@ -159,3 +159,11 @@ func TestParseScreenList(t *testing.T) {
 		})
 	}
 }
+
+// Chantier 1: the visual-idle detector's default XAUTHORITY points at the
+// guest login's own home, not the retired kasm-user.
+func TestXauthPath(t *testing.T) {
+	if got := xauthPath("alice"); got != "/home/alice/.Xauthority" {
+		t.Errorf("xauthPath(alice) = %q, want /home/alice/.Xauthority", got)
+	}
+}

@@ -209,6 +209,7 @@ func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
@@ -266,6 +267,7 @@ func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
@@ -419,5 +421,60 @@ func TestMain_GitCredentialDispatch_RoutingPredicate(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("args=%v: routes to git-credential helper = %v, want %v", tc.args, got, tc.want)
 		}
+	}
+}
+
+// Chantier 1: on the Selkies stack VDI_USERNAME is mandatory - the guest
+// account is named after it and there is no kasm-user fallback.
+func TestLoadConfig_SelkiesRequiresUsername(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error when VDI_USERNAME is missing on the Selkies stack")
+	}
+}
+
+// Chantier 1: on the KasmVNC stack (or legacy sessions) VDI_USERNAME is not
+// mandatory and falls back to kasm-user.
+func TestLoadConfig_KasmVNCUsernameFallsBackToKasmUser(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "kasm-user" {
+		t.Errorf("Activity.Username = %q, want kasm-user fallback", cfg.Activity.Username)
+	}
+}
+
+// Chantier 1: the agent propagates VDI_USERNAME to the activity leg.
+func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "thomas" {
+		t.Errorf("Activity.Username = %q, want thomas", cfg.Activity.Username)
 	}
 }

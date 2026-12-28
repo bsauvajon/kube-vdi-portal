@@ -66,6 +66,10 @@ type Config struct {
 	APIBase string
 	UserID  string
 	Name    string
+	// Username is the guest login the desktop/terminal legs run under
+	// (chantier 1). Empty falls back to "kasm-user" (KasmVNC stack / legacy
+	// sessions whose cloud-init predates VDI_USERNAME).
+	Username string
 
 	// VisualIdle reports X11 idle time; below visualIdleThreshold == active.
 	VisualIdle func(context.Context) (time.Duration, error)
@@ -94,9 +98,15 @@ func Run(ctx context.Context, cfg Config) {
 	if interval == 0 {
 		interval = Interval
 	}
+	username := cfg.Username
+	if username == "" {
+		username = "kasm-user"
+	}
 	visualIdle := cfg.VisualIdle
 	if visualIdle == nil {
-		visualIdle = detectVisualIdle
+		visualIdle = func(ctx context.Context) (time.Duration, error) {
+			return detectVisualIdle(ctx, username)
+		}
 	}
 	compute := cfg.Compute
 	if compute == nil {
@@ -104,7 +114,9 @@ func Run(ctx context.Context, cfg Config) {
 	}
 	terminalActive := cfg.TerminalActive
 	if terminalActive == nil {
-		terminalActive = detectTerminalActive
+		terminalActive = func(ctx context.Context) (bool, error) {
+			return detectTerminalActive(ctx, username)
+		}
 	}
 
 	backoff := minBackoff

@@ -14,17 +14,24 @@ import (
 // percentage. Short enough not to stall the 30s tick.
 const cpuSampleWindow = 200 * time.Millisecond
 
+// xauthPath is the guest login's X cookie location (chantier 1): under the
+// NFS-mounted home rather than the retired kasm-user local home.
+func xauthPath(username string) string {
+	return "/home/" + username + "/.Xauthority"
+}
+
 // detectVisualIdle shells out to xprintidle (milliseconds of X11 idle time)
 // against the desktop's DISPLAY. A missing binary or absent X server surfaces
-// as an error, which evaluate() treats as "visual signal not active".
-func detectVisualIdle(ctx context.Context) (time.Duration, error) {
+// as an error, which evaluate() treats as "visual signal not active". The
+// default XAUTHORITY points at the guest login's own home (chantier 1).
+func detectVisualIdle(ctx context.Context, username string) (time.Duration, error) {
 	display := os.Getenv("DISPLAY")
 	if display == "" {
 		display = ":1"
 	}
 	xauth := os.Getenv("XAUTHORITY")
 	if xauth == "" {
-		xauth = "/home/kasm-user/.Xauthority"
+		xauth = xauthPath(username)
 	}
 	cmd := exec.CommandContext(ctx, "xprintidle")
 	cmd.Env = append(os.Environ(),
@@ -166,12 +173,13 @@ func parseCPUStat(out string) (idle uint64, total uint64, err error) {
 
 // detectTerminalActive reports whether any tmux pane or screen session shows a
 // running foreground process. Missing tools (no tmux/screen) yield "not
-// active" with no error (AC2).
-func detectTerminalActive(ctx context.Context) (bool, error) {
-	if tmuxHasForegroundJob(ctx) {
+// active" with no error (AC2). The terminal tools are invoked as the guest
+// login (chantier 1) rather than the retired kasm-user.
+func detectTerminalActive(ctx context.Context, username string) (bool, error) {
+	if tmuxHasForegroundJob(ctx, username) {
 		return true, nil
 	}
-	if screenHasSession(ctx) {
+	if screenHasSession(ctx, username) {
 		return true, nil
 	}
 	return false, nil
@@ -179,8 +187,8 @@ func detectTerminalActive(ctx context.Context) (bool, error) {
 
 // tmuxHasForegroundJob lists every tmux pane's current command; any pane whose
 // foreground process is not a plain shell counts as active work.
-func tmuxHasForegroundJob(ctx context.Context) bool {
-	out, err := exec.CommandContext(ctx, "sudo", "-u", "kasm-user", "tmux", "list-panes", "-a", "-F", "#{pane_current_command}").Output()
+func tmuxHasForegroundJob(ctx context.Context, username string) bool {
+	out, err := exec.CommandContext(ctx, "sudo", "-u", username, "tmux", "list-panes", "-a", "-F", "#{pane_current_command}").Output()
 	if err != nil {
 		return false
 	}
@@ -217,10 +225,10 @@ func isShell(cmd string) bool {
 // gives no per-pane foreground command like tmux does, so its presence is
 // treated coarsely as terminal activity (see Completion Notes for the
 // granularity gap).
-func screenHasSession(ctx context.Context) bool {
+func screenHasSession(ctx context.Context, username string) bool {
 	// `screen -ls` exits non-zero (1) when sessions exist and 0 when none do,
 	// so rely on the parsed output, not the exit code.
-	out, _ := exec.CommandContext(ctx, "sudo", "-u", "kasm-user", "screen", "-ls").Output()
+	out, _ := exec.CommandContext(ctx, "sudo", "-u", username, "screen", "-ls").Output()
 	return parseScreenList(string(out))
 }
 

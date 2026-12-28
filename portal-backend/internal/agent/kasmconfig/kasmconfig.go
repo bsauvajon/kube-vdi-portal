@@ -61,6 +61,15 @@ var chown = posixuser.Chown
 // shared posixuser runner.
 var runCmd = posixuser.RunCmd
 
+// kasmUserExists/kasmGroupExists are package vars (test seams): the base image
+// no longer ships kasm-user (chantier 1 removed provision.sh's useradd), so the
+// KasmVNC rollback path creates the account on the fly before remapping it.
+// Overridable so tests never shell out to the real getent.
+var (
+	kasmUserExists  = func() bool { return exec.Command("getent", "passwd", "kasm-user").Run() == nil }
+	kasmGroupExists = func() bool { return exec.Command("getent", "group", "kasm-user").Run() == nil }
+)
+
 // Apply reconciles the guest's KasmVNC config to cfg (AC4), only writing
 // anything or restarting the service when cfg differs (by hash) from what
 // was last successfully applied (AC5) - an idempotent heartbeat must not
@@ -82,6 +91,12 @@ func Apply(cfg Config) error {
 	desired := desiredHash(cfg)
 	if current, err := os.ReadFile(appliedHashPath); err == nil && string(current) == desired {
 		return nil
+	}
+
+	// Chantier 1: provision.sh no longer creates kasm-user, so the KasmVNC
+	// rollback path recreates the account idempotently before remapping it.
+	if err := ensureAccount(); err != nil {
+		return fmt.Errorf("kasmconfig: ensure account: %w", err)
 	}
 
 	if err := remapUser(cfg.PosixUID, cfg.PosixGID, cfg.HomeDir); err != nil {
@@ -120,6 +135,27 @@ func desiredHash(cfg Config) string {
 // home, not the local default).
 func remapUser(uid, gid int64, home string) error {
 	return posixuser.RemapUser(runCmd, uid, gid, home)
+}
+
+// ensureAccount creates the kasm-user group + account when the base image no
+// longer ships it (chantier 1 removed provision.sh's useradd -m kasm-user).
+// Idempotent: a present account is a no-op. Only the KasmVNC stack reaches
+// this path; the Selkies stack creates its <username> account via cloud-init's
+// users/groups modules instead.
+func ensureAccount() error {
+	if kasmUserExists() {
+		return nil
+	}
+	if !kasmGroupExists() {
+		if err := runCmd("groupadd", "-g", "1000", "kasm-user"); err != nil {
+			return err
+		}
+	}
+	if err := runCmd("useradd", "-m", "-s", "/bin/bash", "-u", "1000", "-g", "1000", "-d", "/home/kasm-user", "kasm-user"); err != nil {
+		return err
+	}
+	// ssl-cert membership mirrors provision.sh's removed usermod -aG.
+	return runCmd("usermod", "-aG", "ssl-cert", "kasm-user")
 }
 
 // writeVncDir ports configure-kasmvnc.sh's file setup into Go. kasmvncserver

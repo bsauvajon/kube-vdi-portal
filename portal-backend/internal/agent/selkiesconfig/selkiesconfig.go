@@ -1,11 +1,14 @@
 // Package selkiesconfig applies the guest agent's Selkies desktop config
-// (AD-4): the kasm-user remap, the /etc/vdi/selkies.env environment file, and
-// the three systemd units (vdi-xserver.service, vdi-desktop.service,
-// selkies.service) are delivered over the existing heartbeat leg and applied
-// here, idempotently and only when the config hash drifts. The master token
-// is written only to selkies.env (0600 root) and read through the unit's
-// EnvironmentFile - never on an ExecStart command line (argv is
-// world-readable via /proc).
+// (AD-4): the /etc/vdi/selkies.env environment file, and the three systemd
+// units (vdi-xserver.service, vdi-desktop.service, selkies.service) are
+// delivered over the existing heartbeat leg and applied here, idempotently and
+// only when the config hash drifts. The master token is written only to
+// selkies.env (0600 root) and read through the unit's EnvironmentFile - never
+// on an ExecStart command line (argv is world-readable via /proc).
+//
+// Chantier 1: the guest account is created by cloud-init at boot under the
+// real login name (Username); Apply verifies (never remaps) that identity and
+// runs the desktop unit as that account.
 package selkiesconfig
 
 import (
@@ -15,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -27,11 +31,12 @@ import (
 // Config is the desired Selkies desktop state for this VM. PosixUID/PosixGID,
 // Resolution, MasterToken and the session options (ClipboardEnabled,
 // PrintingEnabled, MicrophoneEnabled, WebcamEnabled, AudioEnabled) come off
-// the heartbeat response; Subfolder, HomeDir and SessionName are derived once
-// at agent startup (cmd/kube-vdi-agent).
+// the heartbeat response; Username, Subfolder, HomeDir and SessionName are
+// derived once at agent startup (cmd/kube-vdi-agent).
 type Config struct {
 	PosixUID          int64
 	PosixGID          int64
+	Username          string
 	Resolution        string
 	MasterToken       string
 	ClipboardEnabled  bool
@@ -120,8 +125,13 @@ func Apply(cfg Config) error {
 		return nil
 	}
 
-	if err := posixuser.RemapUser(runCmd, cfg.PosixUID, cfg.PosixGID, cfg.HomeDir); err != nil {
-		return fmt.Errorf("selkiesconfig: remap: %w", err)
+	// Chantier 1: the guest account is immutable at boot - verify it matches
+	// the expected identity exactly instead of remapping it. A missing or
+	// divergent account fails here without writing selkies.env, the units or
+	// the hash marker, so the last good config stays applied (fail-safe, no
+	// usermod).
+	if err := verifyIdentity(cfg); err != nil {
+		return fmt.Errorf("selkiesconfig: identity mismatch: %w", err)
 	}
 	if err := chown(cfg.HomeDir, int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
 		return fmt.Errorf("selkiesconfig: home dir ownership: %w", err)
@@ -145,6 +155,42 @@ func Apply(cfg Config) error {
 	}
 
 	return writeAtomic(hashPath, []byte(desired), 0o600)
+}
+
+// identityInfo returns a POSIX account's uid, primary gid and home directory
+// from getent passwd, or ok=false when the account does not exist. A package
+// var so tests can stub it - the real getent is never available in CI.
+var identityInfo = func(username string) (uid, gid int64, home string, ok bool) {
+	out, err := exec.Command("getent", "passwd", username).Output()
+	if err != nil {
+		return 0, 0, "", false
+	}
+	fields := strings.Split(strings.TrimSpace(string(out)), ":")
+	if len(fields) < 7 {
+		return 0, 0, "", false
+	}
+	u, err1 := strconv.ParseInt(fields[2], 10, 64)
+	g, err2 := strconv.ParseInt(fields[3], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, "", false
+	}
+	return u, g, fields[5], true
+}
+
+// verifyIdentity checks that the <username> account already has exactly the
+// uid/gid/home the config demands. Chantier 1 replaces the old RemapUser: the
+// account is created by cloud-init at boot, and the agent only ever verifies
+// it (changing identity means recreating the VM, not usermod at runtime).
+func verifyIdentity(cfg Config) error {
+	uid, gid, home, ok := identityInfo(cfg.Username)
+	if !ok {
+		return fmt.Errorf("account %q does not exist", cfg.Username)
+	}
+	if uid != cfg.PosixUID || gid != cfg.PosixGID || home != cfg.HomeDir {
+		return fmt.Errorf("account %q has uid=%d gid=%d home=%q, want uid=%d gid=%d home=%q",
+			cfg.Username, uid, gid, home, cfg.PosixUID, cfg.PosixGID, cfg.HomeDir)
+	}
+	return nil
 }
 
 func validate(cfg Config) error {
@@ -172,6 +218,9 @@ func validate(cfg Config) error {
 	if cfg.HomeDir == "" {
 		return fmt.Errorf("selkiesconfig: HomeDir is required")
 	}
+	if strings.TrimSpace(cfg.Username) == "" {
+		return fmt.Errorf("selkiesconfig: Username is required")
+	}
 	if !dnsLabel.MatchString(cfg.SessionName) {
 		return fmt.Errorf("selkiesconfig: SessionName %q is not a valid DNS label", cfg.SessionName)
 	}
@@ -179,10 +228,10 @@ func validate(cfg Config) error {
 }
 
 func desiredHash(cfg Config) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%t:%t:%t:%t:%t:%s:%s:%s",
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%t:%t:%t:%t:%t:%s:%s:%s:%s",
 		cfg.PosixUID, cfg.PosixGID, cfg.Resolution, cfg.MasterToken,
 		cfg.ClipboardEnabled, cfg.PrintingEnabled, cfg.MicrophoneEnabled, cfg.WebcamEnabled, cfg.AudioEnabled,
-		cfg.Subfolder, cfg.HomeDir, cfg.SessionName)))
+		cfg.Subfolder, cfg.HomeDir, cfg.SessionName, cfg.Username)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -259,24 +308,28 @@ Restart=always
 WantedBy=multi-user.target
 `, cfg.Resolution)
 
-	const desktop = `[Unit]
-Description=VDI Xfce desktop (kasm-user)
+	// Chantier 1: the desktop runs as the real <username> account (its primary
+	// group is the same-name <username> group cloud-init created), not the
+	// retired kasm-user. RuntimeDirectory=vdi-desktop gives it its own
+	// XDG_RUNTIME_DIR under /run/vdi-desktop.
+	desktop := fmt.Sprintf(`[Unit]
+Description=VDI Xfce desktop (%s)
 After=vdi-xserver.service
 Requires=vdi-xserver.service
 
 [Service]
 Type=simple
-User=kasm-user
+User=%s
 Environment=DISPLAY=:1
-Environment=XDG_RUNTIME_DIR=/run/kasm-desktop
-RuntimeDirectory=kasm-desktop
+Environment=XDG_RUNTIME_DIR=/run/vdi-desktop
+RuntimeDirectory=vdi-desktop
 RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/startxfce4
 Restart=always
 
 [Install]
 WantedBy=multi-user.target
-`
+`, cfg.Username, cfg.Username)
 
 	const selkies = `[Unit]
 Description=Selkies streaming server

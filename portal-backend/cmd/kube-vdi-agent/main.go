@@ -245,13 +245,14 @@ func loadConfig() (Config, error) {
 	// "kasmvnc" selects the KasmVNC rollback stack.
 	stack := desktop.Current()
 	// VDI_USERNAME is the sanitized, filesystem-safe name (session_controller.
-	// go's Username()-derived value) - VDI_USER_ID/userID is the opaque OIDC
-	// sub claim, which for Dex's local connector is a base64-encoded protobuf
-	// blob, not something usable as a directory name. Falls back to userID
-	// for sessions whose cloud-init predates this field.
+	// go's Username()-derived value) the guest account is created under.
+	// Chantier 1: on the Selkies stack it is mandatory - the account is named
+	// <username> and there is no fallback. The kasm-user fallback is reserved
+	// for the KasmVNC path (the account the kasmconfig leg remaps) and legacy
+	// sessions whose cloud-init predates this field.
 	username := os.Getenv("VDI_USERNAME")
-	if username == "" {
-		username = userID
+	if username == "" && stack != desktop.StackSelkies {
+		username = "kasm-user"
 	}
 	// VDI_VNC_TOKEN is status.vncToken (session_controller.go), the value the
 	// backend's VNC reverse-proxy always sends as Basic Auth. Without it, the
@@ -280,6 +281,12 @@ func loadConfig() (Config, error) {
 	// need it.
 	if userID == "" && !batchMode {
 		missing = append(missing, "VDI_USER_ID")
+	}
+	// Chantier 1: the Selkies stack needs VDI_USERNAME to name the guest
+	// account and verify its identity - a legacy session without the account
+	// must fail explicitly rather than fall back to kasm-user.
+	if username == "" && !batchMode && stack == desktop.StackSelkies {
+		missing = append(missing, "VDI_USERNAME")
 	}
 	if len(missing) > 0 {
 		return Config{}, fmt.Errorf("required environment variables are missing: %s", strings.Join(missing, ", "))
@@ -326,10 +333,11 @@ func loadConfig() (Config, error) {
 			Client:    httpClient,
 		},
 		Activity: activity.Config{
-			APIBase: apiBase,
-			UserID:  userID,
-			Name:    name,
-			Client:  httpClient,
+			APIBase:  apiBase,
+			UserID:   userID,
+			Name:     name,
+			Username: username,
+			Client:   httpClient,
 		},
 		Stack: stack,
 	}
@@ -377,6 +385,7 @@ func loadConfig() (Config, error) {
 				return selkiesconfig.Apply(selkiesconfig.Config{
 					PosixUID:          kc.PosixUID,
 					PosixGID:          kc.PosixGID,
+					Username:          username,
 					Resolution:        kc.Resolution,
 					MasterToken:       kc.SelkiesMasterToken,
 					ClipboardEnabled:  kc.ClipboardEnabled,

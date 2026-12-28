@@ -16,6 +16,7 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 	tmp := t.TempDir()
 	origUnitPath, origHashPath, origYAMLPath := unitPath, appliedHashPath, systemKasmVncYAML
 	origRunCmd, origPasswd, origChown := runCmd, runKasmvncpasswd, chown
+	origUserExists, origGroupExists := kasmUserExists, kasmGroupExists
 
 	unitPath = filepath.Join(tmp, "kasmvnc.service")
 	appliedHashPath = filepath.Join(tmp, "applied-config.hash")
@@ -23,6 +24,11 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 	if err := os.WriteFile(systemKasmVncYAML, []byte("desktop:\n  resolution: \"1280x720\"\n"), 0o644); err != nil {
 		t.Fatalf("failed to seed system kasmvnc yaml: %v", err)
 	}
+
+	// Default: kasm-user already exists, so the remap-only tests stay
+	// unchanged by chantier 1's ensure-account step.
+	kasmUserExists = func() bool { return true }
+	kasmGroupExists = func() bool { return true }
 
 	var recorded []string
 	runCmd = func(name string, args ...string) error {
@@ -39,6 +45,7 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 	t.Cleanup(func() {
 		unitPath, appliedHashPath, systemKasmVncYAML = origUnitPath, origHashPath, origYAMLPath
 		runCmd, runKasmvncpasswd, chown = origRunCmd, origPasswd, origChown
+		kasmUserExists, kasmGroupExists = origUserExists, origGroupExists
 	})
 
 	home := filepath.Join(t.TempDir(), "home", "brice")
@@ -308,5 +315,85 @@ func TestRenderKasmVncYAML_ContainsDLPLogging(t *testing.T) {
 	}
 	if !strings.Contains(string(out), `level: "info"`) {
 		t.Fatalf("rendered YAML lacks DLP info level:\n%s", out)
+	}
+}
+
+// --- Chantier 1: ensure-account (KasmVNC rollback path) ---
+
+// TestEnsureAccount_CreatesWhenAbsent covers the KasmVNC rollback: with the
+// base image no longer shipping kasm-user, ensureAccount recreates the group
+// and account (uid/gid 1000, /bin/bash, home /home/kasm-user, ssl-cert).
+func TestEnsureAccount_CreatesWhenAbsent(t *testing.T) {
+	_, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+
+	if err := ensureAccount(); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		"groupadd -g 1000 kasm-user",
+		"useradd -m -s /bin/bash -u 1000 -g 1000 -d /home/kasm-user kasm-user",
+		"usermod -aG ssl-cert kasm-user",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+// TestEnsureAccount_NoopWhenPresent: an already-created account is left alone.
+func TestEnsureAccount_NoopWhenPresent(t *testing.T) {
+	_, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return true }
+	kasmGroupExists = func() bool { return false }
+
+	if err := ensureAccount(); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands when kasm-user exists, got %v", *calls)
+	}
+}
+
+// TestEnsureAccount_SkipsGroupaddWhenGroupPresent: a pre-existing group is
+// not recreated (only the user + ssl-cert membership are added).
+func TestEnsureAccount_SkipsGroupaddWhenGroupPresent(t *testing.T) {
+	_, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return true }
+
+	if err := ensureAccount(); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+	joined := strings.Join(*calls, "\n")
+	if strings.Contains(joined, "groupadd") {
+		t.Errorf("expected no groupadd when the group already exists, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "useradd -m -s /bin/bash -u 1000 -g 1000 -d /home/kasm-user kasm-user") {
+		t.Errorf("expected useradd, got:\n%s", joined)
+	}
+}
+
+// TestApply_CreatesAccountBeforeRemap: on a fresh image the account creation
+// runs before the remap (groupmod/usermod), so the remap always has a
+// kasm-user to operate on.
+func TestApply_CreatesAccountBeforeRemap(t *testing.T) {
+	home, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+	cfg := testConfig(home)
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	createIdx := strings.Index(joined, "groupadd -g 1000 kasm-user")
+	remapIdx := strings.Index(joined, "groupmod -g 2000 kasm-user")
+	if createIdx == -1 || remapIdx == -1 || createIdx > remapIdx {
+		t.Errorf("expected ensure-account to run before the remap, got:\n%s", joined)
 	}
 }
