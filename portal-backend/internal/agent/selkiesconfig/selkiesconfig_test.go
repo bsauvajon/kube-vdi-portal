@@ -217,3 +217,162 @@ func TestApply_RejectsInvalidConfig(t *testing.T) {
 		t.Errorf("expected no commands on rejected configs, got %v", *calls)
 	}
 }
+
+// --- Chantier 2: session options ---
+
+func TestRenderEnv_SessionOptionsVariables(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  Config
+		want map[string]string
+	}{
+		{
+			name: "all enabled",
+			cfg: Config{
+				MasterToken:       "m",
+				Subfolder:         "/s",
+				ClipboardEnabled:  true,
+				PrintingEnabled:   true,
+				MicrophoneEnabled: true,
+				WebcamEnabled:     true,
+				AudioEnabled:      true,
+			},
+			want: map[string]string{
+				"SELKIES_ENABLE_CLIPBOARD":   "true",
+				"SELKIES_PRINTING_ENABLED":   "true",
+				"SELKIES_MICROPHONE_ENABLED": "true",
+				"SELKIES_WEBCAM_ENABLED":     "true",
+				"SELKIES_AUDIO_ENABLED":      "true",
+			},
+		},
+		{
+			name: "all disabled",
+			cfg: Config{
+				MasterToken:       "m",
+				Subfolder:         "/s",
+				ClipboardEnabled:  false,
+				PrintingEnabled:   false,
+				MicrophoneEnabled: false,
+				WebcamEnabled:     false,
+				AudioEnabled:      false,
+			},
+			want: map[string]string{
+				"SELKIES_ENABLE_CLIPBOARD":   "false",
+				"SELKIES_PRINTING_ENABLED":   "false",
+				"SELKIES_MICROPHONE_ENABLED": "false",
+				"SELKIES_WEBCAM_ENABLED":     "false",
+				"SELKIES_AUDIO_ENABLED":      "false",
+			},
+		},
+		{
+			name: "fields absent default false",
+			cfg: Config{
+				MasterToken: "m",
+				Subfolder:   "/s",
+			},
+			want: map[string]string{
+				"SELKIES_ENABLE_CLIPBOARD":   "false",
+				"SELKIES_PRINTING_ENABLED":   "false",
+				"SELKIES_MICROPHONE_ENABLED": "false",
+				"SELKIES_WEBCAM_ENABLED":     "false",
+				"SELKIES_AUDIO_ENABLED":      "false",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := renderEnv(tc.cfg)
+			for key, wantVal := range tc.want {
+				line := key + "=" + wantVal + "\n"
+				if !strings.Contains(env, line) {
+					t.Errorf("env missing %q", line)
+				}
+			}
+			// Hard-pinned non-GPO settings must stay unchanged regardless of
+			// session options.
+			for _, fixed := range []string{
+				"SELKIES_FILE_TRANSFERS=none\n",
+				"SELKIES_ENABLE_BINARY_CLIPBOARD=false\n",
+				"SELKIES_ENABLE_RESIZE=false\n",
+			} {
+				if !strings.Contains(env, fixed) {
+					t.Errorf("env missing fixed setting %q", fixed)
+				}
+			}
+		})
+	}
+}
+
+func TestDesiredHash_ChangesWithEachSessionOption(t *testing.T) {
+	base := Config{
+		PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080",
+		MasterToken: "m", Subfolder: "/s", HomeDir: "/home/u", SessionName: "s1",
+	}
+	baseHash := desiredHash(base)
+	if desiredHash(base) != baseHash {
+		t.Fatalf("desiredHash is not stable")
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"clipboardEnabled", func(c *Config) { c.ClipboardEnabled = true }},
+		{"printingEnabled", func(c *Config) { c.PrintingEnabled = true }},
+		{"microphoneEnabled", func(c *Config) { c.MicrophoneEnabled = true }},
+		{"webcamEnabled", func(c *Config) { c.WebcamEnabled = true }},
+		{"audioEnabled", func(c *Config) { c.AudioEnabled = true }},
+	}
+	seen := map[string]string{baseHash: "base"}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			tc.mutate(&cfg)
+			h := desiredHash(cfg)
+			if h == baseHash {
+				t.Errorf("changing %s left desiredHash unchanged", tc.name)
+			}
+			if other, dup := seen[h]; dup {
+				t.Errorf("desiredHash collision between %s and %s", tc.name, other)
+			}
+			seen[h] = tc.name
+		})
+	}
+}
+
+func TestApply_PolicyChangeRestartsSelkiesNotDesktop(t *testing.T) {
+	dir := t.TempDir()
+	calls := stubPaths(t, dir)
+	cfg := Config{
+		PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080",
+		MasterToken: "m", ClipboardEnabled: true,
+		Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1",
+	}
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+	firstCalls := len(*calls)
+
+	cfg.PrintingEnabled = true
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("policy-change Apply: %v", err)
+	}
+	if len(*calls) == firstCalls {
+		t.Fatal("policy change issued no commands, expected selkies restart")
+	}
+	sawSelkiesRestart := false
+	for _, call := range (*calls)[firstCalls:] {
+		if call == "systemctl restart selkies" {
+			sawSelkiesRestart = true
+		}
+		if strings.Contains(call, "restart") && strings.Contains(call, "vdi-desktop") {
+			t.Errorf("policy change must not restart vdi-desktop, got %q", call)
+		}
+	}
+	if !sawSelkiesRestart {
+		t.Errorf("expected systemctl restart selkies on policy change, got %v", (*calls)[firstCalls:])
+	}
+	if env := string(mustRead(t, envPath)); !strings.Contains(env, "SELKIES_PRINTING_ENABLED=true\n") {
+		t.Error("env was not rewritten with the new printing option")
+	}
+}

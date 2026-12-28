@@ -25,18 +25,23 @@ import (
 )
 
 // Config is the desired Selkies desktop state for this VM. PosixUID/PosixGID,
-// Resolution, MasterToken and ClipboardEnabled come off the heartbeat
-// response; Subfolder, HomeDir and SessionName are derived once at agent
-// startup (cmd/kube-vdi-agent).
+// Resolution, MasterToken and the session options (ClipboardEnabled,
+// PrintingEnabled, MicrophoneEnabled, WebcamEnabled, AudioEnabled) come off
+// the heartbeat response; Subfolder, HomeDir and SessionName are derived once
+// at agent startup (cmd/kube-vdi-agent).
 type Config struct {
-	PosixUID         int64
-	PosixGID         int64
-	Resolution       string
-	MasterToken      string
-	ClipboardEnabled bool
-	Subfolder        string
-	HomeDir          string
-	SessionName      string
+	PosixUID          int64
+	PosixGID          int64
+	Resolution        string
+	MasterToken       string
+	ClipboardEnabled  bool
+	PrintingEnabled   bool
+	MicrophoneEnabled bool
+	WebcamEnabled     bool
+	AudioEnabled      bool
+	Subfolder         string
+	HomeDir           string
+	SessionName       string
 }
 
 // Overridable by tests (unexported package vars, not consts) so tests never
@@ -174,9 +179,10 @@ func validate(cfg Config) error {
 }
 
 func desiredHash(cfg Config) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%t:%s:%s:%s",
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%t:%t:%t:%t:%t:%s:%s:%s",
 		cfg.PosixUID, cfg.PosixGID, cfg.Resolution, cfg.MasterToken,
-		cfg.ClipboardEnabled, cfg.Subfolder, cfg.HomeDir, cfg.SessionName)))
+		cfg.ClipboardEnabled, cfg.PrintingEnabled, cfg.MicrophoneEnabled, cfg.WebcamEnabled, cfg.AudioEnabled,
+		cfg.Subfolder, cfg.HomeDir, cfg.SessionName)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -226,10 +232,10 @@ func renderEnv(cfg Config) string {
 		// ~/Desktop (/var/lib/vdi/Desktop, HOME non créé) est inscriptible ni
 		// par vdi-selkies et placerait les enregistrements dans le home.
 		"SELKIES_FILE_MANAGER_PATH=/var/lib/vdi/recordings",
-		"SELKIES_PRINTING_ENABLED=false",
-		"SELKIES_MICROPHONE_ENABLED=false",
-		"SELKIES_WEBCAM_ENABLED=false",
-		"SELKIES_AUDIO_ENABLED=false",
+		fmt.Sprintf("SELKIES_PRINTING_ENABLED=%t", cfg.PrintingEnabled),
+		fmt.Sprintf("SELKIES_MICROPHONE_ENABLED=%t", cfg.MicrophoneEnabled),
+		fmt.Sprintf("SELKIES_WEBCAM_ENABLED=%t", cfg.WebcamEnabled),
+		fmt.Sprintf("SELKIES_AUDIO_ENABLED=%t", cfg.AudioEnabled),
 		"SELKIES_AUDIT_WEBHOOK_URL=http://127.0.0.1:19001/audit",
 		"SELKIES_AUDIT_WEBHOOK_TOKEN=" + AuditToken(cfg.MasterToken),
 	}

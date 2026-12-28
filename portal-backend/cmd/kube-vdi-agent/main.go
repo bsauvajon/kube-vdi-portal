@@ -376,14 +376,18 @@ func loadConfig() (Config, error) {
 				}
 				appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
 				return selkiesconfig.Apply(selkiesconfig.Config{
-					PosixUID:         kc.PosixUID,
-					PosixGID:         kc.PosixGID,
-					Resolution:       kc.Resolution,
-					MasterToken:      kc.SelkiesMasterToken,
-					ClipboardEnabled: kc.ClipboardEnabled,
-					Subfolder:        subfolder,
-					HomeDir:          homeDir,
-					SessionName:      name,
+					PosixUID:          kc.PosixUID,
+					PosixGID:          kc.PosixGID,
+					Resolution:        kc.Resolution,
+					MasterToken:       kc.SelkiesMasterToken,
+					ClipboardEnabled:  kc.ClipboardEnabled,
+					PrintingEnabled:   kc.PrintingEnabled,
+					MicrophoneEnabled: kc.MicrophoneEnabled,
+					WebcamEnabled:     kc.WebcamEnabled,
+					AudioEnabled:      kc.AudioEnabled,
+					Subfolder:         subfolder,
+					HomeDir:           homeDir,
+					SessionName:       name,
 				})
 			}
 		} else {
