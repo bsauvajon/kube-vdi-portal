@@ -9,7 +9,11 @@ cat > /etc/cloud/cloud.cfg.d/99-nocloud.cfg <<'EOF'
 datasource_list: [ NoCloud, None ]
 EOF
 
-useradd -m -s /bin/bash -u 1000 kasm-user || true
+# Chantier 1: kasm-user is no longer baked into the image. The Selkies stack
+# creates its <username> account via cloud-init users/groups; the KasmVNC
+# rollback path recreates kasm-user on the fly in the agent (kasmconfig).
+# Removing the uid-1000 account here means the local-mode fallback uid 1000
+# no longer collides with a pre-existing account.
 
 apt-get update
 apt-get install -y \
@@ -31,7 +35,6 @@ apt-get install -y \
 # errors out every tick and only CPU load or an active tmux/screen keeps a
 # session alive - a user reading a document gets swept as idle.
 
-usermod -aG ssl-cert kasm-user || true
 systemctl enable qemu-guest-agent || true
 
 curl -L "${KASMVNC_DEB_URL}" -o /tmp/kasmvnc.deb
@@ -41,7 +44,8 @@ rm -f /tmp/kasmvnc.deb
 # kasmvnc.service and its config script are no longer baked into the image —
 # kube-vdi-agent owns both, applying them continuously from the heartbeat
 # leg (AD-4, Story 9.3). The image's job stops at installing the
-# kasmvncserver package and creating kasm-user, above.
+# kasmvncserver package (the kasm-user account is created on the fly by the
+# agent's KasmVNC rollback path, see internal/agent/kasmconfig).
 
 # POC Selkies : serveur de streaming + Xvfb ; KasmVNC reste installé pour
 # le rollback (VDI_DESKTOP_STACK=kasmvnc).
