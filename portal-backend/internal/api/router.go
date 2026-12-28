@@ -278,6 +278,10 @@ func SetupRouter() *gin.Engine {
 		// per-session credential (Task 3), checked inside the handlers.
 		v1.POST("/internal/agent/heartbeat", HandleAgentHeartbeat)
 		v1.POST("/internal/agent/token", HandleAgentToken)
+		// Chantier 3: segment upload from the per-VM guest agent. Same
+		// per-session credential as the heartbeat (checked inside the
+		// handler); the body is the raw MP4 stream.
+		v1.POST("/internal/agent/recordings", HandleAgentRecordingUpload)
 		// Unauthenticated by design: fetched by cloud-init before the
 		// guest agent has any credential of its own.
 		v1.GET("/internal/agent/binary", HandleAgentBinaryDownload)
@@ -369,7 +373,19 @@ func SetupRouter() *gin.Engine {
 			operator.GET("/gpo", GetOperatorGPO)
 			operator.PUT("/gpo", UpdateOperatorGPO)
 			operator.GET("/gpo/sync-state", GetOperatorGPOSyncState)
+			// Chantier 3: consultation des enregistrements de session.
+			// *id is the full object key (recordings/<ns>/<session>/<file>),
+			// hence the wildcard: a key contains slashes.
+			operator.GET("/recordings", ListOperatorRecordings)
+			operator.GET("/recordings/*id", GenerateOperatorRecordingURL)
 		}
+
+		// Chantier 3: flux de contenu d'un enregistrement. Volontairement
+		// hors du préfixe /operator authentifié : le jeton HMAC (TTL 300 s,
+		// lecture seule, lié à la clé d'objet) porte l'autorisation, ce qui
+		// permet au lecteur vidéo HTML5 de la console de le consommer sans
+		// en-tête Authorization.
+		v1.GET("/operator-recordings/content", StreamOperatorRecordingContent)
 	}
 
 	return r

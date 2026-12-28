@@ -28,6 +28,10 @@ type AuditEvent struct {
 	IP        string `json:"ip"`
 	Category  string `json:"category"`
 	Type      string `json:"type"`
+	// Detail carries metadata-only context for events that are not tied to a
+	// Gin route template (recording.upload / recording.purge): filename, size,
+	// sha256, ageDays. Never file or video content.
+	Detail string `json:"detail,omitempty"`
 }
 
 // AuditWriter is an asynchronous, non-blocking writer for AuditEvents.
@@ -239,6 +243,13 @@ var auditRouteCategory = map[string]string{
 	"PUT /api/v1/operator/size-profiles/:name":                      "D",
 	"DELETE /api/v1/operator/size-profiles/:name":                   "D",
 	"PUT /api/v1/operator/gpo":                                      "D",
+
+	// A — Consultation d'enregistrements de session (chantier 3). Les routes
+	// sont volontairement hors périmètre du middleware : l'audit
+	// `recording.view` / `recording.download` est émis par le handler
+	// d'émission d'URL (identité opérateur + clé d'objet), et l'upload par
+	// le handler agent. Le flux de contenu, authentifié par jeton HMAC, est
+	// couvert par l'audit d'émission.
 }
 
 // getAuditCategory returns the SNDS category for a request, or "" when the
