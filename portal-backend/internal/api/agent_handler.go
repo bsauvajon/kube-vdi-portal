@@ -535,6 +535,7 @@ func HandleAgentHeartbeat(c *gin.Context) {
 				"microphoneEnabled": policy.MicrophoneEnabled,
 				"webcamEnabled":     policy.WebcamEnabled,
 				"audioEnabled":      policy.AudioEnabled,
+				"recordingEnabled":  policy.RecordingEnabled,
 			},
 			"posixUid":           kasmConfig.PosixUID,
 			"posixGid":           kasmConfig.PosixGID,

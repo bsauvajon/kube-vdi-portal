@@ -1775,6 +1775,9 @@ func TestHandleAgentHeartbeat_MockMode_ResponseIncludesSessionOptions(t *testing
 		"microphoneEnabled": true,
 		"webcamEnabled":     false,
 		"audioEnabled":      true,
+		// Chantier 3: the profile above sets no recordingEnabled, so the
+		// built-in default (true) is resolved.
+		"recordingEnabled": true,
 	}
 	for field, wantVal := range want {
 		got, exists := opts[field]

@@ -37,6 +37,7 @@ func gpoResponseData(ctx context.Context) (gin.H, error) {
 		"microphoneEnabled":       policy.MicrophoneEnabled,
 		"webcamEnabled":           policy.WebcamEnabled,
 		"audioEnabled":            policy.AudioEnabled,
+		"recordingEnabled":        policy.RecordingEnabled,
 		"autoApproveMaxSizeBytes": policy.AutoApproveMaxSizeBytes,
 		"sensitiveFilePatterns":   patterns,
 		"policyHash":              hash,
@@ -70,6 +71,7 @@ type gpoWritePayload struct {
 	MicrophoneEnabled       *bool    `json:"microphoneEnabled"`
 	WebcamEnabled           *bool    `json:"webcamEnabled"`
 	AudioEnabled            *bool    `json:"audioEnabled"`
+	RecordingEnabled        *bool    `json:"recordingEnabled"`
 	AutoApproveMaxSizeBytes int64    `json:"autoApproveMaxSizeBytes"`
 	SensitiveFilePatterns   []string `json:"sensitiveFilePatterns"`
 }
@@ -105,6 +107,7 @@ func UpdateOperatorGPO(c *gin.Context) {
 
 	spec := buildGlobalProfileSpec(
 		body.ClipboardEnabled, body.PrintingEnabled, body.MicrophoneEnabled, body.WebcamEnabled, body.AudioEnabled,
+		body.RecordingEnabled,
 		body.AutoApproveMaxSizeBytes, body.SensitiveFilePatterns,
 	)
 	if err := upsertGlobalProfile(ctx, spec); err != nil {
