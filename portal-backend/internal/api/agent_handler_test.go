@@ -1832,6 +1832,7 @@ func TestHandleAgentHeartbeat_LiveMode_ResponseIncludesSessionOptions(t *testing
 		agentSessionObject(namespace, sessionName, "cuda-profile"),
 		profile,
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
