@@ -1,5 +1,6 @@
 // Package desktop centralise la sélection de la pile de bureau invitée
-// (KasmVNC historique ou Selkies POC) lue depuis VDI_DESKTOP_STACK.
+// (Selkies par défaut, KasmVNC conservé pour le rollback) lue depuis
+// VDI_DESKTOP_STACK.
 package desktop
 
 import "os"
@@ -9,12 +10,12 @@ const (
 	StackSelkies = "selkies"
 )
 
-// Current retourne la pile sélectionnée. Toute valeur autre que "selkies"
-// retombe sur kasmvnc : une variable absente ou mal orthographiée ne doit
-// jamais couper l'accès console en production.
+// Current retourne la pile sélectionnée. Seule la valeur exacte "kasmvnc"
+// active le rollback KasmVNC : une variable absente, vide, mal orthographiée
+// ou toute autre valeur retombe sur Selkies, pile de bureau par défaut.
 func Current() string {
-	if os.Getenv("VDI_DESKTOP_STACK") == StackSelkies {
-		return StackSelkies
+	if os.Getenv("VDI_DESKTOP_STACK") == StackKasmVNC {
+		return StackKasmVNC
 	}
-	return StackKasmVNC
+	return StackSelkies
 }

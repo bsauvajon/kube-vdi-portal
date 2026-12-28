@@ -1138,9 +1138,46 @@ func TestCreateVdiSession_MockDesktopStackSelkiesHidesMasterToken(t *testing.T) 
 	}
 }
 
-func TestCreateVdiSession_MockDesktopStackDefaultsKasmVnc(t *testing.T) {
+func TestCreateVdiSession_MockDesktopStackDefaultsSelkies(t *testing.T) {
 	ClearMockStore()
 	t.Setenv("VDI_DESKTOP_STACK", "")
+	r := SetupRouter()
+
+	reqBody := map[string]string{
+		"name":         "selkies-mock-session",
+		"profileName":  "golang-dev-standard",
+		"resourceTier": "Standard",
+	}
+	bodyBytes, _ := json.Marshal(reqBody)
+	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions", bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", "alex")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("Expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	key := HashUserNamespace("alex") + "/selkies-mock-session"
+	store.mu.RLock()
+	sess, ok := store.sessions[key]
+	stack := sess["desktopStack"]
+	tok, _ := sess["selkiesMasterToken"].(string)
+	store.mu.RUnlock()
+	if !ok {
+		t.Fatalf("Expected mock session to exist")
+	}
+	if stack != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", stack)
+	}
+	if tok == "" {
+		t.Errorf("Expected a selkiesMasterToken on the default selkies mock session")
+	}
+}
+
+func TestCreateVdiSession_MockDesktopStackKasmVNCRollback(t *testing.T) {
+	ClearMockStore()
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	r := SetupRouter()
 
 	reqBody := map[string]string{
@@ -1296,7 +1333,7 @@ func TestGenerateVncSessionToken_SelkiesProvisionsSessionToken(t *testing.T) {
 func TestGenerateVncSessionToken_KasmVNCOmitsSelkiesToken(t *testing.T) {
 	ClearMockStore()
 	t.Cleanup(ClearMockStore)
-	t.Setenv("VDI_DESKTOP_STACK", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	oldDynamic := DynamicClient
 	DynamicClient = nil
 	t.Cleanup(func() { DynamicClient = oldDynamic })
