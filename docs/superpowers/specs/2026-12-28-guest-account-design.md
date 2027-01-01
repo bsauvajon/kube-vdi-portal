@@ -123,11 +123,20 @@ unique issus de l'IdP, pour toute la vie de la VM.
     `VDI_USERNAME`, et uniquement les variables d'environnement de type secret
     utilisateur (`vdi.corp.internal/secret-key-type: env`).
   - `/etc/profile.d/vdi-env.sh` (`0644 root:root`, non différé) : le
-    **consommateur** de `/etc/vdi-env` — il le source (`set -a; . /etc/vdi-env`)
-    pour les shells de login, derrière un garde `[ -r /etc/vdi-env ]`. Sans lui
-    les secrets `secret-key-type: env` seraient inertes. Il ne référence
-    jamais `/etc/vdi/agent.env` : `AGENT_SECRET` reste hors de
-    l'environnement utilisateur.
+    **consommateur** de `/etc/vdi-env`, pour les shells de login (et, via un
+    hook `runcmd` append-only et idempotent dans `/etc/bash.bashrc`, pour les
+    shells bash **non-login** qu'ouvre `xfce4-terminal`). Sans lui les secrets
+    `secret-key-type: env` seraient inertes. Il ne référence jamais
+    `/etc/vdi/agent.env` : `AGENT_SECRET` reste hors de l'environnement
+    utilisateur. Deux garde-fous :
+    - il **parse** le fichier au lieu de le sourcer (les valeurs sont des
+      secrets choisis par l'utilisateur : une valeur contenant `$(…)` ne doit
+      jamais s'exécuter dans ses shells) ;
+    - il vérifie l'**ownership** (`id -u` = `stat -c %u /etc/vdi-env`), pas la
+      seule lisibilité : root passe `[ -r ]` sur n'importe quel fichier, donc un
+      garde de lisibilité seul exporterait les secrets de l'utilisateur dans
+      chaque shell de login root. Il ne contient ni `return` ni `exit` — il est
+      sourcé, et en sortir tuerait le shell.
   - fichiers secrets (`/run/secrets/<nom>`) : `0400 <username>:<username>`.
   - Le groupe s'écrit **par nom** : `write_files` résout les deux moitiés de
     `owner` via `getpwnam`/`getgrnam`, donc `<username>:<gid numérique>`
@@ -241,7 +250,7 @@ unique issus de l'IdP, pour toute la vie de la VM.
 |---|---|---|
 | `/etc/vdi/agent.env` | `root:root` `0600` | `AGENT_SECRET`, `VDI_VNC_TOKEN`, `VDI_SESSION_NAMESPACE`, `VDI_SESSION_NAME`, `VDI_API_BASE`, `VDI_USER_ID`, `VDI_USERNAME`, `VDI_DESKTOP_STACK`, `HOME_MOUNT_PATH`, et en batch `VDI_BATCH_MODE`, `VDI_BATCH_LOG_PATH` |
 | `/etc/vdi-env` | `<username>:<username>` `0600` | `HOME_MOUNT_PATH`, `VDI_USERNAME`, variables d'env des secrets utilisateur (`secret-key-type: env`) |
-| `/etc/profile.d/vdi-env.sh` | `root:root` `0644` | le consommateur de `/etc/vdi-env` : `set -a; . /etc/vdi-env` sous garde `[ -r /etc/vdi-env ]`, pour les shells de login uniquement. Ne référence jamais `agent.env` |
+| `/etc/profile.d/vdi-env.sh` | `root:root` `0644` | le consommateur de `/etc/vdi-env` : il le **parse** (jamais de `source`) sous garde `[ -r /etc/vdi-env ]` **et** d'ownership (`id -u` = `stat -c %u`), pour les shells de login et les bash non-login. Ne référence jamais `agent.env` |
 | `/etc/vdi/selkies.env` | `root:root` `0600` | inchangé (master token Selkies, webhook d'audit) |
 | `/run/secrets/<nom>` | `<username>:<username>` `0400` | secrets fichiers utilisateur (inchangé, owner dynamique) |
 
@@ -386,4 +395,5 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
 | Sessions legacy Selkies avec l'ancien cloud-init | Échec explicite `identity mismatch`, config précédente conservée ; restart/recréation pour converger |
 | Régression KasmVNC (rollback) | Aucun compte créé par le cloud-init sur ce stack ; chemin KasmVNC isolé, ensure-account testé, recette E2E §4.2.6 |
 | Fuite de `AGENT_SECRET` via `/etc/vdi-env` | Split `agent.env` (root only) / `vdi-env` (utilisateur) ; le consommateur `/etc/profile.d/vdi-env.sh` ne référence que `vdi-env` ; test de cloisonnement E2E |
-| Secrets `secret-key-type: env` inertes | `/etc/profile.d/vdi-env.sh` source `/etc/vdi-env` pour les shells de login de `<username>` |
+| Secrets `secret-key-type: env` inertes | `/etc/profile.d/vdi-env.sh` charge `/etc/vdi-env` pour les shells de login de `<username>` (et les bash non-login) |
+| Fuite des secrets utilisateur vers root | Le snippet vérifie l'ownership (`id -u` = `stat -c %u`) : root passe `[ -r ]` sur tout, donc un garde de lisibilité seul aurait exporté les secrets dans chaque shell de login root |
