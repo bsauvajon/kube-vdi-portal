@@ -35,11 +35,18 @@ toute autre valeur (y compris une faute de frappe) donne `selkies`.
   `packer/scripts/provision.sh`) : Xvfb, venv Python `/opt/selkies/venv` avec
   `selkies==2.1.0`, KasmVNC conservé pour le rollback.
 - Compte technique `vdi-selkies` (uid/gid **1500**, pas de shell de connexion,
-  home `/var/lib/vdi`) ; le bureau Xfce reste exécuté par `kasm-user`
-  (uid/gid 1000, non-root, frontière d'audit).
+  home `/var/lib/vdi`), inchangé.
+- Depuis le chantier 1 (compte invité nommé), l'image **ne contient plus**
+  `kasm-user` : en pile Selkies, cloud-init crée au boot le compte
+  `<username>` (uid/gid issus de l'IdP, groupe primaire `<username>` créé en
+  `bootcmd` avec son gid explicite) et le bureau Xfce tourne sous ce compte.
+  Le rollback KasmVNC (`VDI_DESKTOP_STACK=kasmvnc`) recrée `kasm-user`
+  lui-même dans l'agent (`kasmconfig`, ensure-account) avant son remap
+  habituel ; le cloud-init n'y crée **aucun** compte, ce qui évite toute
+  collision uid/gid 1000 ou gid IdP.
 - Répertoire d'enregistrement `/var/lib/vdi/recordings` en `0700`
-  `vdi-selkies:vdi-selkies`, hors home NFS ; `kasm-user` ne peut ni le lire ni
-  le supprimer.
+  `vdi-selkies:vdi-selkies`, hors home NFS ; le compte invité ne peut ni le
+  lire ni le supprimer.
 
 ### 1.3 Unités systemd et ports
 
@@ -49,7 +56,7 @@ invité (AD-4) et applique, à chaque changement de hash de configuration :
 | Unité | Exécution | Rôle |
 |---|---|---|
 | `vdi-xserver.service` | `User=vdi-selkies`, `RuntimeDirectory=vdi-selkies` | `Xvfb :1 -screen 0 <W>x<H>x24 -ac -nolisten tcp` (affichage local uniquement, pas d'écoute TCP X) |
-| `vdi-desktop.service` | `User=kasm-user`, `DISPLAY=:1`, `XDG_RUNTIME_DIR=/run/kasm-desktop` | `startxfce4` |
+| `vdi-desktop.service` | `User=<username>`, `DISPLAY=:1`, `XDG_RUNTIME_DIR=/run/vdi-desktop` | `startxfce4` |
 | `selkies.service` | `User=vdi-selkies`, `EnvironmentFile=/etc/vdi/selkies.env` (0600 root) | `/opt/selkies/venv/bin/selkies`, `Restart=always` |
 
 Ports et surface réseau :

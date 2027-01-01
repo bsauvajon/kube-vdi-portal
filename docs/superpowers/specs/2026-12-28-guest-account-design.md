@@ -104,10 +104,17 @@ unique issus de l'IdP, pour toute la vie de la VM.
   pas de clé `gid` (ni dans `groups`, ni dans `users`) et son module
   `groups` appelle `groupadd <name>` sans `-g`, donc il ne peut pas fixer de
   gid. Le groupe est créé avec son gid explicite en stage `init`, avant le
-  module `users_groups` :
-  `bootcmd: [getent group <username> >/dev/null || groupadd --gid <gid> <username>]`
-  (idempotent, `bootcmd` s'exécutant à chaque boot), puis l'utilisateur est
-  lié par nom via `primary_group: <username>`.
+  module `users_groups` : `bootcmd` contient une entrée qui vérifie le gid
+  existant (`getent group <username>`) puis `groupadd --gid <gid> <username>`
+  (idempotent, `bootcmd` s'exécutant à chaque boot ; un gid divergent fait
+  échouer le bootcmd avec un message explicite plutôt que de laisser une
+  identité fausse), puis l'utilisateur est lié par nom via
+  `primary_group: <username>`.
+  - **Cette entrée est la PREMIÈRE de `bootcmd`** : `cc_bootcmd` concatène
+    toute la liste en UN script `/bin/sh`, donc toute entrée placée après un
+    bloc qui contient `exit` devient inatteignable. Le bloc DNS
+    (`clusterLocalResolvedFix`) est en outre enveloppé dans un sous-shell
+    `( … )` pour que ses `exit 0` ne terminent jamais le script.
 - `write_files` :
   - `/etc/vdi/agent.env` (`0600 root:root`) : `AGENT_SECRET`, `VDI_VNC_TOKEN`,
     `VDI_SESSION_NAMESPACE`, `VDI_SESSION_NAME`, `VDI_API_BASE`,
@@ -115,6 +122,12 @@ unique issus de l'IdP, pour toute la vie de la VM.
   - `/etc/vdi-env` (`0600 <username>:<username>`) : `HOME_MOUNT_PATH`,
     `VDI_USERNAME`, et uniquement les variables d'environnement de type secret
     utilisateur (`vdi.corp.internal/secret-key-type: env`).
+  - `/etc/profile.d/vdi-env.sh` (`0644 root:root`, non différé) : le
+    **consommateur** de `/etc/vdi-env` — il le source (`set -a; . /etc/vdi-env`)
+    pour les shells de login, derrière un garde `[ -r /etc/vdi-env ]`. Sans lui
+    les secrets `secret-key-type: env` seraient inertes. Il ne référence
+    jamais `/etc/vdi/agent.env` : `AGENT_SECRET` reste hors de
+    l'environnement utilisateur.
   - fichiers secrets (`/run/secrets/<nom>`) : `0400 <username>:<username>`.
   - Le groupe s'écrit **par nom** : `write_files` résout les deux moitiés de
     `owner` via `getpwnam`/`getgrnam`, donc `<username>:<gid numérique>`
@@ -123,6 +136,14 @@ unique issus de l'IdP, pour toute la vie de la VM.
   - Les entrées owned par l'utilisateur portent `defer: true` : `write_files`
     s'exécute avant `users_groups` au stage `init`, l'écriture est donc
     reportée au stage `final`.
+- **Périmètre Selkies uniquement** : sur le rollback KasmVNC
+  (`VDI_DESKTOP_STACK=kasmvnc`), le cloud-init desktop ne crée **aucun**
+  compte — ni `bootcmd` `groupadd`, ni section `users` — et aucune entrée
+  `write_files` n'est owned par `<username>` (elles retombent sur
+  `root:root` sans `defer`). `kasmconfig` crée et remappe `kasm-user`
+  lui-même ; un compte cloud-init à uid/gid 1000 (fallback local) ou au gid
+  IdP rendrait `groupadd -g 1000 kasm-user` / `groupmod -g <gid> kasm-user`
+  impossibles et casserait le rollback.
 - L'unité `kube-vdi-agent.service` lit `EnvironmentFile=/etc/vdi/agent.env`
   au lieu de `/etc/vdi-env`. Le `-` (fichier optionnel) n'est **pas** utilisé
   sur l'unité desktop : le fichier est écrit par le même cloud-init, son
@@ -135,12 +156,19 @@ unique issus de l'IdP, pour toute la vie de la VM.
 
 ### 3.3 Cloud-init batch
 
-- Même création de compte `<username>` (bootcmd `groupadd --gid` + `users`
-  avec `primary_group`, uid/gid du spec, home `/home/<username>`,
-  shell `/bin/bash`, `lock_passwd: true`).
+- Même création de compte `<username>` (bootcmd `groupadd --gid` **en première
+  entrée** + `users` avec `primary_group`, uid/gid du spec, home
+  `/home/<username>`, shell `/bin/bash`, `lock_passwd: true`).
 - Même séparation des fichiers : `/etc/vdi/agent.env` (`0600 root:root`, avec
-  `VDI_BATCH_MODE=true`, `VDI_BATCH_LOG_PATH`, …) et `/etc/vdi-env`
-  (`0600 <username>:<username>`, variables utilisateur uniquement).
+  `VDI_BATCH_MODE=true`, `VDI_BATCH_LOG_PATH`, …), `/etc/vdi-env`
+  (`0600 <username>:<username>`, variables utilisateur uniquement) et le
+  consommateur `/etc/profile.d/vdi-env.sh` (`0644 root:root`).
+- **Le batch crée son compte quel que soit le stack du backend** : aucun
+  `VDI_DESKTOP_STACK` n'est projeté vers un VMI headless
+  (`batchEnvLines` ne le porte pas) et l'agent n'y branche aucune jambe
+  `kasmconfig` (mode batch) — rien n'y crée ni ne remappe donc `kasm-user`, et
+  la collision uid/gid 1000 que le chemin desktop doit éviter ne peut pas
+  exister. Le `runuser -u <username>` du job exige, lui, que le compte existe.
 - `kube-vdi-batch.service` : **aucun `EnvironmentFile`**, et
   `ExecStart=/usr/sbin/runuser -u <username> -- /opt/vdi/batch-entrypoint.sh`.
   `runuser -u` sans `--login` ne nettoie pas l'environnement (il ne pose que
@@ -196,9 +224,14 @@ unique issus de l'IdP, pour toute la vie de la VM.
   `RuntimeDirectory=vdi-desktop`, `Environment=XDG_RUNTIME_DIR=/run/vdi-desktop`.
   `vdi-xserver.service` et `selkies.service` restent `User=vdi-selkies`.
 - `activity/detectors.go` : `.Xauthority` par défaut =
-  `/home/<username>/.Xauthority` et `sudo -u <username>` pour `tmux`/`screen`,
-  avec `Username` injecté depuis `VDI_USERNAME` dans `activity.Config`
-  (fallback `kasm-user` pour la pile KasmVNC / sessions legacy).
+  `/home/<username>/.Xauthority` et `sudo -u <compte>` pour `tmux`/`screen`.
+  `activity.Config` porte deux champs : `Username` (injecté depuis
+  `VDI_USERNAME`, fallback `kasm-user`, pilote le `.Xauthority`) et
+  `SudoAccount` (le compte sous lequel le desktop tourne réellement ; vide =
+  `Username`). En pile KasmVNC le desktop tourne en `kasm-user` alors qu'aucun
+  compte `<username>` n'existe sur l'invité : `SudoAccount` y vaut `kasm-user`
+  et `Username` reste l'identité du home, sinon le signal « terminal » serait
+  silencieusement désactivé.
 - `gitcred` et `selkiesconfig` continuent de chowner avec `PosixUID`/`PosixGID` ;
   `/run/vdi` reste possédé par `uid:gid`.
 
@@ -208,6 +241,7 @@ unique issus de l'IdP, pour toute la vie de la VM.
 |---|---|---|
 | `/etc/vdi/agent.env` | `root:root` `0600` | `AGENT_SECRET`, `VDI_VNC_TOKEN`, `VDI_SESSION_NAMESPACE`, `VDI_SESSION_NAME`, `VDI_API_BASE`, `VDI_USER_ID`, `VDI_USERNAME`, `VDI_DESKTOP_STACK`, `HOME_MOUNT_PATH`, et en batch `VDI_BATCH_MODE`, `VDI_BATCH_LOG_PATH` |
 | `/etc/vdi-env` | `<username>:<username>` `0600` | `HOME_MOUNT_PATH`, `VDI_USERNAME`, variables d'env des secrets utilisateur (`secret-key-type: env`) |
+| `/etc/profile.d/vdi-env.sh` | `root:root` `0644` | le consommateur de `/etc/vdi-env` : `set -a; . /etc/vdi-env` sous garde `[ -r /etc/vdi-env ]`, pour les shells de login uniquement. Ne référence jamais `agent.env` |
 | `/etc/vdi/selkies.env` | `root:root` `0600` | inchangé (master token Selkies, webhook d'audit) |
 | `/run/secrets/<nom>` | `<username>:<username>` `0400` | secrets fichiers utilisateur (inchangé, owner dynamique) |
 
@@ -241,7 +275,11 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
   la correction passe par un restart/recréation de session.
 - Rollback KasmVNC : une session créée avec `VDI_DESKTOP_STACK=kasmvnc` garde
   `kasm-user` (créé dynamiquement par `kasmconfig`, remap inchangé) et les
-  unités/config KasmVNC actuelles.
+  unités/config KasmVNC actuelles. Le cloud-init desktop n'y crée **aucun**
+  compte ni groupe `<username>` (§3.2), et l'agent y sonde `kasm-user` pour
+  l'activité terminale (§3.5) — sans ces deux garde-fous, le rollback
+  casserait sur une collision uid/gid 1000 ou gid IdP, ou sur un détecteur
+  pointant un compte inexistant.
 
 ## 4. Tests et recette
 
@@ -257,12 +295,27 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
   `0600 root:root` et `/etc/vdi-env` `0600 <username>:<username>`, aucun
   `kasm-user`, `EnvironmentFile=/etc/vdi/agent.env` (sans `-`) sur le service
   agent, `/run/secrets` possédé par `<username>`.
-- **Garde-fou cloud-init** (`cloudinit_schema_test.go`) : le userData desktop
-  et batch réellement émis est validé par `cloud-init schema --config-file`
-  (test skippé proprement si le binaire est absent), et la forme est assertée
-  indépendamment du binaire (aucune section `groups`, aucune clé `gid` sur
-  l'utilisateur, `primary_group`, `bootcmd` `groupadd --gid`, owner
-  `<user>:<user>`).
+- **Garde-fou cloud-init** (`cloudinit_schema_test.go`) : le userData desktop,
+  batch **et kasmvnc** réellement émis est validé par
+  `cloud-init schema --config-file` (test skippé proprement si le binaire est
+  absent), et la forme est assertée indépendamment du binaire (aucune section
+  `groups`, aucune clé `gid` sur l'utilisateur, `primary_group`, `bootcmd`
+  `groupadd --gid`, owner `<user>:<user>`, `defer: true` sur **toutes** les
+  entrées owned par l'utilisateur — desktop et batch).
+  - Ce que ce garde-fou ne couvre **pas** : `cloud-init schema` valide le
+    schéma, pas la sémantique de `owner` — un owner à moitié numérique
+    (`brice:1001`) est accepté par le schéma et n'échoue qu'au runtime, dans
+    `util.chownbyname`. C'est l'assertion littérale `owner: brice:brice` (et
+    l'absence de `owner: brice:1001`) qui protège la régression, et seulement
+    pour le username de la fixture.
+- **Garde-fou bootcmd** (`bootcmd_exec_test.go`) : le `bootcmd` émis est
+  shellifié comme le fait `cc_bootcmd` (en-tête `#!/bin/sh` + entrées
+  concaténées) puis **réellement exécuté** avec `/bin/sh` et un `PATH` factice
+  qui journalise les appels : `groupadd --gid` doit être atteint même quand le
+  bloc DNS sort en `exit 0` (resolvectl absent, ou resolver introuvable), un
+  groupe déjà présent doit être un no-op, et un gid divergent doit faire
+  échouer le bootcmd avec un message actionnable. `sh -n` valide en plus la
+  syntaxe des trois payloads.
 - **Cloud-init batch** (`batch_cloudinit_test.go`) : même compte créé, unité
   `runuser -u <username>`, **aucun** `EnvironmentFile` (le job ne doit pas
   voir `AGENT_SECRET`).
@@ -273,13 +326,20 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
   nominal avec compte conforme écrit tout.
 - **`kasmconfig`** : ensure-account crée groupe + compte `kasm-user` si absents,
   no-op si présents ; une collision uid/gid 1000 produit une erreur explicite
-  nommant la commande et l'id en cause ; tests existants du remap inchangés.
-- **Activity** : détecteur utilisateur `<username>` (`XAUTHORITY`,
-  `sudo -u`) et fallback `kasm-user` hors Selkies — argv asserted via un seam
-  d'exec.
+  nommant la commande et l'id en cause ; le remap au gid IdP (1001) passe sans
+  contender ; tests existants du remap inchangés.
+- **Activity** : détecteur utilisateur `<username>` (`XAUTHORITY`),
+  `sudo -u <SudoAccount>` et fallback `kasm-user` hors Selkies — argv asserted
+  via un seam d'exec, y compris le cas « home `<username>` + desktop
+  `kasm-user` » du rollback.
 - **Agent** : `loadConfig` exige `VDI_USERNAME` en pile Selkies ; le binaire
   propage `Username` à `selkiesconfig` (asserté via un seam sur `Apply`) et
-  `activity`.
+  `activity`, et `SudoAccount = kasm-user` en pile KasmVNC.
+- **Périmètre du compte (C7)** : un test de réconciliation
+  (`TestReconcileSession_KasmVNCStackCreatesNoGuestAccount`) assert qu'une
+  session `VDI_DESKTOP_STACK=kasmvnc` n'émet ni `users:` ni `groupadd --gid`
+  ni aucune entrée owned par `<username>`, tout en conservant le reste du
+  bootstrap.
 - **`go test ./... -count=1`** PASS et `make generate-types` idempotent ;
   si types touchés `npm run build` dans `portal-frontend` et `portal-operator`.
 
@@ -297,7 +357,10 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
 3. Cloisonnement : en `<username>`, `cat /etc/vdi/agent.env` et
    `cat /proc/<pid agent>/environ` → Permission denied ; `cat /etc/vdi-env`
    et `ls /run/secrets` → accessibles à l'utilisateur ; en root :
-   `stat -c '%a %U:%G' /etc/vdi/agent.env /etc/vdi-env`.
+   `stat -c '%a %U:%G' /etc/vdi/agent.env /etc/vdi-env`. Un shell de **login**
+   en `<username>` doit exporter les variables de `/etc/vdi-env`
+   (`/etc/profile.d/vdi-env.sh`) ; en root, `sh -lc 'echo $API_TOKEN'` doit
+   rester vide.
 4. Enregistrements : `ls /var/lib/vdi/recordings` en `vdi-selkies` (inchangé,
    refusé à `<username>`).
 5. Batch : lancer un `VdiBatchJob` pour le même utilisateur, vérifier que la
@@ -307,7 +370,9 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
    l'unité `kube-vdi-batch.service` ne déclare aucun `EnvironmentFile`).
 6. Rollback : session créée avec `VDI_DESKTOP_STACK=kasmvnc` → compte
    `kasm-user` créé par l'agent, console KasmVNC fonctionnelle, `go test ./...`
-   PASS.
+   PASS. Vérifier aussi qu'aucun groupe `<username>` n'existe dans la VM
+   (`getent group <username>` échoue) — le cloud-init n'en crée aucun sur ce
+   stack.
 
 ## 5. Risques et parades
 
@@ -315,7 +380,10 @@ lit `EnvironmentFile=/etc/vdi/agent.env` sans `-` ; l'unité de job
 |---|---|
 | Collision de nom avec un compte système de l'image | Liste de noms réservés refusée en API/contrôleur + `getent` côté agent (échec explicite, pas d'usermod) |
 | Collision d'uid avec `kasm-user` (1000) ou `vdi-selkies` (1500) | `kasm-user` retiré de l'image (créé à la volée par KasmVNC seulement) ; 1500/1600 refusés par validation |
+| Entrée `bootcmd` inatteignable (concaténation `cc_bootcmd`) | Création du groupe en **première** entrée + bloc DNS en sous-shell ; test d'exécution `bootcmd_exec_test.go` |
+| Dérive du gid du groupe hors bande | Le bootcmd vérifie le gid et échoue explicitement (identité immuable → recréer la VM) ; runbook `docs/deployment/production.md` |
 | Ordre cloud-init vs montage NFS | Pas de création de contenu local dans le home ; home NFS chowné par le backend ; vérifié en E2E (fichier persistant) |
 | Sessions legacy Selkies avec l'ancien cloud-init | Échec explicite `identity mismatch`, config précédente conservée ; restart/recréation pour converger |
-| Régression KasmVNC (rollback) | Chemin KasmVNC isolé, ensure-account testé, recette E2E §4.2.6 |
-| Fuite de `AGENT_SECRET` via `/etc/vdi-env` | Split `agent.env` (root only) / `vdi-env` (utilisateur), test de cloisonnement E2E |
+| Régression KasmVNC (rollback) | Aucun compte créé par le cloud-init sur ce stack ; chemin KasmVNC isolé, ensure-account testé, recette E2E §4.2.6 |
+| Fuite de `AGENT_SECRET` via `/etc/vdi-env` | Split `agent.env` (root only) / `vdi-env` (utilisateur) ; le consommateur `/etc/profile.d/vdi-env.sh` ne référence que `vdi-env` ; test de cloisonnement E2E |
+| Secrets `secret-key-type: env` inertes | `/etc/profile.d/vdi-env.sh` source `/etc/vdi-env` pour les shells de login de `<username>` |
