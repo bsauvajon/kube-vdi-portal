@@ -9,33 +9,35 @@ Principe : l'agent invité (`kube-vdi-agent`, root) collecte des
 **métadonnées uniquement** et les remonte via la jambe sortante existante
 (body du `POST /api/v1/internal/agent/heartbeat`, 30 s). **Aucune écoute
 réseau entrante non-loopback n'est ajoutée dans la VM** (contrainte SPEC).
-Seule exception, sur la pile `selkies` : le récepteur webhook d'audit Selkies,
-lié strictement à `127.0.0.1:19001` (loopback uniquement, voir D4) ; les piles
-`kasmvnc` et batch n'ajoutent aucune écoute.
+Seule exception : le récepteur webhook d'audit Selkies, lié strictement à
+`127.0.0.1:19001` (loopback uniquement, voir D4) ; les jobs batch n'ajoutent
+aucune écoute.
 
 ## Ce qui est tracé
 
 | Source | Event `type` | Contenu | Fiabilité |
 |---|---|---|---|
-| Log DLP KasmVNC (stack kasmvnc, `data_loss_prevention.logging.level: "info"`) | `clipboard` | `direction` (`in`/`out`), `bytes` (sortie), `mimes` (entrée) | Opposable à kasm-user non-root ; jamais de contenu |
-| Webhook audit Selkies (stack selkies) | `clipboard` | `direction` (`in`/`out`), `bytes`, `mimeType` (métadonnée, jamais le contenu) | Opposable à kasm-user non-root ; jamais de contenu |
-| Webhook audit Selkies (stack selkies) | `recording` | `action` (`start`/`stop`), `filename` (basename), `bytes` (taille à `stop`), `durationSeconds` | Opposable à kasm-user non-root ; jamais le contenu de l'enregistrement |
-| auditd `execve` (`/var/log/audit/audit.log`, clé `vdi-exec`) | `exec` | `binary`, `argv` (tronqué 512), `uid`, `cwd` | Opposable à kasm-user non-root ; collecté sur les deux piles (KasmVNC et Selkies) |
-| `~/.bash_history` de kasm-user (fallback si auditd absent) | `shell_fallback` (`source: bash_history`) | `command` (tronqué 512) | Indicatif seulement (contournable) ; collecté sur les deux piles |
+| Webhook audit Selkies | `clipboard` | `direction` (`in`/`out`), `bytes`, `mimeType` (métadonnée, jamais le contenu) | Opposable à `<username>` non-root ; jamais de contenu |
+| Webhook audit Selkies | `recording` | `action` (`start`/`stop`), `filename` (basename), `bytes` (taille à `stop`), `durationSeconds` | Opposable à `<username>` non-root ; jamais le contenu de l'enregistrement |
+| auditd `execve` (`/var/log/audit/audit.log`, clé `vdi-exec`) | `exec` | `binary`, `argv` (tronqué 512), `uid`, `cwd` | Opposable à `<username>` non-root ; collecté sur les sessions desktop |
+| `~/.bash_history` de `<username>` (fallback si auditd absent) | `shell_fallback` (`source: bash_history`) | `command` (tronqué 512) | Indicatif seulement (contournable) ; collecté sur les sessions desktop |
 | Pipeline CAP-22 (`internal/api/file_handler.go`, décisions opérateur) | ligne `transfer_audit` | `transfer_action` (`upload`/`download`/`review`), `result`, `caseId`, `filename` (basename), `sizeBytes`, `verdict`/motif, `reviewer` | Backend : preuve |
 
-D1 (clipboard) : le niveau `info` loggue direction + taille ; `verbose`
-logguerait contenu + frappes clavier (URL-encodés) et **ne doit jamais
-être activé** — l'agent ignore de toute façon toute ligne non-métadonnée,
-et le type d'event n'a aucun champ contenu (garde-fou compilation + test).
-Pas de point bloquant DPO : seul le niveau `info` est déployé.
+Les événements `clipboard` et `recording` proviennent du **webhook audit
+Selkies** (source unique) : le webhook mappe `clipboard.send`/`clipboard.receive`
+(direction `out`/`in`, `bytes`, `mimeType`) et `recording.start`/
+`recording.stop` (basename, `bytes`, `durationSeconds`) vers le buffer commun.
+Seules ces métadonnées transitent — le contenu du presse-papiers et le contenu
+des enregistrements ne sont jamais collectés. Les événements
+`file.*`/`print.*`/`session.*` sont ignorés (transferts de fichiers Selkies
+désactivés : `SELKIES_FILE_TRANSFERS=none`).
 
-Event `recording` (Selkies) : émis au démarrage (`action: "start"`) et à
+Event `recording` : émis au démarrage (`action: "start"`) et à
 l'arrêt (`action: "stop"`) d'un enregistrement de session ; porte
 uniquement le **basename** du fichier (`filename`, normalisé serveur via
 `filepath.Base`), la taille en octets (`bytes`, au `stop`) et la durée
-(`durationSeconds`, 0 à 7 jours). **Jamais de contenu d'enregistrement**
-— le champ n'existe pas dans le type wire. `mimeType` (clipboard Selkies,
+(`durationSeconds`, 0 à 7 jours). **Jamais de contenu d'enregistrement** —
+le champ n'existe pas dans le type wire. `mimeType` (clipboard Selkies,
 ≤ 128 caractères) est une métadonnée de type MIME, jamais le presse-papiers.
 Tous ces événements restent soumis à la validation backend : `action` ∈
 {`start`,`stop`}, basename non vide ≤ 512, `bytes` ≥ 0, `durationSeconds`
@@ -44,17 +46,22 @@ n'échoue jamais). Caveat : au SIGTERM final de l'agent, le récepteur webhook
 et le heartbeat s'arrêtent sur le même contexte, si bien que le `stop` émis
 à l'arrêt de la session n'est pas délivré ; seuls les arrêts/redémarrages
 de Selkies survenus agent vivant (par ex. redémarrage pour changement GPO)
-produisent des événements `recording.stop`/`recording.start` observables
-(voir `docs/poc/selkies.md`).
+produisent des événements `recording.stop`/`recording.start` observables.
 
-D2 (commandes) : modèle de privilèges vérifié — l'agent tourne en root
-sur les deux piles (`kasmconfig.go` / `selkiesconfig.go`), l'utilisateur
-desktop `kasm-user` est uid/gid 1000 (non-root, `packer/scripts/provision.sh`,
-défaut `resolveKasmConfig`). Sur la pile Selkies, Xvfb et Selkies tournent
-sous le compte technique `vdi-selkies` (uid/gid 1500) : `/etc/vdi/selkies.env`
-est en 0600 root et les enregistrements dans `/var/lib/vdi/recordings` en
-0700 `vdi-selkies`, hors de portée de `kasm-user`. auditd voit donc tout
-`execve` de kasm-user ; l'historique shell n'est qu'un dégradé documenté.
+D1 (clipboard) : les métadonnées transmises sont la direction et la taille
+(plus le type MIME) ; aucun champ de contenu n'existe dans le type d'event
+(garde-fou compilation + test). Le niveau de log verbose de Selkies ne doit
+jamais être activé : l'agent ignore toute ligne non-métadonnée. Pas de point
+bloquant DPO : seules des métadonnées sont déployées.
+
+D2 (commandes) : modèle de privilèges vérifié — l'agent tourne en root et
+applique la configuration via `selkiesconfig.go`. Le compte de bureau
+`<username>` est créé dynamiquement par cloud-init à partir de l'identité IdP
+(uid/gid de session, non-root). Xvfb et Selkies tournent sous le compte
+technique `vdi-selkies` (uid/gid 1500) : `/etc/vdi/selkies.env` est en 0600
+root et les enregistrements dans `/var/lib/vdi/recordings` en 0700
+`vdi-selkies`, hors de portée de `<username>`. auditd voit donc tout
+`execve` de `<username>` ; l'historique shell n'est qu'un dégradé documenté.
 
 D4 (transport) : `internal/agent/audit/` (collecte) → `Buffer` borné
 (500, drop-oldest + compteur) → `EventsSource` du heartbeat → validation
@@ -64,23 +71,19 @@ namespace/session/userId **injectée serveur**, jamais crue du guest) →
 `in_vm_event` sur stdout. Le heartbeat ne peut jamais échouer à cause des
 traces (décodage tolérant, envoi best-effort).
 
-En pile Selkies, le collecteur commun continue de fournir `exec` et
-`shell_fallback` (sa jambe clipboard KasmVNC ne trouve pas de log DLP et ne
-produit rien) ; le récepteur webhook loopback de l'agent
+Le collecteur commun fournit `exec` et `shell_fallback` (auditd et historique
+shell) ; le récepteur webhook loopback de l'agent
 (`internal/agent/selkiesconfig/webhook.go`, `127.0.0.1:19001`, `POST /audit`,
-bearer HMAC dérivé du jeton maître, corps ≤ 64 KiB, réponse 204) mappe
-`clipboard.send`/`clipboard.receive` (direction `out`/`in`, `bytes`,
-`mimeType`) et `recording.start`/`recording.stop` (basename, `bytes`,
-`durationSeconds`) vers le **même** buffer, sans double comptage. Les
-événements `file.*`/`print.*`/`session.*` sont ignorés (transferts de fichiers
-Selkies désactivés : `SELKIES_FILE_TRANSFERS=none`).
+bearer HMAC dérivé du jeton maître, corps ≤ 64 KiB, réponse 204) alimente le
+**même** buffer en `clipboard`/`recording`, sans double comptage.
 
-Limites des enregistrements : les fichiers restent locaux dans
-`/var/lib/vdi/recordings` (0700 `vdi-selkies`) ; le POC n'implémente ni export
-vers un stockage contrôlé, ni rétention 6 mois, ni lecture depuis le portail.
-Le contenu de l'enregistrement n'entre jamais dans les événements d'audit
-(seuls le basename, la taille et la durée transitent) ; comme toute source
-in-VM, il reste lisible par root dans la VM.
+Limites des enregistrements : les fichiers sont écrits localement dans
+`/var/lib/vdi/recordings` (0700 `vdi-selkies`), puis les segments finalisés
+sont téléversés vers le stockage objet configuré et consultables par
+l'opérateur via URL signée (voir `docs/stack/stack.md`). Le contenu de
+l'enregistrement n'entre jamais dans les événements d'audit (seuls le
+basename, la taille et la durée transitent) ; comme toute source in-VM, il
+reste lisible par root dans la VM.
 
 ## Format SIEM (JSONL sur stdout)
 
@@ -110,9 +113,9 @@ jq 'select(.msg=="transfer_audit" and .result=="rejected")'
 - `shell_fallback` est contournable sans root (`HISTFILE=`, autre shell,
   espace préfixe) : chaque event porte sa `source`, le SIEM ne doit
   jamais le traiter comme opposable.
-- `clipboard`/`exec`/`recording` sont opposables à kasm-user **non-root**
-  uniquement. Le webhook Selkies (stack `selkies`) est la source équivalente
-  au log DLP KasmVNC (stack `kasmvnc`) selon l'image du profil.
+- `clipboard`/`exec`/`recording` sont opposables à `<username>` **non-root**
+  uniquement. Le webhook Selkies est la source des événements `clipboard` et
+  `recording`.
 - Le guest ne peut pas forger `userId`/`sessionId` (écrasés serveur,
   testé) mais peut inonder : bornes + drop + compteur `dropped`.
 - Côté backend, le `userId` propriétaire (lecture VdiSession) n'est résolu
@@ -128,13 +131,11 @@ jq 'select(.msg=="transfer_audit" and .result=="rejected")'
 ```bash
 # Règle auditd (au build de l'image, sinon seuls clipboard + shell remontent)
 auditctl -a always,exit -F arch=b64 -S execve -k vdi-exec
-# Vérification manuelle sur VM : en kasm-user, `ls`, puis `ausearch -k vdi-exec`
+# Vérification manuelle sur VM : en tant que <username>, `ls`, puis `ausearch -k vdi-exec`
 ```
 
 Kill criteria (issue) : si l'utilisateur devenait root sans mitigation →
-D2 réduit à l'historique shell, assumé « indice » ; si une version
-KasmVNC renomme les clés DLP → retirer le bloc (le collecteur dégrade en
-silence, jamais d'échec), documenter ici ; si le format du webhook audit
-Selkies change (types d'événements, noms de champs) → le collecteur
+D2 réduit à l'historique shell, assumé « indice » ; si le format du webhook
+audit Selkies change (types d'événements, noms de champs) → le collecteur
 dégrade en silence (drop + compteur, jamais d'échec heartbeat) et ce
 document doit être mis à jour.

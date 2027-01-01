@@ -42,7 +42,7 @@ sans faire échouer un test unidirectionnel) casse bien la CI.
 `vdi_session_boot_latency_seconds` mesure de la création de la VMI (kubevirt)
 au **premier heartbeat réussi de l'agent invité**, pas seulement
 `status.phase=Running` — ce dernier ne couvre pas la fin du bootstrap
-cloud-init ni le démarrage de KasmVNC, donc sous-estimerait la latence perçue
+cloud-init ni le démarrage de Selkies, donc sous-estimerait la latence perçue
 par l'utilisateur.
 
 Le marqueur `status.firstAgentHeartbeatTime` (extension CRD `VdiSession`,
@@ -200,12 +200,12 @@ applicatif via `GET /nfs-quota`.
 
 Les événements d'accès aux données et d'actions sensibles (SNDS §7, palier 3) ne sont **pas** exposés via `/metrics` : ils sont nominatifs (`userId`, `ip`, `sessionId`) et soumis à rétention 6 mois. Voir `docs/audit.md` (socle #24) : horodatage NTP (7.4), pipeline SIEM (index `kube-vdi-audit-*` / `kube-vdi-export-*`), ILM 180 j et posture d'intégrité. En bref : le backend émet deux flux JSON Lines (`type: audit` et `type: export`) sur `stdout` par défaut, collectés par Fluent Bit/Vector vers le SIEM/ELK — `/metrics` reste anonyme par design.
 
-## Latence visuelle KasmVNC (hors instrumentation automatique)
+## Latence visuelle Selkies (hors instrumentation automatique)
 
-Le signal SPEC « latence visuelle : réponse clavier/souris KasmVNC ≥
+Le signal SPEC « latence visuelle : réponse clavier/souris Selkies ≥
 4.0/5.0 » est un score perceptuel, non mesurable côté serveur (le backend
 ne voit jamais les événements clavier/souris du client, qui transitent en
-WebSocket VNC opaque via le proxy). Il reste un signal **qualitatif**,
+WebSocket Selkies opaque via le proxy). Il reste un signal **qualitatif**,
 recueilli hors métriques Prometheus (retours utilisateurs / pilote), et
 n'a pas de contrepartie dans `/metrics`.
 

@@ -422,7 +422,7 @@ Dépannage :
 - **Phase 1 audit (issue #21) — LIVRÉ** : middleware `auditMiddleware` + writer async — 32 routes A/B/C/D, `FullPath` template, `anonymous` pour routes publiques, `AUDIT_LOG_PATH`/`AUDIT_BUFFER_SIZE`, `TRUSTED_PROXIES`, paire ouverture/fermeture `"started"` pour routes streaming (PR #25).
 - **Phase 1 export (issue #22) — LIVRÉ** : journal `type: "export"` distingué (`portal-backend/internal/api/export_log.go`) avec `volume_octets` (comptage streaming), `hash_sha256` (Tee SHA-256 sans buffer complet), `destinataire` (`userId` + `ip` + `sessionId`), `operatorId` (décisions admin), `result` (`success`/`partial`/`error`/`denied`) et `resource` (PR #26).
 - **Socle transverse (issue #24) — LIVRÉ (ce document)** : validation NTP, pipeline SIEM `audit`/`export` (+ repli `app`), rétention 6 mois prouvée, attestation d'intégrité.
-- **Phase 2 in-VM (issue #23)** : clipboard KasmVNC DLP, `auditd`/historique shell, transferts CAP-22 — remontée via jambe heartbeat sortante de l'agent invité, preuve = journal backend, indices = sources in-VM contournables si root.
+- **Phase 2 in-VM (issue #23)** : clipboard et enregistrements via webhook Selkies, `auditd`/historique shell, transferts CAP-22 — remontée via jambe heartbeat sortante de l'agent invité, preuve = journal backend, indices = sources in-VM contournables si root.
 - **Kill criteria socle** : si aucune cible SIEM ne garantit l'intégrité → basculer sur chaînage local + stockage WORM.
 
 ## Journal d'export — schéma et exploitation (Phase 1, issue #22)
