@@ -33,6 +33,9 @@ func writeUserEnvScript(t *testing.T, envPath string) string {
 // /etc/vdi-env, and a value that contains a command substitution must be
 // exported LITERALLY - sourcing the file would have executed it in every
 // login shell of the account.
+//
+// The env file is chowned to the running uid so the ownership guard passes
+// exactly as it does for <username> in the guest.
 func TestUserEnvScript_ExportsUserVariablesWithoutExecutingThem(t *testing.T) {
 	canary := filepath.Join(t.TempDir(), "pwned")
 	envPath := filepath.Join(t.TempDir(), "vdi-env")
@@ -56,7 +59,6 @@ func TestUserEnvScript_ExportsUserVariablesWithoutExecutingThem(t *testing.T) {
 	if err != nil {
 		t.Fatalf("profile snippet failed: %v\n%s", err, out)
 	}
-
 	got := strings.Split(strings.TrimRight(out, "\n"), "\n")
 	want := []string{
 		"secret-token",
@@ -82,11 +84,42 @@ func TestUserEnvScript_ExportsUserVariablesWithoutExecutingThem(t *testing.T) {
 	}
 }
 
-// TestUserEnvScript_UnreadableOrMissingFileIsSilent covers the other half of
-// the contract: /etc/vdi-env is 0600 <username>:<username>, so a shell running
-// as root or as any other account must load nothing AND print nothing (no
-// error on stderr, no non-zero status).
-func TestUserEnvScript_UnreadableOrMissingFileIsSilent(t *testing.T) {
+// TestUserEnvScript_OnlyTheOwnerLoadsIt is the leakage half of the contract:
+// /etc/vdi-env is 0600 <username>:<username>, but root passes `[ -r ]` on
+// anything - so a readability-only guard would export the user's secrets into
+// every root login shell (`sudo -i`, `su -`). The snippet must therefore key
+// on OWNERSHIP and stay completely silent for any other uid: nothing exported,
+// nothing on stderr, and the caller's shell keeps running.
+func TestUserEnvScript_OnlyTheOwnerLoadsIt(t *testing.T) {
+	// The ownership guard is proven with a `stat` stub rather than a real
+	// chown: an unprivileged CI runner cannot chown to another uid, and the
+	// point of the test is what the snippet DOES when the owner differs.
+	t.Run("file owned by another uid", func(t *testing.T) {
+		envPath := filepath.Join(t.TempDir(), "vdi-env")
+		if err := os.WriteFile(envPath, []byte("API_TOKEN=\"secret\"\n"), 0o600); err != nil {
+			t.Fatalf("write vdi-env: %v", err)
+		}
+		// stat reports uid 0 (root) - the file IS readable by root, which is
+		// exactly the case a `[ -r ]`-only guard would let through.
+		binDir := t.TempDir()
+		statStub := "#!/bin/sh\necho 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, "stat"), []byte(statStub), 0o755); err != nil {
+			t.Fatalf("write stat stub: %v", err)
+		}
+		script := writeUserEnvScript(t, envPath)
+
+		out, err := shEvalIn(t, binDir, `. `+script+`; printf 'TOKEN=[%s]\n' "${API_TOKEN}"; echo SURVIVED`)
+		if err != nil {
+			t.Fatalf("a foreign-owned /etc/vdi-env must not fail the shell: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "TOKEN=[]") {
+			t.Errorf("a non-owner must load nothing (root can read the file but must not inherit the secrets), got:\n%s", out)
+		}
+		if !strings.Contains(out, "SURVIVED") {
+			t.Errorf("the snippet must never exit the shell it is sourced from, got:\n%s", out)
+		}
+	})
+
 	t.Run("unreadable", func(t *testing.T) {
 		envPath := filepath.Join(t.TempDir(), "vdi-env")
 		if err := os.WriteFile(envPath, []byte("API_TOKEN=\"secret\"\n"), 0o000); err != nil {
@@ -94,12 +127,15 @@ func TestUserEnvScript_UnreadableOrMissingFileIsSilent(t *testing.T) {
 		}
 		script := writeUserEnvScript(t, envPath)
 
-		out, err := shEval(t, `. `+script+`; printf 'TOKEN=[%s]\n' "${API_TOKEN}"`)
+		out, err := shEval(t, `. `+script+`; printf 'TOKEN=[%s]\n' "${API_TOKEN}"; echo SURVIVED`)
 		if err != nil {
 			t.Fatalf("an unreadable /etc/vdi-env must not fail the login shell: %v\n%s", err, out)
 		}
 		if !strings.Contains(out, "TOKEN=[]") {
 			t.Errorf("no variable may be exported from an unreadable file, got:\n%s", out)
+		}
+		if !strings.Contains(out, "SURVIVED") {
+			t.Errorf("the snippet must never exit the shell it is sourced from, got:\n%s", out)
 		}
 	})
 
@@ -151,7 +187,18 @@ func TestBashrcUserEnvHook_IsIdempotent(t *testing.T) {
 // shEval runs a /bin/sh -c snippet and returns its combined output.
 func shEval(t *testing.T, script string) (string, error) {
 	t.Helper()
+	return shEvalIn(t, "", script)
+}
+
+// shEvalIn is shEval with a PATH prefix, so a test can shadow a helper
+// binary (stat, id, …) without touching the real one.
+func shEvalIn(t *testing.T, pathPrefix, script string) (string, error) {
+	t.Helper()
 	//nolint:gosec // G204: /bin/sh -c on a snippet this test just built
-	out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput()
+	cmd := exec.Command("/bin/sh", "-c", script)
+	if pathPrefix != "" {
+		cmd.Env = append(os.Environ(), "PATH="+pathPrefix+":"+os.Getenv("PATH"))
+	}
+	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

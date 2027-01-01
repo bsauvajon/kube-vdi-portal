@@ -1028,18 +1028,25 @@ func clusterDNSAddr() string {
 //     installed as /etc/profile.d/vdi-env.sh AND appended to /etc/bash.bashrc,
 //     with an idempotence guard so a reboot does not stack copies.
 //
-// The file is only readable by <username>, so a login shell running as
-// another account (or root) reads nothing and stays silent: the guard below
-// is on readability, not on existence. The snippet itself carries no secret
-// and is written 0644 root:root, not deferred (it depends on no account).
+// The file is 0600 <username>:<username>, and the guard below checks
+// OWNERSHIP, not mere readability: root passes `[ -r ]` on anything, so a
+// readability-only guard would let a root login shell (or `sudo -i`) export the
+// user's secrets into root's environment. Only the account that owns the file
+// loads it; every other uid - root included - loads nothing and stays silent.
+// A missing file (or an unavailable `stat`) fails the guard, so nothing is
+// loaded and no error is printed. The snippet contains no `return`/`exit`
+// because it is SOURCED by /etc/profile and /etc/bash.bashrc: exiting there
+// would kill the user's login shell. The snippet itself carries no secret and
+// is written 0644 root:root, not deferred (it depends on no account).
 func guestUserEnvScript() string {
 	return `#!/bin/sh
 # kube-vdi (chantier 1): export the session user's own variables and
 # env-style user secrets from /etc/vdi-env (0600 <username>:<username>).
-# Readable by <username> only - any other account loads nothing here.
+# Loaded ONLY by the account that owns the file: root can read it too, and
+# must not inherit the user's secrets.
 # Values are parsed, never sourced: a secret containing $(...) must not
-# execute in the user's shells.
-if [ -r /etc/vdi-env ]; then
+# execute in the user's shells. This file is sourced, so it never exits.
+if [ -r /etc/vdi-env ] && [ "$(id -u)" = "$(stat -c %u /etc/vdi-env 2>/dev/null)" ]; then
   while IFS= read -r __vdi_line || [ -n "$__vdi_line" ]; do
     case "$__vdi_line" in
       ''|'#'*) continue ;;
