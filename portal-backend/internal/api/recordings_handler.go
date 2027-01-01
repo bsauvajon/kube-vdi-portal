@@ -440,6 +440,10 @@ func ListOperatorRecordings(c *gin.Context) {
 			if sessionFilter != "" && session != sessionFilter {
 				continue
 			}
+			// Ceph RGW and AWS S3 ignore MinIO's `metadata=true` listing
+			// extension: hydrate the x-amz-meta-* values with one HEAD per
+			// object whose listing carried none (bounded by the 100-row page).
+			obj = hydrateRecordingMetadata(ctx, obj)
 			if uploadedAt := parseRecordingTime(obj.UserMetadata["uploaded-at"]); !uploadedAt.IsZero() {
 				if !from.IsZero() && uploadedAt.Before(from) {
 					continue
@@ -481,6 +485,27 @@ func ListOperatorRecordings(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"data": rows, "nextToken": nextToken})
+}
+
+// hydrateRecordingMetadata fills in the metadata-derived fields of a listing
+// row when ListObjectsV2 returned no user metadata (Ceph RGW / AWS S3). The
+// at-most-one Stat per listed object is bounded by the page size (≤ 100).
+func hydrateRecordingMetadata(ctx context.Context, obj recordings.ObjectInfo) recordings.ObjectInfo {
+	if len(obj.UserMetadata) > 0 {
+		return obj
+	}
+	info, err := RecordingsStore.Stat(ctx, obj.Key)
+	if err != nil {
+		slog.Warn("operator recordings listing: metadata stat failed", "key", obj.Key, "error", err)
+		return obj
+	}
+	if len(info.UserMetadata) > 0 {
+		obj.UserMetadata = info.UserMetadata
+	}
+	if obj.Size == 0 && info.Size > 0 {
+		obj.Size = info.Size
+	}
+	return obj
 }
 
 func parseRecordingTime(raw string) time.Time {

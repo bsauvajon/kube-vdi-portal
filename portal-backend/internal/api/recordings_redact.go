@@ -47,9 +47,22 @@ func isRecordingsPath(path string) bool {
 		strings.HasPrefix(path, recordingsListPath+"/")
 }
 
-// stripQueryToken removes every `token` parameter from a raw query string,
-// leaving the other parameters (and their order) untouched. A key that merely
-// ENDS in "token" (`pageToken`) is preserved.
+// queryKey returns the URL-decoded parameter name of a raw query component.
+// Decoding is required: `%74oken` is the same parameter as `token` for
+// net/url (and therefore for gin's c.Query), so comparing the raw key would
+// let the credential bypass the scrub and reach the access log.
+func queryKey(part string) string {
+	rawKey, _, _ := strings.Cut(part, "=")
+	if decoded, err := url.QueryUnescape(rawKey); err == nil {
+		return decoded
+	}
+	return rawKey
+}
+
+// stripQueryToken removes every `token` parameter (including a percent-encoded
+// key that decodes to `token`) from a raw query string, leaving the other
+// parameters (and their order) untouched. A key that merely ENDS in "token"
+// (`pageToken`) is preserved.
 func stripQueryToken(rawQuery string) string {
 	if rawQuery == "" {
 		return ""
@@ -60,7 +73,7 @@ func stripQueryToken(rawQuery string) string {
 		if p == "" {
 			continue
 		}
-		if key, _, _ := strings.Cut(p, "="); key == "token" {
+		if queryKey(p) == "token" {
 			continue
 		}
 		kept = append(kept, p)
@@ -74,7 +87,7 @@ func stripQueryToken(rawQuery string) string {
 func queryToken(rawQuery string) string {
 	for _, p := range strings.Split(rawQuery, "&") {
 		key, value, ok := strings.Cut(p, "=")
-		if !ok || key != "token" {
+		if !ok || key == "" || queryKey(p) != "token" {
 			continue
 		}
 		if decoded, err := url.QueryUnescape(value); err == nil {

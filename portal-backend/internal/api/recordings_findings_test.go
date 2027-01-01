@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -198,14 +199,87 @@ func TestAgentRecordingUpload_Idempotent200IsAudited(t *testing.T) {
 	}
 }
 
-// --- listing without object metadata (F3, handler side) ---
+// --- listing without metadata in the ListObjectsV2 response (F3 / I1) ---
 
-// When the store returns no user metadata at all (Ceph RGW / AWS S3 do not
-// return the MinIO extension unless metadata=true is requested), the listing
-// must still answer a usable JSON body: key-derived fields are always present
-// and the metadata-derived ones are empty rather than breaking the page.
-func TestListOperatorRecordings_ListingWithoutMetadataStillReturnsRows(t *testing.T) {
+// Ceph RGW (the production target) and AWS S3 ignore MinIO's `metadata=true`
+// listing extension: ListObjectsV2 returns keys and sizes only, while a HEAD
+// (Stat) on the object still carries the x-amz-meta-* headers. The operator
+// listing must hydrate the metadata with Stat so username/sha256/uploadedAt/
+// durationSeconds are populated and the from/to filters actually filter.
+func TestListOperatorRecordings_HydratesMetadataFromStatWhenListingReturnsNone(t *testing.T) {
 	fake := withFakeRecordingsStore(t)
+	fake.stripListMetadata = true
+	ns := HashUserNamespace("alice")
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	recentAt := now.Add(-2 * time.Hour)
+	oldAt := now.Add(-48 * time.Hour)
+	sha := strings.Repeat("b", 64)
+
+	seed := func(filename string, uploadedAt time.Time) {
+		fake.seed(recordings.ObjectKey(ns, "s1", filename), []byte("video"), map[string]string{
+			"username":         "alice",
+			"session":          "s1",
+			"filename":         filename,
+			"sha256":           sha,
+			"uploaded-at":      uploadedAt.Format(time.RFC3339),
+			"duration-seconds": "86.06",
+		}, uploadedAt)
+	}
+	recentFile := "s1-1798065964.mp4"
+	oldFile := "s1-1798061000.mp4"
+	seed(recentFile, recentAt)
+	seed(oldFile, oldAt)
+
+	r := SetupRouter()
+	w := operatorRecordingsRequest(t, r, "/api/v1/operator/recordings?userId=alice", "brice")
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	rows := decodeRecordingRows(t, w)
+	if len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2: %s", len(rows), w.Body.String())
+	}
+	for _, row := range rows {
+		if row.Username != "alice" {
+			t.Errorf("row username = %q, want alice (hydrated from Stat)", row.Username)
+		}
+		if row.SHA256 != sha {
+			t.Errorf("row sha256 = %q, want %q (hydrated from Stat)", row.SHA256, sha)
+		}
+		if row.DurationSeconds != 86.06 {
+			t.Errorf("row durationSeconds = %v, want 86.06 (hydrated from Stat)", row.DurationSeconds)
+		}
+		if row.UploadedAt == "" {
+			t.Errorf("row uploadedAt is empty, want the hydrated metadata value")
+		}
+		if row.SizeBytes != int64(len("video")) {
+			t.Errorf("row sizeBytes = %d, want %d", row.SizeBytes, len("video"))
+		}
+	}
+
+	// The from/to filters must actually filter once the metadata is hydrated.
+	from := url.QueryEscape(now.Add(-24 * time.Hour).Format(time.RFC3339))
+	w = operatorRecordingsRequest(t, r, "/api/v1/operator/recordings?userId=alice&from="+from, "brice")
+	rows = decodeRecordingRows(t, w)
+	if len(rows) != 1 || rows[0].Filename != recentFile {
+		t.Fatalf("from filter returned %+v, want only the recent row", rows)
+	}
+
+	to := url.QueryEscape(now.Add(-24 * time.Hour).Format(time.RFC3339))
+	w = operatorRecordingsRequest(t, r, "/api/v1/operator/recordings?userId=alice&to="+to, "brice")
+	rows = decodeRecordingRows(t, w)
+	if len(rows) != 1 || rows[0].Filename != oldFile {
+		t.Fatalf("to filter returned %+v, want only the old row", rows)
+	}
+}
+
+// When neither the listing nor the object itself carries any metadata (an
+// object written before the metadata contract, or a store whose HEAD fails),
+// the listing must still answer a usable JSON body: key-derived fields are
+// always present and nothing breaks the page.
+func TestListOperatorRecordings_ListingWithoutAnyMetadataStillReturnsRows(t *testing.T) {
+	fake := withFakeRecordingsStore(t)
+	fake.stripListMetadata = true
 	ns := HashUserNamespace("alice")
 	filename := "s1-1798065964.mp4"
 	fake.seed(recordings.ObjectKey(ns, "s1", filename), []byte("x"), nil, time.Now().UTC())
@@ -226,8 +300,5 @@ func TestListOperatorRecordings_ListingWithoutMetadataStillReturnsRows(t *testin
 	row := resp.Data[0]
 	if row.Session != "s1" || row.Filename != filename || row.Namespace != ns {
 		t.Errorf("key-derived fields = %+v, want namespace/session/filename from the key", row)
-	}
-	if row.Username != "" || row.SHA256 != "" || row.UploadedAt != "" {
-		t.Errorf("metadata-derived fields = %+v, want empty", row)
 	}
 }

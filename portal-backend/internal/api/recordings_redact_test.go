@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,37 @@ func TestRecordingsListing_KeepsNonTokenQueryInTheAccessLog(t *testing.T) {
 	}
 }
 
+// A percent-encoded parameter key (`?%74oken=…`) is decoded by net/url into
+// the `token` parameter, so it must be scrubbed too — otherwise the credential
+// reaches the gin access log in clear.
+func TestRecordingContent_PercentEncodedTokenKeyIsScrubbedAndStillWorks(t *testing.T) {
+	fake := withFakeRecordingsStore(t)
+	t.Setenv("RECORDINGS_URL_SIGNING_KEY", "signing-key")
+	key := recordings.ObjectKey(HashUserNamespace("alice"), "s1", "s1-1798065964.mp4")
+	fake.seed(key, []byte("0123456789"), nil, time.Now().UTC())
+
+	token := issueTokenFor(t, nil, key, "view")
+	logBuf := captureAccessLog(t)
+
+	req, _ := http.NewRequest(http.MethodGet, "/api/v1/operator-recordings/content?%74oken="+url.QueryEscape(token), nil)
+	w := httptest.NewRecorder()
+	SetupRouter().ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d (%s)", w.Code, w.Body.String())
+	}
+	line := logBuf.String()
+	if !strings.Contains(line, "[GIN]") {
+		t.Fatalf("no [GIN] access-log line was produced, the probe would be vacuous: %q", line)
+	}
+	if strings.Contains(line, token) {
+		t.Errorf("the access log leaked the token via a percent-encoded key: %q", line)
+	}
+	if strings.Contains(line, "oken=") {
+		t.Errorf("the access log still carries the percent-encoded token parameter: %q", line)
+	}
+}
+
 func TestStripQueryToken_RemovesOnlyTheTokenParameter(t *testing.T) {
 	cases := map[string]string{
 		"token=abc":                     "",
@@ -137,6 +169,9 @@ func TestStripQueryToken_RemovesOnlyTheTokenParameter(t *testing.T) {
 		"":                              "",
 		"token":                         "",
 		"token=abc&token=def":           "",
+		"%74oken=abc":                   "",
+		"limit=5&%74oken=abc":           "limit=5",
+		"%74oken=abc&pageToken=x":       "pageToken=x",
 	}
 	for raw, want := range cases {
 		if got := stripQueryToken(raw); got != want {
@@ -154,6 +189,8 @@ func TestQueryToken_DecodesAndIgnoresOtherKeys(t *testing.T) {
 		"":                    "",
 		"token":               "",
 		"token=abc&token=def": "abc",
+		"%74oken=abc":         "abc",
+		"%74oken=a%2Bb":       "a+b",
 	}
 	for raw, want := range cases {
 		if got := queryToken(raw); got != want {

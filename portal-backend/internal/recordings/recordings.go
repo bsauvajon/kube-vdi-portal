@@ -624,11 +624,12 @@ func (m *minioAPI) ListObjects(ctx context.Context, bucket, prefix, startAfter s
 	// The cursor is a KEY, not S3's opaque continuation token: callers stop
 	// mid-page when a server-side filter or the purge no longer needs the
 	// rest, so they must be able to resume strictly after a known key
-	// (StartAfter). WithMetadata is NOT optional: minio.Core.ListObjectsV2
-	// hard-codes metadata=false, and without the `metadata=true` query
-	// parameter a non-MinIO endpoint (Ceph RGW, AWS S3) returns no user
-	// metadata at all — username, sha256, uploaded-at and duration-seconds
-	// then come back empty and the operator from/to filters never match.
+	// (StartAfter). WithMetadata is a MinIO extension: it makes listings on
+	// MinIO carry the x-amz-meta-* values in one round-trip, but Ceph RGW
+	// (the production target) and AWS S3 ignore the `metadata=true` query
+	// parameter and return none. The operator listing therefore hydrates
+	// missing metadata with a Stat (HEAD) per object, bounded by the page
+	// size; nothing here may rely on the listing carrying metadata on RGW.
 	// The iterator follows the server's own continuation token internally, so
 	// a page truncated by S3's own limits is completed transparently; the
 	// loop below stops as soon as one key beyond the page size is observed.

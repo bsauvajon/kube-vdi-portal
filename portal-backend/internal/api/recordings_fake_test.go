@@ -40,6 +40,10 @@ type fakeRecordingsStore struct {
 	gets []fakeGetCall
 	// deletes records every deleted key.
 	deletes []string
+	// stripListMetadata reproduces Ceph RGW / AWS S3, which ignore MinIO's
+	// `metadata=true` listing extension: List returns no UserMetadata even
+	// though Stat on the same object does.
+	stripListMetadata bool
 }
 
 type fakePutCall struct {
@@ -254,11 +258,15 @@ func (f *fakeRecordingsStore) List(_ context.Context, prefix, startAfter string,
 	page := recordings.ListPage{}
 	for _, key := range keys[start:end] {
 		obj := f.objects[key]
+		meta := obj.userMetadata
+		if f.stripListMetadata {
+			meta = nil
+		}
 		page.Objects = append(page.Objects, recordings.ObjectInfo{
 			Key:          key,
 			Size:         int64(len(obj.data)),
 			LastModified: obj.lastModified,
-			UserMetadata: obj.userMetadata,
+			UserMetadata: meta,
 		})
 	}
 	page.NextContinuationToken = next
