@@ -370,7 +370,7 @@ func TestCreateVdiBatchJob_KnownProfileNameAccepted(t *testing.T) {
 	r := SetupRouter()
 
 	store.mu.Lock()
-	store.profiles["gpu-training"] = map[string]interface{}{"image": "kasmweb/cuda:1.14.0"}
+	store.profiles["gpu-training"] = map[string]interface{}{"image": "registry.local/cuda:1.14.0"}
 	store.mu.Unlock()
 
 	body := map[string]string{

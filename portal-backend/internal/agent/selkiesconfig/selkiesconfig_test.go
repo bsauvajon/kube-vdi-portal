@@ -91,7 +91,7 @@ func TestApply_WritesEnvAndUnits_NoMasterInArgv(t *testing.T) {
 		t.Error("unit must use EnvironmentFile")
 	}
 	if !strings.Contains(unit, "User=vdi-selkies") {
-		t.Error("selkies must not run as kasm-user")
+		t.Error("selkies must run as the vdi-selkies technical account, not the desktop login")
 	}
 	if fi, err := os.Stat(envPath); err != nil {
 		t.Errorf("stat env: %v", err)
@@ -152,7 +152,8 @@ func TestApply_ClipboardToggleChangesHashAndFlag(t *testing.T) {
 }
 
 func TestAuditToken_Deterministic(t *testing.T) {
-	if AuditToken("m") != AuditToken("m") || AuditToken("m") == AuditToken("n") {
+	first, second, other := AuditToken("m"), AuditToken("m"), AuditToken("n")
+	if first != second || first == other {
 		t.Fatal("AuditToken must be deterministic HMAC")
 	}
 }

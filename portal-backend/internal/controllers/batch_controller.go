@@ -365,7 +365,7 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 // batchEnvLines are the /etc/vdi-env lines a headless batch VMI's agent
 // needs. AGENT_SECRET/VDI_SESSION_NAMESPACE/VDI_SESSION_NAME are mandatory -
 // cmd/kube-vdi-agent/main.go's loadConfig() errors out otherwise and the
-// logstream leg never starts. There is deliberately no VDI_VNC_TOKEN, no
+// logstream leg never starts. There is deliberately no desktop account token, no
 // DISPLAY/XAUTHORITY: none of that makes sense on a headless VMI.
 func (c *BatchController) batchEnvLines(ctx context.Context, namespace, name string, spec batchJobSpec, agentSecretValue string) []string {
 	return []string{
@@ -376,7 +376,7 @@ func (c *BatchController) batchEnvLines(ctx context.Context, namespace, name str
 		fmt.Sprintf("VDI_USER_ID=%q", spec.User),
 		fmt.Sprintf("VDI_USERNAME=%q", spec.Username),
 		// Switches the agent into headless mode (cmd/kube-vdi-agent/main.go):
-		// no KasmVNC, no activity leg, logstream leg active.
+		// no desktop, no activity leg, logstream leg active.
 		`VDI_BATCH_MODE="true"`,
 		fmt.Sprintf("VDI_BATCH_LOG_PATH=%q", DefaultBatchLogPath),
 	}

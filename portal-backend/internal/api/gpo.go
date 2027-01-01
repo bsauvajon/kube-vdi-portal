@@ -33,7 +33,7 @@ type EffectivePolicy struct {
 	// RecordingEnabled drives the Selkies session recorder on the guest agent
 	// (chantier 3). The built-in default is TRUE: an unconfigured deployment
 	// records its sessions (SNDS traceability) and an operator opts out
-	// explicitly. KasmVNC has no recorder, so this field is a no-op there.
+	// explicitly.
 	RecordingEnabled        bool
 	AutoApproveMaxSizeBytes int64
 	SensitiveFilePatterns   []string

@@ -48,7 +48,7 @@ type batchCloudInitOptions struct {
 // buildBatchCloudInitUserData builds the #cloud-config userData delivered to
 // a headless batch VMI. It shares its bootstrap primitives (NFS home mount,
 // guest account creation, /etc/vdi/agent.env + /etc/vdi-env, kube-vdi-agent
-// unit) with buildCloudInitUserData, but never starts KasmVNC and runs the
+// unit) with buildCloudInitUserData, but never starts the desktop and runs the
 // user's command through a dedicated oneshot systemd unit instead of a login
 // session.
 func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
@@ -90,13 +90,10 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 	// reached. The DNS block is also wrapped in a subshell so its exits can
 	// never terminate the rest of the bootcmd script either.
 	//
-	// The batch VMI creates its account unconditionally, even when the backend
-	// runs with VDI_DESKTOP_STACK=kasmvnc (chantier 1 re-review C7): no stack
-	// is projected to a headless guest (batchEnvLines carries no
-	// VDI_DESKTOP_STACK), and cmd/kube-vdi-agent wires NO kasmconfig leg in
-	// batch mode - so nothing ever creates or remaps kasm-user there and the
-	// uid/gid 1000 collision the desktop path must avoid cannot happen. The
-	// job's `runuser -u <username>` requires the account to exist.
+	// The batch VMI creates its account unconditionally: no desktop stack is
+	// projected to a headless guest, and the agent wires NO desktop config
+	// leg in batch mode. The job's `runuser -u <username>` requires the
+	// account to exist.
 	config := CloudInitConfig{
 		BootCmd: []string{guestGroupBootCmd(opts.Username, opts.GID), "(" + clusterLocalResolvedFix(clusterDNSAddr()) + "\n)"},
 		Mounts: [][]string{

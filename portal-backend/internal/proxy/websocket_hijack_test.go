@@ -29,20 +29,13 @@ func init() {
 }
 
 func TestHijackVncConnection_Integration(t *testing.T) {
-	// 1. Setup mock VNC WebSocket server (KasmVNC stub)
+	// 1. Setup mock Selkies WebSocket server (TLS stub)
 	upgraderMock := websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 
 	targetReceivedMsg := make(chan string, 1)
 	vncServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Verify Basic Auth
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Basic ") {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
 		conn, err := upgraderMock.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -197,12 +190,6 @@ func TestHijackVncConnection_CrossClusterTunnelMode(t *testing.T) {
 	upgraderMock := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 	targetReceivedMsg := make(chan string, 1)
 	vncServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "Basic ") {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
 		conn, err := upgraderMock.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -239,11 +226,11 @@ func TestHijackVncConnection_CrossClusterTunnelMode(t *testing.T) {
 	agent := dialFakeAgent(t, tunnelSrv)
 	time.Sleep(50 * time.Millisecond)
 
-	// Fake workload-agent: on DIAL_REQ, dial the real VNC-like TLS server
+	// Fake workload-agent: on DIAL_REQ, dial the real Selkies-like TLS server
 	// above and relay DATA/CLOSE Packets bidirectionally, exactly as
 	// cmd/workload-agent/main.go's runConnection does in production. The
 	// dial is plain TCP, not TLS: the agent is a pure byte relay, and TLS
-	// terminates end-to-end between the backend's dialer and the VNC
+	// terminates end-to-end between the backend's dialer and the Selkies
 	// server, tunneled as opaque bytes over the Packet protocol.
 	go func() {
 		req := readPacket(t, agent)

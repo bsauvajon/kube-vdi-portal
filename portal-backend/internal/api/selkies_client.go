@@ -19,7 +19,7 @@ import (
 // le tunnel workload-agent (même choix que le proxy VNC).
 func newSelkiesClient(ip string, port int64, masterToken, subfolder string) *selkies.Client {
 	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // trust réseau/NetworkPolicy, comme KasmVNC
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // trust réseau/NetworkPolicy (invité, certificat auto-signé)
 		DialContext:     (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 	}
 	if CrossClusterModeEnabled() {

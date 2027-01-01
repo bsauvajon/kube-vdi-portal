@@ -703,13 +703,15 @@ func TestVdiSessionVncAuthAndOwnership(t *testing.T) {
 		t.Errorf("Expected 403 Forbidden for wrong user ownership, got %d. Body: %s", wC.Code, wC.Body.String())
 	}
 
-	// Case D1: Standard HTTP GET without trailing slash -> 302 Redirect
+	// Case D1: Standard HTTP GET without trailing slash also goes straight to
+	// the Selkies proxy (no separate /vnc -> /vnc/ redirect) -> 502 while the
+	// target is unreachable.
 	reqD1, _ := http.NewRequest("GET", "/api/v1/vdi-sessions/test-vnc-session/vnc?token=mock-token-brice", nil)
 	wD1 := httptest.NewRecorder()
 	r.ServeHTTP(wD1, reqD1)
 
-	if wD1.Code != http.StatusFound {
-		t.Errorf("Expected 302 Found for redirect, got %d. Body: %s", wD1.Code, wD1.Body.String())
+	if wD1.Code != http.StatusBadGateway {
+		t.Errorf("Expected 502 Bad Gateway for proxied /vnc, got %d. Body: %s", wD1.Code, wD1.Body.String())
 	}
 
 	// Case D2: Standard HTTP GET with trailing slash -> 502 Bad Gateway (connection refused to target IP 127.0.0.1:8443)
@@ -841,7 +843,7 @@ func TestGenerateVncSessionToken(t *testing.T) {
 	req2, _ := http.NewRequest("GET", "/api/v1/vdi-sessions/test-token-session/vnc/?token="+tokenStr, nil)
 	w2 := httptest.NewRecorder()
 	r.ServeHTTP(w2, req2)
-	// Since 127.0.0.1:8443 is not running KasmVNC in test, proxying will try to connect and return 502 Bad Gateway.
+	// Since 127.0.0.1:8443 is not running Selkies in test, proxying will try to connect and return 502 Bad Gateway.
 	// But it means OIDC middleware successfully authorized it! (If unauthorized, it would return 401).
 	if w2.Code != http.StatusBadGateway {
 		t.Errorf("Expected 502 Bad Gateway for successful authorization but failed target connection, got %d. Body: %s", w2.Code, w2.Body.String())
@@ -1070,7 +1072,6 @@ func TestGetVdiSessionStatus_LiveReportsVMI(t *testing.T) {
 
 func TestCreateVdiSession_MockDesktopStackSelkiesHidesMasterToken(t *testing.T) {
 	ClearMockStore()
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 	r := SetupRouter()
 
 	reqBody := map[string]string{
@@ -1140,7 +1141,6 @@ func TestCreateVdiSession_MockDesktopStackSelkiesHidesMasterToken(t *testing.T) 
 
 func TestCreateVdiSession_MockDesktopStackDefaultsSelkies(t *testing.T) {
 	ClearMockStore()
-	t.Setenv("VDI_DESKTOP_STACK", "")
 	r := SetupRouter()
 
 	reqBody := map[string]string{
@@ -1172,46 +1172,6 @@ func TestCreateVdiSession_MockDesktopStackDefaultsSelkies(t *testing.T) {
 	}
 	if tok == "" {
 		t.Errorf("Expected a selkiesMasterToken on the default selkies mock session")
-	}
-}
-
-func TestCreateVdiSession_MockDesktopStackKasmVNCRollback(t *testing.T) {
-	ClearMockStore()
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-	r := SetupRouter()
-
-	reqBody := map[string]string{
-		"name":         "kasmvnc-mock-session",
-		"profileName":  "golang-dev-standard",
-		"resourceTier": "Standard",
-	}
-	bodyBytes, _ := json.Marshal(reqBody)
-	req, _ := http.NewRequest("POST", "/api/v1/vdi-sessions", bytes.NewBuffer(bodyBytes))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-User-Id", "alex")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("Expected 201, got %d: %s", w.Code, w.Body.String())
-	}
-
-	key := HashUserNamespace("alex") + "/kasmvnc-mock-session"
-	store.mu.RLock()
-	sess, ok := store.sessions[key]
-	_, hasToken := sess["selkiesMasterToken"]
-	var stack interface{}
-	if ok {
-		stack = sess["desktopStack"]
-	}
-	store.mu.RUnlock()
-	if !ok {
-		t.Fatalf("Expected mock session to exist")
-	}
-	if stack != "kasmvnc" {
-		t.Errorf("desktopStack = %v, want kasmvnc", stack)
-	}
-	if hasToken {
-		t.Errorf("Expected no selkiesMasterToken on kasmvnc mock session")
 	}
 }
 
@@ -1282,7 +1242,6 @@ func postVncToken(t *testing.T, r http.Handler, name, userID string) *httptest.R
 func TestGenerateVncSessionToken_SelkiesProvisionsSessionToken(t *testing.T) {
 	ClearMockStore()
 	t.Cleanup(ClearMockStore)
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 	oldDynamic := DynamicClient
 	DynamicClient = nil
 	t.Cleanup(func() { DynamicClient = oldDynamic })
@@ -1327,46 +1286,6 @@ func TestGenerateVncSessionToken_SelkiesProvisionsSessionToken(t *testing.T) {
 	}
 	if got, ok := TokenVerifier.ValidateVisualTokenNoConsume(visualToken, name); !ok || got != userID {
 		t.Fatalf("visual token not registered for %q: user=%q ok=%v", userID, got, ok)
-	}
-}
-
-func TestGenerateVncSessionToken_KasmVNCOmitsSelkiesToken(t *testing.T) {
-	ClearMockStore()
-	t.Cleanup(ClearMockStore)
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-	oldDynamic := DynamicClient
-	DynamicClient = nil
-	t.Cleanup(func() { DynamicClient = oldDynamic })
-
-	r := SetupRouter()
-	userID := "brice"
-	name := "kasmvnc-mock-token-session"
-	store.mu.Lock()
-	store.sessions[HashUserNamespace(userID)+"/"+name] = map[string]interface{}{
-		"id":           name,
-		"user":         userID,
-		"status":       v1alpha1.VdiSessionStatusRunning,
-		"desktopStack": "kasmvnc",
-	}
-	store.mu.Unlock()
-
-	w := postVncToken(t, r, name, userID)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
-	}
-	var resp map[string]interface{}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	data, ok := resp["data"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("missing data object in response: %v", resp)
-	}
-	if _, present := data["selkiesToken"]; present {
-		t.Errorf("kasmvnc response must not include selkiesToken: %v", data)
-	}
-	if token, _ := data["token"].(string); token == "" {
-		t.Fatalf("expected visual token string, got %v", data)
 	}
 }
 
@@ -1454,37 +1373,6 @@ func TestGenerateVncSessionToken_LiveSelkiesProvisionsSessionToken(t *testing.T)
 	}
 	if got, ok := TokenVerifier.ValidateVisualTokenNoConsume(visualToken, name); !ok || got != userID {
 		t.Fatalf("visual token not registered for %q: user=%q ok=%v", userID, got, ok)
-	}
-}
-
-func TestGenerateVncSessionToken_LiveKasmVNCOmitsSelkiesToken(t *testing.T) {
-	ClearMockStore()
-	t.Cleanup(ClearMockStore)
-	const userID = "brice"
-	const name = "kasmvnc-live-session"
-	namespace := HashUserNamespace(userID)
-
-	session := vncTokenSelkiesSessionObject(namespace, name, userID, 6901)
-	if err := unstructured.SetNestedField(session.Object, "kasmvnc", "status", "desktopStack"); err != nil {
-		t.Fatalf("set desktopStack: %v", err)
-	}
-	newVncTokenFakeClient(t, session)
-	r := SetupRouter()
-
-	w := postVncToken(t, r, name, userID)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
-	}
-	var resp map[string]interface{}
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	data, _ := resp["data"].(map[string]interface{})
-	if _, present := data["selkiesToken"]; present {
-		t.Errorf("kasmvnc response must not include selkiesToken: %v", data)
-	}
-	if token, _ := data["token"].(string); token == "" {
-		t.Fatalf("expected visual token string, got %v", data)
 	}
 }
 

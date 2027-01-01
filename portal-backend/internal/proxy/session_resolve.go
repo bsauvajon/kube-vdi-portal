@@ -8,7 +8,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
@@ -17,12 +16,11 @@ import (
 // sessionTarget is the resolved, ownership-checked view of a VdiSession
 // needed to dial into its VM.
 type sessionTarget struct {
-	Namespace    string
-	Name         string
-	IP           string
-	VncPort      int64
-	VncToken     string
-	DesktopStack string
+	Namespace string
+	Name      string
+	IP        string
+	VncPort   int64
+	VncToken  string
 }
 
 var (
@@ -40,12 +38,11 @@ var (
 // The namespace is ALWAYS derived from the authenticated identity, never
 // from request-controlled input - this is the inter-user isolation invariant.
 //
-// VncToken is returned as-is, possibly empty: requiring a non-empty VNC
-// token is a VNC-specific rule, enforced by HijackVncConnection, not by this
-// shared resolver (the application-port proxy has no such requirement).
+// VncToken is returned as-is, possibly empty (Selkies does not require it);
+// the application-port proxy has no such requirement either.
 func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarget, error) {
 	namespace := security.HashUserNamespace(userID)
-	target := sessionTarget{Namespace: namespace, Name: name, VncPort: 8443, DesktopStack: desktop.StackKasmVNC}
+	target := sessionTarget{Namespace: namespace, Name: name, VncPort: 8443}
 
 	liveClient := getDynamicClient()
 	if liveClient != nil {
@@ -80,9 +77,6 @@ func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarg
 		vncToken, _, _ := unstructured.NestedString(session.Object, "status", "vncToken")
 		target.VncToken = vncToken
 
-		if stack, found, _ := unstructured.NestedString(session.Object, "status", "desktopStack"); found && stack != "" {
-			target.DesktopStack = stack
-		}
 		return target, nil
 	}
 
@@ -121,8 +115,5 @@ func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarg
 	vncToken, _ := sess["vncToken"].(string)
 	target.VncToken = vncToken
 
-	if stack, ok := sess["desktopStack"].(string); ok && stack != "" {
-		target.DesktopStack = stack
-	}
 	return target, nil
 }

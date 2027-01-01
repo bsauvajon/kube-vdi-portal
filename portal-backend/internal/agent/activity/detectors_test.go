@@ -167,18 +167,15 @@ func TestParseScreenList(t *testing.T) {
 }
 
 // Chantier 1: the visual-idle detector's default XAUTHORITY points at the
-// guest login's own home, not the retired kasm-user.
+// guest login's own home.
 func TestXauthPath(t *testing.T) {
 	if got := xauthPath("alice"); got != "/home/alice/.Xauthority" {
 		t.Errorf("xauthPath(alice) = %q, want /home/alice/.Xauthority", got)
 	}
 }
 
-// Chantier 1 re-review (C7): the terminal detectors take the account to sudo
-// as, so on the KasmVNC rollback stack they can keep probing kasm-user (the
-// account kasmvnc.service runs as) even though Username names a login that
-// does not exist on the guest. The exec seam records the argv and returns
-// canned output so no sudo/tmux/screen is spawned.
+// The terminal detectors take the account to sudo as. The exec seam records
+// the argv and returns canned output so no sudo/tmux/screen is spawned.
 func TestDetectTerminalActive_RunsAsGivenAccount(t *testing.T) {
 	orig := execCommandContext
 	t.Cleanup(func() { execCommandContext = orig })
@@ -207,31 +204,25 @@ func TestDetectTerminalActive_RunsAsGivenAccount(t *testing.T) {
 		t.Errorf("screen argv = %v, want %v", argvs[1], wantScreen)
 	}
 
-	// Same call, KasmVNC-style: the home identity and the account the
-	// desktop runs as differ.
+	// A different account name is used verbatim.
 	argvs = nil
-	if _, err := detectTerminalActive(context.Background(), "kasm-user"); err != nil {
+	if _, err := detectTerminalActive(context.Background(), "bob"); err != nil {
 		t.Fatalf("detectTerminalActive: %v", err)
 	}
-	if len(argvs) != 2 || !reflect.DeepEqual(argvs[0], []string{"sudo", "-u", "kasm-user", "tmux", "list-panes", "-a", "-F", "#{pane_current_command}"}) {
-		t.Errorf("tmux argv = %v, want sudo -u kasm-user tmux list-panes -a -F #{pane_current_command}", argvs)
+	if len(argvs) != 2 || !reflect.DeepEqual(argvs[0], []string{"sudo", "-u", "bob", "tmux", "list-panes", "-a", "-F", "#{pane_current_command}"}) {
+		t.Errorf("tmux argv = %v, want sudo -u bob tmux list-panes -a -F #{pane_current_command}", argvs)
 	}
 }
 
-// Chantier 1 re-review (C7): Run() must wire SudoAccount - not Username -
-// into the default terminal detector, falling back to Username and then to
-// kasm-user. The exec seam records the argv so nothing real is spawned, and
-// the compute leg cancels the context after one iteration so Run returns.
-func TestRun_DefaultTerminalDetectorUsesSudoAccount(t *testing.T) {
+// Chantier 1: Run() must wire Username into the default terminal detector.
+// The exec seam records the argv so nothing real is spawned, and the compute
+// leg cancels the context after one iteration so Run returns.
+func TestRun_DefaultTerminalDetectorUsesUsername(t *testing.T) {
 	cases := map[string]struct {
-		username    string
-		sudoAccount string
-		want        string
+		username string
+		want     string
 	}{
-		"selkies: both the same":                   {username: "thomas", sudoAccount: "thomas", want: "thomas"},
-		"kasmvnc: split identities":                {username: "thomas", sudoAccount: "kasm-user", want: "kasm-user"},
-		"empty sudoAccount falls back to username": {username: "thomas", want: "thomas"},
-		"both empty fall back to kasm-user":        {want: "kasm-user"},
+		"configured login": {username: "thomas", want: "thomas"},
 	}
 
 	for name, tc := range cases {
@@ -248,13 +239,12 @@ func TestRun_DefaultTerminalDetectorUsesSudoAccount(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
 			Run(ctx, Config{
-				APIBase:     "http://127.0.0.1:1",
-				UserID:      "brice",
-				Name:        "session-test",
-				Username:    tc.username,
-				SudoAccount: tc.sudoAccount,
+				APIBase:  "http://127.0.0.1:1",
+				UserID:   "brice",
+				Name:     "session-test",
+				Username: tc.username,
 				// TerminalActive left nil: the default must be built from
-				// SudoAccount. The visual leg is unavailable and the compute
+				// Username. The visual leg is unavailable and the compute
 				// leg cancels the loop after the first pass, so only the
 				// terminal detector's argv is observed and no heartbeat is
 				// ever posted.

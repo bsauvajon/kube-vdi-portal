@@ -34,14 +34,13 @@ const (
 // immediately instead of backing off.
 var errUnauthorized = errors.New("agent credential rejected")
 
-// KasmConfig is the desired KasmVNC identity/credential state carried on the
-// heartbeat response (AD-4, Story 9.3), mirroring api.KasmConfig's JSON
-// shape. Kept as its own type here (not imported from the backend's api
-// package) since the guest agent must not depend on backend-internal code.
-type KasmConfig struct {
+// DesktopConfig is the desired Selkies desktop state carried on the
+// heartbeat response (AD-4), mirroring the backend's JSON shape. Kept as its
+// own type here (not imported from the backend's api package) since the guest
+// agent must not depend on backend-internal code.
+type DesktopConfig struct {
 	PosixUID           int64
 	PosixGID           int64
-	VncPassword        string
 	Resolution         string
 	SelkiesMasterToken string
 	ClipboardEnabled   bool
@@ -66,31 +65,22 @@ type GitAccess struct {
 	ExpiresAt time.Time
 }
 
-// Config identifies the VM to the backend and carries the clipboard-apply
-// seam Task 3 implements. Client defaults to a bounded http.Client if nil.
+// Config identifies the VM to the backend and carries the desktop-apply
+// seam. Client defaults to a bounded http.Client if nil.
 type Config struct {
 	APIBase   string
 	Namespace string
 	Name      string
 	Secret    string
 
-	// ApplyClipboard is called with the GPO clipboard policy on every
-	// successful heartbeat, along with the posix uid/gid whose KasmVNC
-	// desktop it must be applied against (Story 9.3's kasm-user account,
-	// identified by numeric id since usermod/groupmod may have renumbered
-	// it). May be nil (no-op), which callers should avoid in production but
-	// is convenient for tests that don't care about it.
-	ApplyClipboard func(enabled bool, posixUID, posixGID int64) error
-
-	// ApplyKasmConfig is called with the desired KasmVNC config on every
-	// successful heartbeat (AD-4). Like ApplyClipboard, it is never called
-	// when the poll itself failed - a fetch failure leaves whatever the
-	// guest last applied untouched (AC6), it doesn't invoke this with a
-	// zero-value KasmConfig.
-	ApplyKasmConfig func(KasmConfig) error
+	// ApplyDesktopConfig is called with the desired Selkies desktop config on
+	// every successful heartbeat (AD-4). It is never called when the poll
+	// itself failed - a fetch failure leaves whatever the guest last applied
+	// untouched (AC6), it doesn't invoke this with a zero-value config.
+	ApplyDesktopConfig func(DesktopConfig) error
 
 	// ApplyGitAccess is called with the transient git credential grant on
-	// every successful heartbeat (CAP-25). Like ApplyKasmConfig, it is never
+	// every successful heartbeat (CAP-25). Like ApplyDesktopConfig, it is never
 	// called when the poll itself failed - a network blip must not erase a
 	// still-valid cached credential. May be nil (no-op).
 	ApplyGitAccess func(GitAccess) error
@@ -203,26 +193,14 @@ func (r *Runner) Run(ctx context.Context) {
 			r.setToken(result.rotatedToken)
 		}
 
-		if r.cfg.ApplyClipboard != nil {
+		if r.cfg.ApplyDesktopConfig != nil {
 			// Never report a hash for a policy that failed to apply - a false
 			// "Synchronise" is worse than none, so appliedPolicyHash is only
 			// advanced on success, and left untouched (not reset) on failure
 			// since the previously-applied policy is still in effect.
-			if err := r.cfg.ApplyClipboard(result.clipboardEnabled, result.kasmConfig.PosixUID, result.kasmConfig.PosixGID); err != nil {
-				slog.Error("failed to apply clipboard policy", "error", err)
+			if err := r.cfg.ApplyDesktopConfig(result.desktopConfig); err != nil {
+				slog.Error("failed to apply Selkies desktop config", "error", err)
 			} else if result.policyHash != "" {
-				r.setPolicyHash(result.policyHash)
-			}
-		}
-
-		if r.cfg.ApplyKasmConfig != nil {
-			if err := r.cfg.ApplyKasmConfig(result.kasmConfig); err != nil {
-				slog.Error("failed to apply KasmVNC config", "error", err)
-			} else if r.cfg.ApplyClipboard == nil && result.policyHash != "" {
-				// Selkies stack: the policy rides ApplyKasmConfig (ApplyClipboard
-				// is nil), so a successful apply is what proves the policy is
-				// live. The KasmVNC path keeps its ApplyClipboard-based ack
-				// unchanged.
 				r.setPolicyHash(result.policyHash)
 			}
 		}
@@ -363,7 +341,6 @@ type heartbeatResponse struct {
 		ClipboardEnabled   bool   `json:"clipboardEnabled"`
 		PosixUID           int64  `json:"posixUid"`
 		PosixGID           int64  `json:"posixGid"`
-		VncPassword        string `json:"vncPassword"`
 		Resolution         string `json:"resolution"`
 		SelkiesMasterToken string `json:"selkiesMasterToken"`
 		PolicyHash         string `json:"policyHash"`
@@ -384,8 +361,8 @@ type heartbeatResponse struct {
 }
 
 // heartbeatRequest carries the previous cycle's successfully-applied
-// clipboard policy hash back to the backend (Story 7.5's sync-state), so it
-// is only ever sent once ApplyClipboard has confirmed the policy is live.
+// policy hash back to the backend (Story 7.5's sync-state), so it is only
+// ever sent once ApplyDesktopConfig has confirmed the policy is live.
 // Events carries best-effort in-VM trace events (SNDS §7 phase 2) for the
 // backend to validate and forward to the SIEM.
 type heartbeatRequest struct {
@@ -414,20 +391,18 @@ func collectEvents(source func() []audit.InVmEvent) (events []audit.InVmEvent) {
 }
 
 // heartbeatResult is sendHeartbeat's decoded response, grouped into a struct
-// (AD-4) rather than growing the positional return list further now that it
-// carries both the clipboard leg's and the KasmVNC leg's GPO data.
+// (AD-4) rather than growing the positional return list further.
 type heartbeatResult struct {
-	rotatedToken     string
-	clipboardEnabled bool
-	kasmConfig       KasmConfig
-	policyHash       string
-	gitAccess        GitAccess
+	rotatedToken  string
+	desktopConfig DesktopConfig
+	policyHash    string
+	gitAccess     GitAccess
 }
 
 // sendHeartbeat implements AC2's outbound poll against HandleAgentHeartbeat,
-// returning the rotated token (empty if unchanged) and the GPO data (both
-// clipboard and, per AD-4, KasmVNC config) from the response body.
-// appliedPolicyHash reports the last policy hash ApplyClipboard successfully
+// returning the rotated token (empty if unchanged) and the GPO data (the
+// Selkies desktop config) from the response body.
+// appliedPolicyHash reports the last policy hash ApplyDesktopConfig successfully
 // applied; empty (cold start, or last apply failed) sends no body.
 // events piggybacks best-effort in-VM traces (SNDS §7 phase 2); an empty
 // slice sends no events field, keeping legacy payloads byte-identical.
@@ -486,12 +461,10 @@ func sendHeartbeat(ctx context.Context, client *http.Client, apiBase, token, app
 	}
 
 	return heartbeatResult{
-		rotatedToken:     rotated,
-		clipboardEnabled: hr.Data.ClipboardEnabled,
-		kasmConfig: KasmConfig{
+		rotatedToken: rotated,
+		desktopConfig: DesktopConfig{
 			PosixUID:           hr.Data.PosixUID,
 			PosixGID:           hr.Data.PosixGID,
-			VncPassword:        hr.Data.VncPassword,
 			Resolution:         hr.Data.Resolution,
 			SelkiesMasterToken: hr.Data.SelkiesMasterToken,
 			ClipboardEnabled:   hr.Data.ClipboardEnabled,

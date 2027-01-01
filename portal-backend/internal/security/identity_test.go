@@ -20,7 +20,7 @@ func TestValidateGuestIdentity_RejectsReservedNames(t *testing.T) {
 		"news", "uucp", "proxy", "www-data", "backup", "list", "irc", "_apt",
 		"nobody", "messagebus", "sshd", "systemd-network", "systemd-timesync",
 		"systemd-resolve", "systemd-coredump", "tss", "uuidd", "tcpdump",
-		"pollinate", "ntp", "debian", "kasm-user", "vdi-selkies",
+		"pollinate", "ntp", "debian", "vdi-selkies",
 		// prefix rules
 		"_custom", "systemd-foo",
 	} {

@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	// EventClipboard is a clipboard operation observed via KasmVNC's DLP
-	// log. Carries direction + size only, never the pasted content.
+	// EventClipboard is a clipboard operation observed via the Selkies audit
+	// webhook. Carries direction + size only, never the pasted content.
 	EventClipboard = "clipboard"
 	// EventExec is an execve observed via auditd. Only collected when
 	// auditd is active; trustworthy against a non-root desktop user.
@@ -52,8 +52,7 @@ type InVmEvent struct {
 	// Clipboard (Type == EventClipboard).
 	// Direction "out" = server→client (copy out of the guest),
 	// "in" = client→server (paste into the guest). Bytes is the byte
-	// size for "out"; Mimes is the announced mimetype count for "in"
-	// (KasmVNC only logs sizes server→client).
+	// size; MimeType is the Selkies webhook mime_type metadata.
 	Direction string `json:"direction,omitempty"`
 	Bytes     int64  `json:"bytes,omitempty"`
 	Mimes     int    `json:"mimes,omitempty"`

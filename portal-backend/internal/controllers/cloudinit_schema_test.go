@@ -46,28 +46,9 @@ func desktopUserDataForSchema(t *testing.T) string {
 		[]string{`AGENT_SECRET="s3cr3t"`, `VDI_SESSION_NAME="s1"`},
 		[]string{`API_TOKEN="secret-token"`},
 		[]cloudInitFile{{path: "/run/secrets/git-ssh-key", content: "ssh-rsa data"}},
-		true,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData: %v", err)
-	}
-	return userData
-}
-
-// kasmvncUserDataForSchema builds the KasmVNC-rollback desktop payload
-// (createGuestAccount=false), which must create NO account and own nothing by
-// <username> (re-review C7).
-func kasmvncUserDataForSchema(t *testing.T) string {
-	t.Helper()
-	userData, err := buildCloudInitUserData(
-		"/home/brice", "10.0.0.10", "/users/brice", "brice", 1000, 1000,
-		[]string{`AGENT_SECRET="s3cr3t"`, `VDI_DESKTOP_STACK="kasmvnc"`},
-		[]string{`API_TOKEN="secret-token"`},
-		[]cloudInitFile{{path: "/run/secrets/git-ssh-key", content: "ssh-rsa data"}},
-		false,
-	)
-	if err != nil {
-		t.Fatalf("buildCloudInitUserData (kasmvnc): %v", err)
 	}
 	return userData
 }
@@ -208,47 +189,6 @@ func TestCloudInitUserData_UserOwnedFilesAreDeferred(t *testing.T) {
 	}
 }
 
-// TestCloudInitUserData_KasmVNCCreatesNoGuestAccount covers re-review C7: on
-// the KasmVNC rollback stack the cloud-init must create NO account and own
-// NOTHING by <username>. kasmconfig creates and remaps kasm-user itself
-// (groupadd -g 1000 / groupmod -g <IdP gid>), and a cloud-init account at
-// uid/gid 1000 or at the IdP gid makes those commands fail - the rollback then
-// never applies and no VNC console comes up.
-//
-// The user-owned files fall back to root:root without defer: a deferred entry
-// owned by a non-existent account would fail the whole write_files module at
-// the final stage.
-func TestCloudInitUserData_KasmVNCCreatesNoGuestAccount(t *testing.T) {
-	userData := kasmvncUserDataForSchema(t)
-
-	if strings.Contains(userData, "groupadd --gid") {
-		t.Errorf("kasmvnc: cloud-init must not create a guest group (kasmconfig owns kasm-user):\n%s", userData)
-	}
-	if strings.Contains(userData, "\nusers:") {
-		t.Errorf("kasmvnc: cloud-init must not emit a users section:\n%s", userData)
-	}
-	if strings.Contains(userData, "brice:brice") {
-		t.Errorf("kasmvnc: no write_files entry may be owned by the absent <username> account:\n%s", userData)
-	}
-	// The rest of the bootstrap must stay identical, otherwise the rollback
-	// session loses its NFS home, its agent and its secrets.
-	for _, want := range []string{
-		"path: /etc/vdi/agent.env",
-		"owner: root:root",
-		"path: /etc/vdi-env",
-		"path: " + agentUnitPath,
-		"nfs4",
-	} {
-		if !strings.Contains(userData, want) {
-			t.Errorf("kasmvnc: expected the bootstrap to keep %q, got:\n%s", want, userData)
-		}
-	}
-	// The DNS fix stays in bootcmd (it must run before cloud-init's mounts).
-	if !strings.Contains(userData, "Domains=~cluster.local") {
-		t.Errorf("kasmvnc: the cluster.local DNS fix must stay in bootcmd:\n%s", userData)
-	}
-}
-
 // TestCloudInitUserData_IsSchemaValid runs the real `cloud-init schema`
 // validator against the emitted userData. Skipped (not failed) when the
 // binary is absent so the suite still runs in a minimal CI image.
@@ -266,7 +206,6 @@ func TestCloudInitUserData_IsSchemaValid(t *testing.T) {
 	for name, userData := range map[string]string{
 		"desktop": desktopUserDataForSchema(t),
 		"batch":   batchUserDataForSchema(t),
-		"kasmvnc": kasmvncUserDataForSchema(t),
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), name+"-userdata.yaml")
