@@ -267,3 +267,51 @@ func TestCloudInitBootCmd_GroupDriftFailsLoudly(t *testing.T) {
 		t.Errorf("a drifting group must not be re-created by groupadd, got:\n%s", readLog(t, logFile))
 	}
 }
+
+// TestCloudInitBootCmd_GroupAddFailureFailsLoudly covers re-review minor 1:
+// the group-creation entry is no longer the last bootcmd entry (the DNS block
+// follows it), so a bare `groupadd` would have its non-zero status masked by
+// the subshell's exit 0. A failing groupadd must fail the whole bootcmd.
+func TestCloudInitBootCmd_GroupAddFailureFailsLoudly(t *testing.T) {
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	binDir := fakeBinDir(t, logFile, map[string]int{
+		"getent":    2, // group absent
+		"groupadd":  1, // group creation fails
+		"ip":        1,
+		"awk":       0,
+		"sed":       0,
+		"mkdir":     0,
+		"systemctl": 0,
+	})
+
+	out, err := runBootCmd(t, bootCmdOf(t, desktopUserDataForSchema(t)), binDir, logFile)
+	if err == nil {
+		t.Fatalf("expected bootcmd to fail when groupadd fails, got success\n%s", out)
+	}
+	if !strings.Contains(readLog(t, logFile), "groupadd --gid 1001 brice") {
+		t.Errorf("expected groupadd to have been attempted, got:\n%s", readLog(t, logFile))
+	}
+}
+
+// TestCloudInitBootCmd_GidExpansionIsDoublePercent covers re-review minor 2:
+// guestGroupBootCmd is rendered through fmt.Sprintf, which collapses `%%` to
+// `%`. The shell must receive `${rest%%:*}` (longest-suffix strip), not
+// `${rest%:*}` (shortest) - the latter only coincidentally works while `rest`
+// has exactly one colon left.
+func TestCloudInitBootCmd_GidExpansionIsDoublePercent(t *testing.T) {
+	for name, userData := range map[string]string{
+		"desktop": desktopUserDataForSchema(t),
+		"batch":   batchUserDataForSchema(t),
+	} {
+		t.Run(name, func(t *testing.T) {
+			entries := bootCmdOf(t, userData)
+			joined := strings.Join(entries, "\n")
+			if !strings.Contains(joined, "${rest%%:*}") {
+				t.Errorf("%s: expected the emitted bootcmd to contain ${rest%%:*}, got:\n%s", name, joined)
+			}
+			if strings.Contains(joined, "${rest%:*}") {
+				t.Errorf("%s: emitted bootcmd still contains the collapsed form, got:\n%s", name, joined)
+			}
+		})
+	}
+}

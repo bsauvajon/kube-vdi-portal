@@ -234,13 +234,13 @@ func guestGroupBootCmd(username string, gid int64) string {
   # getent group line: name:password:gid:members - field 3 is the gid.
   rest=${existing#*:}
   rest=${rest#*:}
-  current_gid=${rest%%:*}
+  current_gid=${rest%%%%:*}
   if [ "$current_gid" != "%d" ]; then
     echo "kube-vdi: group %s already exists with gid $current_gid, expected %d; the guest identity is immutable - recreate the VM" >&2
     exit 1
   fi
 else
-  groupadd --gid %d %s
+  groupadd --gid %d %s || exit 1
 fi`, safeUser, gid, safeUser, gid, gid, safeUser)
 }
 
@@ -571,7 +571,7 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 			if secType == "env" {
 				// Use double quotes for shell safety of secret values (Finding 6).
 				// Env-style secrets are user-facing: they land in /etc/vdi-env
-				// (0600 <username>:<username>, sourced by the login profile via
+				// (0600 <username>:<username>, parsed by the login profile via
 				// userEnvProfilePath), never in the root-only agent.env.
 				envLines = append(envLines, fmt.Sprintf("%s=%q", strings.ToUpper(strings.ReplaceAll(secretName, "-", "_")), value))
 			} else {
