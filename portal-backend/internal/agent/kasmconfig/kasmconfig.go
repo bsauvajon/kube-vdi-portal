@@ -104,6 +104,13 @@ func Apply(cfg Config) error {
 	// after a successful apply is NOT recreated until the config drifts again;
 	// in that case remapUser fails loudly on the next drift rather than
 	// silently re-adding an account.
+	//
+	// Chantier 1 re-review (C7): this leg is the ONLY creator of an account
+	// on the KasmVNC stack. buildCloudInitUserData now gates the named guest
+	// account on the Selkies stack, so nothing here can collide with a
+	// cloud-init-created group at gid 1000 (local fallback) or at the IdP
+	// gid (which used to break both `groupadd -g 1000 kasm-user` and
+	// `groupmod -g <gid> kasm-user`).
 	if err := ensureAccount(); err != nil {
 		return fmt.Errorf("kasmconfig: ensure account: %w", err)
 	}

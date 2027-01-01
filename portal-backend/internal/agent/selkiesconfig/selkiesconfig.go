@@ -161,6 +161,7 @@ func Apply(cfg Config) error {
 // from getent passwd, or ok=false when the account does not exist. A package
 // var so tests can stub it - the real getent is never available in CI.
 var identityInfo = func(username string) (uid, gid int64, home string, ok bool) {
+	//nolint:gosec // G204: username is the session's own guest account name, already validated fail-closed (^[a-z][a-z0-9_-]{0,31}$, no reserved names) by security.ValidateGuestIdentity in the controller; argv slice, never a shell string
 	out, err := exec.Command("getent", "passwd", username).Output()
 	if err != nil {
 		return 0, 0, "", false

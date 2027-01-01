@@ -465,6 +465,33 @@ func TestLoadConfig_KasmVNCUsernameFallsBackToKasmUser(t *testing.T) {
 	}
 }
 
+// Chantier 1 re-review (C7): on the KasmVNC stack the backend creates NO
+// named account (buildCloudInitUserData gates it on the Selkies stack), but
+// VDI_USERNAME is still projected. It must therefore stay the HOME identity
+// (kasm-user is remapped to /home/<username>) while the detectors keep
+// probing kasm-user - the account kasmvnc.service actually runs as. Probing
+// <username> there would silently disable the terminal signal.
+func TestLoadConfig_KasmVNCSudoAccountIsKasmUser(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "thomas" {
+		t.Errorf("Activity.Username = %q, want thomas (the home identity)", cfg.Activity.Username)
+	}
+	if cfg.Activity.SudoAccount != "kasm-user" {
+		t.Errorf("Activity.SudoAccount = %q, want kasm-user (the account kasmvnc.service runs as)", cfg.Activity.SudoAccount)
+	}
+}
+
 // Chantier 1: the agent propagates VDI_USERNAME to the activity leg.
 func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
@@ -481,6 +508,11 @@ func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
 	}
 	if cfg.Activity.Username != "thomas" {
 		t.Errorf("Activity.Username = %q, want thomas", cfg.Activity.Username)
+	}
+	// Selkies: vdi-desktop.service is User=<username>, so the detectors sudo
+	// as the same account they read the X cookie of.
+	if cfg.Activity.SudoAccount != "thomas" {
+		t.Errorf("Activity.SudoAccount = %q, want thomas", cfg.Activity.SudoAccount)
 	}
 }
 

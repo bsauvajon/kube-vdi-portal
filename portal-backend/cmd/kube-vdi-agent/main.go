@@ -255,9 +255,26 @@ func loadConfig() (Config, error) {
 	// <username> and there is no fallback. The kasm-user fallback is reserved
 	// for the KasmVNC path (the account the kasmconfig leg remaps) and legacy
 	// sessions whose cloud-init predates this field.
+	//
+	// Chantier 1 re-review (C7): on the KasmVNC stack the backend creates NO
+	// named account (buildCloudInitUserData gates it on the Selkies stack so
+	// kasmconfig's ensure-account/remap never collides with it), yet
+	// VDI_USERNAME is still projected. It is therefore the HOME identity
+	// there (kasm-user is remapped to /home/<username>), never the account to
+	// run things as - see detectAccount below.
 	username := os.Getenv("VDI_USERNAME")
 	if username == "" && stack != desktop.StackSelkies {
 		username = "kasm-user"
+	}
+	// detectAccount is the account the desktop actually runs as, i.e. the one
+	// the activity detectors must `sudo -u` (and whose processes they look
+	// at). Selkies: the named guest account (vdi-desktop.service is
+	// User=<username>). KasmVNC: kasm-user, because kasmvnc.service is
+	// User=kasm-user and no <username> account exists on the guest at all -
+	// probing VDI_USERNAME there would silently disable the terminal signal.
+	detectAccount := username
+	if stack != desktop.StackSelkies {
+		detectAccount = "kasm-user"
 	}
 	// VDI_VNC_TOKEN is status.vncToken (session_controller.go), the value the
 	// backend's VNC reverse-proxy always sends as Basic Auth. Without it, the
@@ -338,11 +355,12 @@ func loadConfig() (Config, error) {
 			Client:    httpClient,
 		},
 		Activity: activity.Config{
-			APIBase:  apiBase,
-			UserID:   userID,
-			Name:     name,
-			Username: username,
-			Client:   httpClient,
+			APIBase:     apiBase,
+			UserID:      userID,
+			Name:        name,
+			Username:    username,
+			SudoAccount: detectAccount,
+			Client:      httpClient,
 		},
 		Stack: stack,
 	}

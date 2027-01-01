@@ -427,3 +427,38 @@ func TestApply_CreatesAccountBeforeRemap(t *testing.T) {
 		t.Errorf("expected ensure-account to run before the remap, got:\n%s", joined)
 	}
 }
+
+// TestApply_IdpGidRemapIsUncontested pins the chantier-1 re-review C7
+// contract from this leg's side: with the guest account creation gated on the
+// Selkies stack, nothing else can hold the IdP gid, so the whole
+// ensure-account + remap sequence succeeds at the real IdP identity (1001)
+// instead of failing on a gid already taken by a cloud-init-created group.
+//
+// It fails on the pre-fix backend, where buildCloudInitUserData created a
+// `brice` group at gid 1001 in the same VM and made `groupmod -g 1001
+// kasm-user` (and its currentPrimaryGroup fallback) fail.
+func TestApply_IdpGidRemapIsUncontested(t *testing.T) {
+	home, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+	// The IdP publishes uid/gid 1001, which is what the guest account would
+	// have taken on the Selkies stack.
+	cfg := testConfig(home)
+	cfg.PosixUID = 1001
+	cfg.PosixGID = 1001
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply at the IdP identity must succeed (no cloud-init group may hold gid 1001): %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		"groupadd -g 1000 kasm-user",
+		"groupmod -g 1001 kasm-user",
+		"usermod -u 1001 -g 1001 -d " + home + " kasm-user",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q, got:\n%s", want, joined)
+		}
+	}
+}
