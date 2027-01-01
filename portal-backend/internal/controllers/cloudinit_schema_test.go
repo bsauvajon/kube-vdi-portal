@@ -101,21 +101,40 @@ func assertCloudInitShape(t *testing.T, name, userData string) {
 		t.Fatalf("%s: userData must start with the #cloud-config header", name)
 	}
 
-	// (C1) No `groups:` section: cloud-init's groups schema is
-	// additionalProperties:false and accepts only string|array members, so a
-	// {name, gid} entry raises "Bad group member type int" BEFORE anything is
-	// created. The group is created by bootcmd instead.
-	if strings.Contains(userData, "\ngroups:") {
+	// (C1/C2) Parse the emitted YAML and assert on the structure cloud-init
+	// actually reads, not on a substring of the raw payload:
+	//   - no `groups` section at all: cloud-init's groups schema is
+	//     additionalProperties:false and accepts only string|array members,
+	//     so a {name, gid} entry raises "Bad group member type int" BEFORE
+	//     anything is created. The group is created by bootcmd instead.
+	//   - no `gid` key on any users[] entry: users_users_groups.user is
+	//     additionalProperties:false without a gid property, and
+	//     Distro.add_user has no gid option (it would be silently dropped
+	//     anyway).
+	// A raw `strings.Contains(userData, "gid: ")` was both too broad (it
+	// matched file contents or write_files values anywhere in the payload)
+	// and too narrow (it only looks at one formatting of the key).
+	var parsed map[string]any
+	if err := sigyaml.Unmarshal([]byte(userData), &parsed); err != nil {
+		t.Fatalf("%s: userData is not valid YAML: %v\n%s", name, err, userData)
+	}
+	if _, ok := parsed["groups"]; ok {
 		t.Errorf("%s: must not emit a cloud-init `groups` section (it cannot pin a gid):\n%s", name, userData)
 	}
-
-	// (C2) No `gid` key on the user entry: users_users_groups.user is
-	// additionalProperties:false without a gid property, and Distro.add_user
-	// has no gid option (it would be silently dropped anyway). The only
-	// "--gid" in the payload is the bootcmd groupadd flag, which carries no
-	// colon and therefore cannot match this key pattern.
-	if strings.Contains(userData, "gid: ") {
-		t.Errorf("%s: must not emit a `gid` key (cloud-init rejects it in groups/users):\n%s", name, userData)
+	if rawUsers, ok := parsed["users"]; ok {
+		users, ok := rawUsers.([]any)
+		if !ok {
+			t.Fatalf("%s: users is not a list in the parsed YAML:\n%s", name, userData)
+		}
+		for i, raw := range users {
+			u, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s: users[%d] is not a mapping:\n%s", name, i, userData)
+			}
+			if _, has := u["gid"]; has {
+				t.Errorf("%s: users[%d] must not carry a `gid` key (cloud-init rejects it):\n%s", name, i, userData)
+			}
+		}
 	}
 	if !strings.Contains(userData, "primary_group: brice") {
 		t.Errorf("%s: the account must be linked to its group by name via primary_group:\n%s", name, userData)

@@ -1,7 +1,8 @@
 // kube-vdi-agent is the per-VM guest daemon specified by Story 2.6 and
 // packaged by Story 9.1. Its first leg is an outbound-only heartbeat/GPO
 // poll against the portal backend, authenticated with the per-VM secret
-// cloud-init projects into /etc/vdi-env. It makes no Kubernetes API calls
+// cloud-init projects into /etc/vdi/agent.env (the unit's EnvironmentFile).
+// It makes no Kubernetes API calls
 // and holds no inbound listener for this leg.
 //
 // Story 9.2 adds a second, independent leg: a passive stdout/stderr log
@@ -237,9 +238,9 @@ func run(ctx context.Context, cfg Config) {
 }
 
 // loadConfig reads the identity/credential cloud-init projects into
-// /etc/vdi-env (session_controller.go's buildCloudInitUserData) via the
-// systemd unit's EnvironmentFile, plus the backend base URL and, for
-// headless batch VMIs, the log-listener leg's settings.
+// /etc/vdi/agent.env (session_controller.go's buildCloudInitUserData), loaded
+// via the systemd unit's EnvironmentFile=/etc/vdi/agent.env, plus the backend
+// base URL and, for headless batch VMIs, the log-listener leg's settings.
 func loadConfig() (Config, error) {
 	namespace := os.Getenv("VDI_SESSION_NAMESPACE")
 	name := os.Getenv("VDI_SESSION_NAME")
