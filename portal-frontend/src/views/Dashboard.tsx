@@ -1865,17 +1865,15 @@ export default function Dashboard() {
                                   const res = await response.json();
                                   const token = res.data?.token;
                                   const selkiesToken = res.data?.selkiesToken;
-                                  if (token && selkiesToken) {
-                                    // Jeton visuel du portail en query (usage unique), jeton de session
-                                    // Selkies en fragment : jamais envoyé au serveur ni journalisé.
-                                    window.open(
-                                      `/api/v1/vdi-sessions/${name}/vnc/?token=${encodeURIComponent(token)}#token=${encodeURIComponent(selkiesToken)}`,
-                                      '_blank'
-                                    );
-                                  } else if (token) {
-                                    const vncPath = encodeURIComponent(`api/v1/vdi-sessions/${name}/vnc/websockify`);
-                                    window.open(`/api/v1/vdi-sessions/${name}/vnc/?token=${token}&path=${vncPath}`, '_blank');
+                                  if (!token || !selkiesToken) {
+                                    throw new Error("Le bureau Selkies n'est pas prêt.");
                                   }
+                                  // Jeton visuel du portail en query (usage unique), jeton de session
+                                  // Selkies en fragment : jamais envoyé au serveur ni journalisé.
+                                  window.open(
+                                    `/api/v1/vdi-sessions/${name}/vnc/?token=${encodeURIComponent(token)}#token=${encodeURIComponent(selkiesToken)}`,
+                                    '_blank'
+                                  );
                                 } catch (err) {
                                   const error = err as Error;
                                   console.error(error);
