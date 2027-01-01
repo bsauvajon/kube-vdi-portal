@@ -27,9 +27,10 @@ const recordingsDir = "/var/lib/vdi/recordings"
 // tests can shorten it without waiting the real budget.
 var shutdownBudget = 15 * time.Second
 
-// finalHeartbeatBudget bounds the final heartbeat when shutdownBudget expired
-// before the recorder finalized the segment: the events (recording.stop) must
-// still reach the backend even though the upload leg is abandoned.
+// finalHeartbeatBudget is the slice of shutdownBudget RESERVED for the final
+// heartbeat (not an addition to it): the recorder wait and the upload get
+// shutdownBudget - finalHeartbeatBudget, and FinalFlush gets a fresh context of
+// this size whenever that work budget is already spent.
 var finalHeartbeatBudget = 2 * time.Second
 
 // recordingsLeg wires the Selkies recorder (GPO-driven), the segment uploader
@@ -170,21 +171,34 @@ func traceBuffer(cfg *Config) *audit.Buffer {
 //  3. one last heartbeat carries the accumulated events and the applied
 //     policy hash.
 //
-// The whole sequence is bounded by shutdownBudget; past it the agent stops
-// with an error logged and the segment stays readable on disk.
+// The whole sequence is bounded by shutdownBudget (the final heartbeat's
+// finalHeartbeatBudget is RESERVED inside that envelope, never added to it);
+// past it the agent stops with an error logged and the segment stays readable
+// on disk.
 func (l *recordingsLeg) flushFinal(ctx context.Context) {
 	if l == nil {
 		return
 	}
-	budgetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownBudget)
-	defer cancel()
+	base := context.WithoutCancel(ctx)
+	budgetCtx, budgetCancel := context.WithTimeout(base, shutdownBudget)
+	defer budgetCancel()
+
+	// Reserve the final heartbeat inside the overall 15 s envelope (spec §3):
+	// the recorder wait and the upload only get what is left, so the last
+	// heartbeat always has its short budget.
+	reserve := finalHeartbeatBudget
+	if reserve > shutdownBudget {
+		reserve = shutdownBudget
+	}
+	workCtx, workCancel := context.WithTimeout(budgetCtx, shutdownBudget-reserve)
+	defer workCancel()
 
 	done := make(chan struct{})
 	go func() { l.recorderWG.Wait(); close(done) }()
 	finalized := true
 	select {
 	case <-done:
-	case <-budgetCtx.Done():
+	case <-workCtx.Done():
 		// Spec §3 allows forcing the stop past the budget, but never at the
 		// cost of the accumulated audit events: the upload and the recorder
 		// wait are skipped, the final heartbeat still goes out below on its
@@ -194,24 +208,28 @@ func (l *recordingsLeg) flushFinal(ctx context.Context) {
 	}
 
 	if finalized && l.uploader != nil {
-		if res := l.uploader.RunOnce(budgetCtx); res.Failed > 0 {
+		if res := l.uploader.RunOnce(workCtx); res.Failed > 0 {
 			slog.Error("recordings: the final segment could not be uploaded; it stays on the VM disk and is retried at the next start",
 				"failed", res.Failed, "retryIn", res.RetryAfter)
 		}
 	}
 
 	if l.runner != nil {
+		// The heartbeat must never start on an already-expired context: if
+		// the work leg did not finalize or the overall budget expired before
+		// FinalFlush (e.g. a slow upload consumed the remaining time), fall
+		// back to a fresh, short finalHeartbeatBudget so recording.stop and
+		// the other buffered events are still delivered before exit.
 		hbCtx := budgetCtx
-		if !finalized {
-			// The flush budget is already spent: give the final heartbeat a
-			// fresh, short budget so recording.stop and the other buffered
-			// events are still delivered before the agent exits.
-			var hbCancel context.CancelFunc
-			hbCtx, hbCancel = context.WithTimeout(context.WithoutCancel(ctx), finalHeartbeatBudget)
-			defer hbCancel()
+		var hbCancel context.CancelFunc
+		if !finalized || budgetCtx.Err() != nil {
+			hbCtx, hbCancel = context.WithTimeout(base, finalHeartbeatBudget)
 		}
 		if err := l.runner.FinalFlush(hbCtx); err != nil {
 			slog.Error("recordings: the final heartbeat failed, recording.stop may not have reached the backend", "error", err)
+		}
+		if hbCancel != nil {
+			hbCancel()
 		}
 	}
 }
