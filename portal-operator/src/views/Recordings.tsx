@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, operatorFetch, operatorFetchEnvelope } from '../lib/api';
 import { formatDate, formatDuration, formatSize } from '../lib/format';
+import { buildRecordingsQuery, toDateInput } from '../lib/recordings';
 
 /** One row of `GET /api/v1/operator/recordings`. */
 interface RecordingRow {
@@ -23,14 +24,6 @@ interface RecordingURL {
 }
 
 const PAGE_SIZE = 50;
-
-/** ISO date → the value an <input type="date"> expects (local day). */
-function toDateInput(iso?: string): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toISOString().slice(0, 10);
-}
 
 export default function Recordings() {
   const [rows, setRows] = useState<RecordingRow[]>([]);
@@ -58,12 +51,7 @@ export default function Recordings() {
       setLoading(true);
       setError(null);
       try {
-        const params = new URLSearchParams({ limit: String(PAGE_SIZE) });
-        if (userId.trim()) params.set('userId', userId.trim());
-        if (session.trim()) params.set('session', session.trim());
-        if (from) params.set('from', new Date(`${from}T00:00:00Z`).toISOString());
-        if (to) params.set('to', new Date(`${to}T23:59:59Z`).toISOString());
-        if (pageToken) params.set('pageToken', pageToken);
+        const params = buildRecordingsQuery({ userId, session, from, to, limit: PAGE_SIZE, pageToken });
 
         const res = await operatorFetchEnvelope<RecordingRow[]>(
           `/api/v1/operator/recordings?${params.toString()}`,
