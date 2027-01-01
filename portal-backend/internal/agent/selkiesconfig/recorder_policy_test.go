@@ -18,11 +18,12 @@ import (
 // --- fake Selkies operator API ---
 
 type fakeSelkies struct {
-	mu      sync.Mutex
-	active  bool
-	starts  []string
-	stops   int
-	healthF func() bool
+	mu           sync.Mutex
+	active       bool
+	starts       []string
+	stops        int
+	statusChecks int
+	healthF      func() bool
 }
 
 func newFakeSelkies() *fakeSelkies { return &fakeSelkies{healthF: func() bool { return true }} }
@@ -40,6 +41,7 @@ func (f *fakeSelkies) server(t *testing.T) *httptest.Server {
 			}
 			w.WriteHeader(http.StatusOK)
 		case strings.HasSuffix(r.URL.Path, "/api/recording") && r.Method == http.MethodGet:
+			f.statusChecks++
 			fmt.Fprintf(w, `{"active":%t}`, f.active)
 		case strings.HasSuffix(r.URL.Path, "/api/recording") && r.Method == http.MethodPost:
 			var b struct {
@@ -71,6 +73,14 @@ func (f *fakeSelkies) setActive(v bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.active = v
+}
+
+// statusCheckCount counts the GET /api/recording polls received from the
+// recorder, proving that Run has completed that many tick cycles.
+func (f *fakeSelkies) statusCheckCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.statusChecks
 }
 
 func newTestRecorder(t *testing.T, fs *fakeSelkies, srv *httptest.Server, dir string) *Recorder {

@@ -83,10 +83,12 @@ type Uploader struct {
 	ActiveName func() (string, bool)
 	// RecordingActive reports whether Selkies has (or may have) a recording
 	// in progress, whether or not THIS process started it. While it answers
-	// true, the sweep skips every candidate that was not explicitly notified
-	// as finalized: after an agent restart ActiveName() cannot name the
-	// segment of a previous life, and the mtime grace period alone would let
-	// a static-screen segment be uploaded truncated and then deleted.
+	// true and ActiveName cannot name the active segment (a previous agent
+	// life), the sweep skips every candidate that was not explicitly
+	// notified as finalized: the mtime grace period alone would let a
+	// static-screen segment be uploaded truncated and then deleted. When
+	// ActiveName does name the active segment, the name guard protects it
+	// and the other stale files remain eligible for catch-up (§4.2).
 	// Optional; nil keeps the name-guard + grace-period behaviour.
 	RecordingActive func() bool
 	// Interval overrides DefaultInterval.
@@ -294,11 +296,14 @@ func (u *Uploader) RunOnce(ctx context.Context) Result {
 // the segment Selkies is writing, is not permanently skipped, and is either
 // known-finalized (Notify) or idle for longer than the grace period.
 //
-// While Selkies declares an active recording (RecordingActive), ONLY
-// explicitly notified segments are candidates: the name guard cannot cover a
-// segment started by a previous agent life, and the grace period cannot cover
-// a segment whose screen is static, so uploading one would ship a truncated
-// file and then delete it.
+// While Selkies declares an active recording whose segment this process
+// cannot name (RecordingActive && !hasActive), ONLY explicitly notified
+// segments are candidates: the name guard cannot cover a segment started by a
+// previous agent life, and the grace period cannot cover a segment whose
+// screen is static, so uploading one would ship a truncated file and then
+// delete it. When the active name IS known the name guard alone protects it,
+// so an older finalized segment (e.g. left by a Selkies restart) is still
+// caught up by the periodic sweep.
 func (u *Uploader) candidates() ([]string, error) {
 	entries, err := os.ReadDir(u.Dir)
 	if err != nil {
@@ -335,9 +340,15 @@ func (u *Uploader) candidates() ([]string, error) {
 			continue
 		}
 		if _, finalized := pending[name]; !finalized {
-			if recordingActive {
-				// Selkies may be writing this very file (previous agent
-				// life): never touch it until it is explicitly finalized.
+			if recordingActive && !hasActive {
+				// Selkies is recording a segment this process cannot name
+				// (started by a previous agent life): never touch any
+				// non-notified file until it is explicitly finalized.
+				//
+				// When the active segment IS known, the name guard above
+				// already protects it; every other old file is a finalized
+				// leftover (e.g. after a Selkies restart) that must still be
+				// caught up by the periodic sweep (spec §4.2).
 				continue
 			}
 			info, statErr := entry.Info()

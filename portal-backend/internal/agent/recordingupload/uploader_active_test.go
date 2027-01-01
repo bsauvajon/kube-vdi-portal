@@ -71,6 +71,35 @@ func TestUploader_NotifiedSegmentIsUploadedEvenWhileAnotherRecordingIsActive(t *
 	}
 }
 
+// A previous segment finalized before a Selkies restart (never notified) must
+// still be caught up by the periodic sweep while a NEW segment is actively
+// recording, as long as this process knows the active segment's name (the
+// name guard protects it). The old global skip starved it until the end of
+// the current recording (spec §4.2).
+func TestUploader_CatchesUpPreviousFinalizedSegmentWhileAKnownSegmentIsActive(t *testing.T) {
+	dir := t.TempDir()
+	backend := &fakeBackend{}
+	srv := backend.server(t)
+	up := newTestUploader(t, srv, dir)
+	up.GracePeriod = time.Second
+	up.ActiveName = func() (string, bool) { return "s1-1798065965.mp4", true }
+	up.RecordingActive = func() bool { return true }
+
+	previous := writeSegment(t, dir, "s1-1798065964.mp4", []byte("finalized-before-restart"), time.Now().Add(-time.Hour))
+	active := writeSegment(t, dir, "s1-1798065965.mp4", []byte("in-progress"), time.Now().Add(-time.Hour))
+
+	res := up.RunOnce(context.Background())
+	if res.Uploaded != 1 {
+		t.Fatalf("result = %+v, want the previous finalized segment uploaded", res)
+	}
+	if _, err := os.Stat(previous); !os.IsNotExist(err) {
+		t.Errorf("the previous finalized segment was not deleted after the ack: %v", err)
+	}
+	if _, err := os.Stat(active); err != nil {
+		t.Errorf("the known active segment was touched: %v", err)
+	}
+}
+
 // Once Selkies reports no active recording, the stale catch-up sweep resumes.
 func TestUploader_ResumesCatchUpWhenNoRecordingIsActive(t *testing.T) {
 	dir := t.TempDir()

@@ -81,7 +81,11 @@ func TestRecorder_IgnoresAMarkThatIsNotThisSessionsSegment(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- rc.Run(ctx) }()
 
-		waitFor(t, func() bool { return rc.IsRecordingActive() })
+		// Wait for at least one full tick AFTER the status poll answered
+		// (the poll itself is done before the tick calls adoptActiveMark),
+		// so the absence of adoption is observed on the recorder's own loop
+		// and not merely the conservative pre-tick default.
+		waitFor(t, func() bool { return fs.statusCheckCount() >= 2 })
 		if name, ok := rc.ActiveName(); ok {
 			t.Errorf("mark %q: ActiveName() = (%q, true), want no adopted name", content, name)
 		}
@@ -148,7 +152,9 @@ func TestRecorder_DropsAMarkWhoseSegmentIsGone(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- rc.Run(ctx) }()
 
-	waitFor(t, func() bool { return rc.IsRecordingActive() })
+	// Prove Run executed its tick loop (and therefore adoptActiveMark) before
+	// asserting no adoption: IsRecordingActive() alone is true by default.
+	waitFor(t, func() bool { return fs.statusCheckCount() >= 2 })
 	if name, ok := rc.ActiveName(); ok {
 		t.Errorf("ActiveName() = (%q, true), want no adopted name for a vanished segment", name)
 	}
