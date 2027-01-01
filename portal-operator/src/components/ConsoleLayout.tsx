@@ -6,9 +6,10 @@ import UserMenu from './UserMenu';
 import AuditLogs from '../views/AuditLogs';
 import InboxQueue from '../views/InboxQueue';
 import PolicyConfig from '../views/PolicyConfig';
+import Recordings from '../views/Recordings';
 import SizeProfiles from '../views/SizeProfiles';
 
-type ConsoleView = 'inbox' | 'audit' | 'policies' | 'sizeprofiles';
+type ConsoleView = 'inbox' | 'audit' | 'policies' | 'sizeprofiles' | 'recordings';
 
 // Nav ids are stable and part of the contract with the e2e specs, which select
 // by id (the user portal does the same with #tab-batch and friends).
@@ -17,6 +18,7 @@ const NAV: { view: ConsoleView; id: string; label: string }[] = [
   { view: 'audit', id: 'nav-audit', label: "Journal d'audit" },
   { view: 'policies', id: 'nav-policies', label: 'Politiques' },
   { view: 'sizeprofiles', id: 'nav-sizeprofiles', label: 'Profils de taille' },
+  { view: 'recordings', id: 'nav-recordings', label: 'Enregistrements' },
 ];
 
 export default function ConsoleLayout({ identity }: { identity: OperatorIdentity }) {
@@ -70,6 +72,7 @@ export default function ConsoleLayout({ identity }: { identity: OperatorIdentity
         {view === 'audit' && <AuditLogs />}
         {view === 'policies' && <PolicyConfig />}
         {view === 'sizeprofiles' && <SizeProfiles />}
+        {view === 'recordings' && <Recordings />}
       </main>
     </div>
   );

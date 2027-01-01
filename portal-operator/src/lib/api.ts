@@ -49,7 +49,7 @@ export async function getToken(): Promise<string> {
 async function operatorRequest<T = unknown>(
   path: string,
   init?: RequestInit
-): Promise<{ data: T; truncated?: boolean }> {
+): Promise<{ data: T; truncated?: boolean; nextToken?: string }> {
   const token = await getToken();
 
   const headers = new Headers(init?.headers);
@@ -88,7 +88,7 @@ async function operatorRequest<T = unknown>(
   // often it is the SPA's own index.html served back by a misrouted /api path.
   // Returning `undefined` typed as T would push the failure into the caller as a
   // TypeError on a blank page, so surface it here instead.
-  const envelope = parsed as { data?: T; truncated?: boolean } | undefined;
+  const envelope = parsed as { data?: T; truncated?: boolean; nextToken?: string } | undefined;
   if (!envelope || envelope.data === undefined) {
     throw new ApiError(
       response.status,
@@ -97,7 +97,7 @@ async function operatorRequest<T = unknown>(
     );
   }
 
-  return { data: envelope.data, truncated: envelope.truncated };
+  return { data: envelope.data, truncated: envelope.truncated, nextToken: envelope.nextToken };
 }
 
 /**
@@ -115,7 +115,7 @@ export async function operatorFetch<T = unknown>(path: string, init?: RequestIni
 export async function operatorFetchEnvelope<T = unknown>(
   path: string,
   init?: RequestInit
-): Promise<{ data: T; truncated?: boolean }> {
+): Promise<{ data: T; truncated?: boolean; nextToken?: string }> {
   return operatorRequest<T>(path, init);
 }
 
