@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"kube-vdi/backend/internal/agent/audit"
@@ -117,8 +118,36 @@ type Runner struct {
 	cfg    Config
 	client *http.Client
 
+	// mu guards the mutable state shared with sibling legs: the uploader
+	// reads Token() concurrently with the heartbeat loop adopting a rotated
+	// token, and RecoverCredential may be called from the uploader goroutine.
+	mu                sync.Mutex
 	token             string
 	appliedPolicyHash string
+}
+
+func (r *Runner) currentToken() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.token
+}
+
+func (r *Runner) setToken(token string) {
+	r.mu.Lock()
+	r.token = token
+	r.mu.Unlock()
+}
+
+func (r *Runner) currentPolicyHash() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.appliedPolicyHash
+}
+
+func (r *Runner) setPolicyHash(hash string) {
+	r.mu.Lock()
+	r.appliedPolicyHash = hash
+	r.mu.Unlock()
 }
 
 // NewRunner builds a Runner for cfg.
@@ -146,22 +175,22 @@ func (r *Runner) Run(ctx context.Context) {
 	backoff := minBackoff
 
 	for ctx.Err() == nil {
-		if r.token == "" {
+		if r.currentToken() == "" {
 			t, err := recoverToken(ctx, r.client, r.cfg)
 			if err != nil {
 				slog.Error("agent token recovery failed", "error", err)
 				backoff = sleepBackoff(ctx, backoff)
 				continue
 			}
-			r.token = t
+			r.setToken(t)
 			backoff = minBackoff
 		}
 
-		result, err := sendHeartbeat(ctx, r.client, r.cfg.APIBase, r.token, r.appliedPolicyHash, collectEvents(r.cfg.EventsSource))
+		result, err := sendHeartbeat(ctx, r.client, r.cfg.APIBase, r.currentToken(), r.currentPolicyHash(), collectEvents(r.cfg.EventsSource))
 		if err != nil {
 			if errors.Is(err, errUnauthorized) {
 				slog.Warn("agent heartbeat unauthorized, recovering credential")
-				r.token = ""
+				r.setToken("")
 				backoff = sleepBackoff(ctx, backoff)
 				continue
 			}
@@ -171,7 +200,7 @@ func (r *Runner) Run(ctx context.Context) {
 		}
 		backoff = minBackoff
 		if result.rotatedToken != "" {
-			r.token = result.rotatedToken
+			r.setToken(result.rotatedToken)
 		}
 
 		if r.cfg.ApplyClipboard != nil {
@@ -182,7 +211,7 @@ func (r *Runner) Run(ctx context.Context) {
 			if err := r.cfg.ApplyClipboard(result.clipboardEnabled, result.kasmConfig.PosixUID, result.kasmConfig.PosixGID); err != nil {
 				slog.Error("failed to apply clipboard policy", "error", err)
 			} else if result.policyHash != "" {
-				r.appliedPolicyHash = result.policyHash
+				r.setPolicyHash(result.policyHash)
 			}
 		}
 
@@ -194,7 +223,7 @@ func (r *Runner) Run(ctx context.Context) {
 				// is nil), so a successful apply is what proves the policy is
 				// live. The KasmVNC path keeps its ApplyClipboard-based ack
 				// unchanged.
-				r.appliedPolicyHash = result.policyHash
+				r.setPolicyHash(result.policyHash)
 			}
 		}
 
@@ -231,30 +260,28 @@ func (r *Runner) Run(ctx context.Context) {
 // The call is bounded by ctx: a backend that is unreachable must not keep the
 // agent alive past its shutdown budget.
 func (r *Runner) FinalFlush(ctx context.Context) error {
-	if r.token == "" {
+	if r.currentToken() == "" {
 		t, err := recoverToken(ctx, r.client, r.cfg)
 		if err != nil {
 			return fmt.Errorf("heartbeat final flush: token recovery failed: %w", err)
 		}
-		r.token = t
+		r.setToken(t)
 	}
-	result, err := sendHeartbeat(ctx, r.client, r.cfg.APIBase, r.token, r.appliedPolicyHash, collectEvents(r.cfg.EventsSource))
+	result, err := sendHeartbeat(ctx, r.client, r.cfg.APIBase, r.currentToken(), r.currentPolicyHash(), collectEvents(r.cfg.EventsSource))
 	if err != nil {
 		return fmt.Errorf("heartbeat final flush failed: %w", err)
 	}
 	if result.rotatedToken != "" {
-		r.token = result.rotatedToken
+		r.setToken(result.rotatedToken)
 	}
 	return nil
 }
 
 // Token returns the agent credential currently held, for legs that must
 // authenticate with the same per-VM credential (recording upload).
-func (r *Runner) Token() string { return r.token }
+func (r *Runner) Token() string { return r.currentToken() }
 
-// Config returns the heartbeat configuration the Runner drives. The agent
-// re-reads it to wrap ApplyKasmConfig (recording leg) without losing the
-// Runner's token state.
+// Config returns the heartbeat configuration the Runner drives.
 func (r *Runner) Config() Config { return r.cfg }
 
 // RecoverCredential re-mints the agent token from the raw per-VM secret, for
@@ -264,7 +291,7 @@ func (r *Runner) RecoverCredential(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	r.token = t
+	r.setToken(t)
 	return nil
 }
 

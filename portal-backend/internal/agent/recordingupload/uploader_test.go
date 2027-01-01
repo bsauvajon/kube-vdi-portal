@@ -438,6 +438,19 @@ func TestUploader_BackoffIsBoundedAndExponential(t *testing.T) {
 	}
 }
 
+func TestUploader_NextDelayUsesBackoffOnFailureAndIntervalOtherwise(t *testing.T) {
+	up := &Uploader{Interval: 60 * time.Second}
+	if got := up.nextDelay(Result{}); got != 60*time.Second {
+		t.Errorf("nextDelay(success) = %v, want the interval", got)
+	}
+	if got := up.nextDelay(Result{RetryAfter: 5 * time.Second}); got != 5*time.Second {
+		t.Errorf("nextDelay(retry) = %v, want the backoff", got)
+	}
+	if got := up.nextDelay(Result{RetryAfter: MaxBackoff}); got != MaxBackoff {
+		t.Errorf("nextDelay(retry) = %v, want the bounded backoff", got)
+	}
+}
+
 // --- run loop ---
 
 func TestUploader_RunUploadsOnNotifyAndStopsOnContextCancel(t *testing.T) {

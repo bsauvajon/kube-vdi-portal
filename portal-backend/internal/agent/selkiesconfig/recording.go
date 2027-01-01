@@ -194,11 +194,11 @@ func (r *Recorder) stopAndAwait(ctx context.Context, reason string) {
 		return
 	}
 	name, _ := r.ActiveName()
-	r.setActiveName("")
 
 	if r.Events == nil {
 		// Without the webhook buffer there is nothing to wait for: the
 		// segment is finalized as soon as DELETE returns.
+		r.setActiveName("")
 		r.reportFinalized(name, 0)
 		return
 	}
@@ -206,12 +206,14 @@ func (r *Recorder) stopAndAwait(ctx context.Context, reason string) {
 	deadline := time.Now().Add(r.flushWait())
 	for {
 		if ev, ok := findStopEvent(r.Events.Peek(), name); ok {
+			r.setActiveName("")
 			r.reportFinalized(ev.Filename, ev.DurationS)
 			return
 		}
 		if time.Now().After(deadline) {
 			slog.Warn("selkies recording.stop not observed within the flush budget; the segment stays readable and is picked up by the next upload pass",
 				"reason", reason, "segment", name, "budget", r.flushWait())
+			r.setActiveName("")
 			r.reportFinalized(name, 0)
 			return
 		}

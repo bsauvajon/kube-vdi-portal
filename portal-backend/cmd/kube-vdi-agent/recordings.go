@@ -56,11 +56,12 @@ func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
 
 	name := cfg.Heartbeat.Name
 	subfolder := "/api/v1/vdi-sessions/" + name + "/vnc"
-	runner := heartbeat.NewRunner(cfg.Heartbeat)
-	cfg.Heartbeat = runner.Config()
 
-	leg := &recordingsLeg{runner: runner}
-
+	// The wrapper must be in place BEFORE the Runner copies its Config:
+	// Runner.cfg is a value copy, so wrapping cfg.Heartbeat afterwards would
+	// leave the heartbeat loop calling the original, unwrapped ApplyKasmConfig
+	// and the recorder would never start.
+	leg := &recordingsLeg{}
 	var once sync.Once
 	baseApply := cfg.Heartbeat.ApplyKasmConfig
 	var recorder *selkiesconfig.Recorder
@@ -88,6 +89,7 @@ func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
 		}
 
 		once.Do(func() {
+			runner := leg.runner
 			uploader := &recordingupload.Uploader{
 				APIBase:           cfg.Heartbeat.APIBase,
 				Dir:               recordingsDir,
@@ -118,6 +120,10 @@ func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
 			}
 			leg.recorder = recorder
 			leg.uploader = uploader
+			// Set the initial desired state BEFORE starting Run: a first
+			// heartbeat with recordingEnabled=false must never race a segment
+			// start in the recorder's first tick.
+			recorder.SetDesired(kc.RecordingEnabled)
 
 			leg.recorderWG.Add(1)
 			go func() {
@@ -134,6 +140,9 @@ func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
 		}
 		return nil
 	}
+
+	leg.runner = heartbeat.NewRunner(cfg.Heartbeat)
+	cfg.Heartbeat = leg.runner.Config()
 	return leg
 }
 

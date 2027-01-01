@@ -76,7 +76,9 @@ func TestStartRecordingsLeg_WrapsApplyAndPushesDesiredState(t *testing.T) {
 		},
 	}
 
-	leg := startRecordingsLeg(context.Background(), &cfg)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	leg := startRecordingsLeg(ctx, &cfg)
 	if leg == nil {
 		t.Fatal("startRecordingsLeg returned nil on the selkies stack")
 	}
@@ -121,6 +123,46 @@ func TestStartRecordingsLeg_KeepsTheOriginalApplyError(t *testing.T) {
 	}
 	if leg.recorder != nil {
 		t.Error("the recorder started despite a failed apply")
+	}
+}
+
+// The heartbeat loop uses Runner.cfg (a value copy taken at NewRunner time):
+// the wrapped ApplyKasmConfig must be part of THAT config, otherwise the
+// loop calls the original seam and the recorder never starts in production.
+func TestStartRecordingsLeg_RunnerConfigDrivesTheRecorder(t *testing.T) {
+	var applied int
+	cfg := Config{
+		Stack: desktop.StackSelkies,
+		Heartbeat: heartbeat.Config{
+			APIBase: "http://backend.invalid",
+			Name:    "s1",
+			ApplyKasmConfig: func(heartbeat.KasmConfig) error {
+				applied++
+				return nil
+			},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	leg := startRecordingsLeg(ctx, &cfg)
+	if leg == nil || leg.runner == nil {
+		t.Fatal("startRecordingsLeg did not build the heartbeat runner")
+	}
+	apply := leg.runner.Config().ApplyKasmConfig
+	if apply == nil {
+		t.Fatal("the runner config carries no ApplyKasmConfig")
+	}
+	if err := apply(heartbeat.KasmConfig{SelkiesMasterToken: "m", RecordingEnabled: false}); err != nil {
+		t.Fatalf("runner ApplyKasmConfig: %v", err)
+	}
+	if applied != 1 {
+		t.Errorf("base ApplyKasmConfig calls = %d, want 1", applied)
+	}
+	if leg.recorder == nil {
+		t.Fatal("the recorder was not started through the runner's config")
+	}
+	if leg.recorder.Desired() {
+		t.Error("Desired() = true, want false for a first heartbeat with recordingEnabled=false")
 	}
 }
 

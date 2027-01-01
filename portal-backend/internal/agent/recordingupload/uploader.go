@@ -14,11 +14,9 @@
 package recordingupload
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -90,6 +88,10 @@ type Uploader struct {
 	// Now is the injectable clock.
 	Now func() time.Time
 
+	// sweepMu serialises sweeps: RunOnce may be called from the Run loop and
+	// from the shutdown flush at the same time, and at most one upload may be
+	// in flight (spec §4.2).
+	sweepMu  sync.Mutex
 	mu       sync.Mutex
 	pending  map[string]float64 // basename -> duration seconds reported by recording.stop
 	attempts map[string]int
@@ -164,28 +166,73 @@ func (u *Uploader) nextBackoff(attempts int) time.Duration {
 	return delay
 }
 
+// nextDelay is the delay before the next sweep after a pass: the
+// retryable-failure backoff when the pass failed (5 s doubling up to 5 min),
+// the normal interval otherwise.
+func (u *Uploader) nextDelay(res Result) time.Duration {
+	if res.RetryAfter > 0 {
+		return res.RetryAfter
+	}
+	return u.interval()
+}
+
 // Run sweeps the recordings directory: immediately (startup catch-up), on
-// every Notify, and every Interval, until ctx is cancelled.
+// every Notify, and on a timer — every Interval normally, at the bounded
+// exponential backoff delay after a retryable failure — until ctx is
+// cancelled.
 func (u *Uploader) Run(ctx context.Context) {
 	if u.Token == nil {
 		slog.Warn("recordingupload: no agent credential provider, uploads disabled")
 		return
 	}
-	uploaderTicker := time.NewTicker(u.interval())
-	defer uploaderTicker.Stop()
-
 	notify := make(chan struct{}, 1)
 	u.setNotify(notify)
 
-	u.RunOnce(ctx) // rattrapage au démarrage
+	// backoffUntil suppresses an early Notify-triggered sweep while a
+	// retryable failure's backoff is still running, so a burst of events
+	// cannot hammer an unavailable backend.
+	var backoffUntil time.Time
+	initial := u.RunOnce(ctx) // rattrapage au démarrage
+	if initial.RetryAfter > 0 {
+		backoffUntil = time.Now().Add(initial.RetryAfter)
+	}
+	timer := time.NewTimer(u.nextDelay(initial))
+	defer timer.Stop()
+	reset := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-notify:
-			u.RunOnce(ctx)
-		case <-uploaderTicker.C:
-			u.RunOnce(ctx)
+			if time.Now().Before(backoffUntil) {
+				// The timer is already scheduled for the end of the
+				// backoff; drop this wake-up instead of retrying early.
+				continue
+			}
+			res := u.RunOnce(ctx)
+			if res.RetryAfter > 0 {
+				backoffUntil = time.Now().Add(res.RetryAfter)
+			} else {
+				backoffUntil = time.Time{}
+			}
+			reset(u.nextDelay(res))
+		case <-timer.C:
+			res := u.RunOnce(ctx)
+			if res.RetryAfter > 0 {
+				backoffUntil = time.Now().Add(res.RetryAfter)
+			} else {
+				backoffUntil = time.Time{}
+			}
+			timer.Reset(u.nextDelay(res))
 		}
 	}
 }
@@ -198,8 +245,11 @@ func (u *Uploader) setNotify(ch chan struct{}) {
 
 // RunOnce performs one sweep: every finalized segment is uploaded, one at a
 // time. The sweep stops at the first retryable failure (the file stays on
-// disk and the caller backs off).
+// disk and the caller backs off). Concurrent calls are serialised.
 func (u *Uploader) RunOnce(ctx context.Context) Result {
+	u.sweepMu.Lock()
+	defer u.sweepMu.Unlock()
+
 	var res Result
 	if u.Token == nil || u.Dir == "" || u.Session == "" {
 		return res
@@ -457,6 +507,3 @@ func (u *Uploader) post(ctx context.Context, name, digest string, duration float
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return resp.StatusCode, nil
 }
-
-var _ = bytes.MinRead
-var _ = fmt.Sprint
