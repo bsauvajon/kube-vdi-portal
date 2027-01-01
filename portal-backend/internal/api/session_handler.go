@@ -23,7 +23,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 
-	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/desktop/selkies"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
@@ -135,7 +134,7 @@ var store = &mockStorage{
 	agentSecrets:  make(map[string]string),
 	profiles: map[string]map[string]interface{}{
 		"cuda-python-scientific": {
-			"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+			"image":       "registry.local/vdi/base-debian:latest",
 			"displayName": "Environnement Deep Learning GPU",
 			"description": "Ubuntu VDI with CUDA runtime, Python, and PyTorch",
 			"defaultResources": map[string]interface{}{
@@ -145,7 +144,7 @@ var store = &mockStorage{
 			},
 		},
 		"golang-dev-standard": {
-			"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+			"image":       "registry.local/vdi/base-debian:latest",
 			"displayName": "Base Go & Docker Dev Tools",
 			"description": "Ubuntu VDI with Go 1.22 compiler, git, and make",
 			"defaultResources": map[string]interface{}{
@@ -154,7 +153,7 @@ var store = &mockStorage{
 			},
 		},
 		"light-python-dev": {
-			"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+			"image":       "registry.local/vdi/base-debian:latest",
 			"displayName": "Lightweight Python Dev",
 			"description": "Standard base VM with Python 3.10",
 			"defaultResources": map[string]interface{}{
@@ -498,16 +497,14 @@ func CreateVdiSession(c *gin.Context) {
 			"displayName":  req.Name,
 			"profileName":  req.ProfileName,
 			"resourceTier": canonicalTier,
-			"desktopStack": desktop.Current(),
+			"desktopStack": "selkies",
 			"resources": map[string]interface{}{
 				"cpu": cpu,
 				"ram": ram,
 				"gpu": gpu,
 			},
-			"status": v1alpha1.VdiSessionStatusPending,
-		}
-		if desktop.Current() == desktop.StackSelkies {
-			mockSession["selkiesMasterToken"] = "mock-selkies-master-" + uuid.NewString()
+			"status":             v1alpha1.VdiSessionStatusPending,
+			"selkiesMasterToken": "mock-selkies-master-" + uuid.NewString(),
 		}
 		store.sessions[namespace+"/"+req.Name] = mockSession
 		store.agentSecrets[namespace+"/"+req.Name] = generateMockAgentSecret()
@@ -736,11 +733,9 @@ func setSessionRunningState(c *gin.Context, targetRunning bool, targetStatus str
 		if targetRunning {
 			newSess["ip"] = "127.0.0.1"
 			newSess["vncPort"] = int64(8443)
-			newSess["vncToken"] = "mock-vnc-token-12345"
 		} else {
 			delete(newSess, "ip")
 			delete(newSess, "vncPort")
-			delete(newSess, "vncToken")
 		}
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
@@ -870,7 +865,6 @@ func RestartVdiSession(c *gin.Context) {
 		newSess["running"] = true
 		newSess["ip"] = "127.0.0.1"
 		newSess["vncPort"] = int64(8443)
-		newSess["vncToken"] = "mock-vnc-token-12345"
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
 
@@ -1344,46 +1338,41 @@ func GenerateVncSessionToken(c *gin.Context) {
 			return
 		}
 
-		// Selkies stack: provision a per-console session token before registering
-		// the visual token. Any failure must leave the visual token unregistered.
+		// Selkies only: provision a per-console session token before
+		// registering the visual token. Any failure must leave the visual
+		// token unregistered.
 		var selkiesToken string
-		stack, _, _ := unstructured.NestedString(session.Object, "status", "desktopStack")
-		if stack == "" {
-			stack = desktop.StackKasmVNC
+		ip, _, _ := unstructured.NestedString(session.Object, "status", "ip")
+		port, _, _ := unstructured.NestedInt64(session.Object, "status", "vncPort")
+		master, err := resolveSelkiesMasterToken(ctx, namespace, name)
+		if err != nil || ip == "" || port == 0 || master == "" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{
+					"code":    "DESKTOP_NOT_READY",
+					"message": "Le bureau Selkies de la session n'est pas prêt.",
+				},
+			})
+			return
 		}
-		if stack == desktop.StackSelkies {
-			ip, _, _ := unstructured.NestedString(session.Object, "status", "ip")
-			port, _, _ := unstructured.NestedInt64(session.Object, "status", "vncPort")
-			master, err := resolveSelkiesMasterToken(ctx, namespace, name)
-			if err != nil || ip == "" || port == 0 || master == "" {
-				c.JSON(http.StatusServiceUnavailable, gin.H{
-					"error": gin.H{
-						"code":    "DESKTOP_NOT_READY",
-						"message": "Le bureau Selkies de la session n'est pas prêt.",
-					},
-				})
-				return
-			}
-			selkiesToken, err = generateSelkiesSessionToken()
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{
-					"error": gin.H{
-						"code":    "INTERNAL_ERROR",
-						"message": "Erreur lors de la génération du jeton de sécurité.",
-					},
-				})
-				return
-			}
-			if err := newSelkiesClient(ip, port, master, selkiesSubfolder(name)).SetTokens(ctx, map[string]selkies.Token{selkiesToken: {Role: "controller"}}); err != nil {
-				slog.Error("selkies token provisioning failed", "namespace", namespace, "session", name, "error", err)
-				c.JSON(http.StatusServiceUnavailable, gin.H{
-					"error": gin.H{
-						"code":    "DESKTOP_NOT_READY",
-						"message": "Le bureau Selkies de la session n'est pas prêt.",
-					},
-				})
-				return
-			}
+		selkiesToken, err = generateSelkiesSessionToken()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "INTERNAL_ERROR",
+					"message": "Erreur lors de la génération du jeton de sécurité.",
+				},
+			})
+			return
+		}
+		if err := newSelkiesClient(ip, port, master, selkiesSubfolder(name)).SetTokens(ctx, map[string]selkies.Token{selkiesToken: {Role: "controller"}}); err != nil {
+			slog.Error("selkies token provisioning failed", "namespace", namespace, "session", name, "error", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{
+					"code":    "DESKTOP_NOT_READY",
+					"message": "Le bureau Selkies de la session n'est pas prêt.",
+				},
+			})
+			return
 		}
 
 		// Generate secure random token
@@ -1403,10 +1392,8 @@ func GenerateVncSessionToken(c *gin.Context) {
 		TokenVerifier.RegisterVisualToken(token, userId, name, 60*time.Second)
 
 		data := gin.H{
-			"token": token,
-		}
-		if selkiesToken != "" {
-			data["selkiesToken"] = selkiesToken
+			"token":        token,
+			"selkiesToken": selkiesToken,
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"data": data,
@@ -1462,29 +1449,23 @@ func GenerateVncSessionToken(c *gin.Context) {
 		}
 		token := "mock-vnc-token-" + hex.EncodeToString(b)
 
-		var selkiesToken string
-		if desktop.Current() == desktop.StackSelkies {
-			var err error
-			selkiesToken, err = generateSelkiesSessionToken()
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{
-					"error": gin.H{
-						"code":    "INTERNAL_ERROR",
-						"message": "Erreur lors de la génération du jeton de sécurité.",
-					},
-				})
-				return
-			}
+		selkiesToken, err := generateSelkiesSessionToken()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "INTERNAL_ERROR",
+					"message": "Erreur lors de la génération du jeton de sécurité.",
+				},
+			})
+			return
 		}
 
 		// Register in token verifier
 		TokenVerifier.RegisterVisualToken(token, userId, name, 60*time.Second)
 
 		data := gin.H{
-			"token": token,
-		}
-		if selkiesToken != "" {
-			data["selkiesToken"] = selkiesToken
+			"token":        token,
+			"selkiesToken": selkiesToken,
 		}
 		c.JSON(http.StatusOK, gin.H{
 			"data": data,

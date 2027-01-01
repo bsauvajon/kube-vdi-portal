@@ -2,7 +2,7 @@
 
 **Kube-VDI** est un portail de service moderne et performant conçu pour permettre aux data scientists et aux développeurs de provisionner à la volée des environnements de travail virtuels (VDI) isolés au sein d'un cluster Kubernetes. 
 
-Le système s'appuie sur **KubeVirt** pour l'exécution des machines virtuelles sous-jacentes et sur des environnements de bureau de type **KasmWeb** (Ubuntu avec accélération graphique, outils Python, Go, etc.).
+Le système s'appuie sur **KubeVirt** pour l'exécution des machines virtuelles sous-jacentes et sur des environnements de bureau Linux **XFCE** diffusés dans le navigateur par **Selkies** (Debian avec outils Python, Go, etc.).
 
 ---
 

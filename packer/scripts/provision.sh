@@ -9,18 +9,15 @@ cat > /etc/cloud/cloud.cfg.d/99-nocloud.cfg <<'EOF'
 datasource_list: [ NoCloud, None ]
 EOF
 
-# Chantier 1: kasm-user is no longer baked into the image. The Selkies stack
-# creates its <username> account via cloud-init users/groups; the KasmVNC
-# rollback path recreates kasm-user on the fly in the agent (kasmconfig).
-# Removing the uid-1000 account here means the local-mode fallback uid 1000
-# no longer collides with a pre-existing account.
+# The guest account <username> is created at boot by cloud-init (users/groups
+# modules, uid/gid from the session spec). The base image ships no desktop
+# login account.
 
 apt-get update
 apt-get install -y \
   xfce4 \
   xfce4-terminal \
   xinit \
-  xserver-xorg-video-dummy \
   ssl-cert \
   curl \
   wget \
@@ -37,18 +34,9 @@ apt-get install -y \
 
 systemctl enable qemu-guest-agent || true
 
-curl -L "${KASMVNC_DEB_URL}" -o /tmp/kasmvnc.deb
-apt-get install -y /tmp/kasmvnc.deb
-rm -f /tmp/kasmvnc.deb
-
-# kasmvnc.service and its config script are no longer baked into the image —
-# kube-vdi-agent owns both, applying them continuously from the heartbeat
-# leg (AD-4, Story 9.3). The image's job stops at installing the
-# kasmvncserver package (the kasm-user account is created on the fly by the
-# agent's KasmVNC rollback path, see internal/agent/kasmconfig).
-
-# POC Selkies : serveur de streaming + Xvfb ; KasmVNC reste installé pour
-# le rollback (VDI_DESKTOP_STACK=kasmvnc).
+# Selkies desktop stack: streaming server + Xvfb. The agent owns the guest
+# systemd units and configuration and applies them continuously from the
+# heartbeat leg (AD-4).
 apt-get install -y xvfb python3-venv python3-pip
 getent group vdi-selkies >/dev/null || groupadd --gid 1500 vdi-selkies
 getent passwd vdi-selkies >/dev/null || useradd --uid 1500 --gid 1500 \

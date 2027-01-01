@@ -192,7 +192,6 @@ func TestCloudInitBootCmd_ShellSyntaxIsValid(t *testing.T) {
 	for name, userData := range map[string]string{
 		"desktop": desktopUserDataForSchema(t),
 		"batch":   batchUserDataForSchema(t),
-		"kasmvnc": kasmvncUserDataForSchema(t),
 	} {
 		t.Run(name, func(t *testing.T) {
 			script := filepath.Join(t.TempDir(), "bootcmd.sh")

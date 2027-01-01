@@ -7,11 +7,11 @@ import (
 
 // reservedGuestUsernames are the account names a guest cloud-init must never
 // be allowed to create: Debian/Ubuntu system accounts that already exist in
-// the base image, plus the VDI technical accounts (kasm-user for the KasmVNC
-// rollback path, vdi-selkies for the Selkies streaming server). Prefixed names
-// (_foo, systemd-*) are rejected separately by IsReservedGuestUsername, so the
-// list carries the explicit special cases (www-data, debian, kasm-user, …)
-// that the prefix rules don't cover.
+// the base image, plus the VDI technical account (vdi-selkies for the
+// Selkies streaming server). Prefixed names (_foo, systemd-*) are rejected
+// separately by IsReservedGuestUsername, so the list carries the explicit
+// special cases (www-data, debian, vdi-selkies, …) that the prefix rules
+// don't cover.
 var reservedGuestUsernames = map[string]struct{}{
 	"root":             {},
 	"daemon":           {},
@@ -43,7 +43,6 @@ var reservedGuestUsernames = map[string]struct{}{
 	"pollinate":        {},
 	"ntp":              {},
 	"debian":           {},
-	"kasm-user":        {},
 	"vdi-selkies":      {},
 }
 

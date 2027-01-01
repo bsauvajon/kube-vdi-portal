@@ -52,7 +52,7 @@ func TestReconcileSession_InitHomeDir(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -154,7 +154,7 @@ func TestReconcileSession_CreateVmi(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -209,7 +209,7 @@ func TestReconcileSession_CreateVmi(t *testing.T) {
 		}
 	}
 	cloudInitUserData := cloudInitUserDataFromVmi(t, client, vmi)
-	if bootImage != "kasmweb/ubuntu-sharing-desktop:1.14.0" {
+	if bootImage != "base-debian:latest" {
 		t.Errorf("Expected VMI containerDisk image from profile, got %v", bootImage)
 	}
 
@@ -254,7 +254,7 @@ func TestReconcileSession_CloudInitDeliveredViaSecretRef(t *testing.T) {
 			"apiVersion": "vdi.corp.internal/v1alpha1",
 			"kind":       "VdiProfile",
 			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
-			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+			"spec":       map[string]interface{}{"image": "base-debian:latest"},
 		},
 	}
 
@@ -315,7 +315,7 @@ func TestReconcileSession_CloudInitDeliveredViaSecretRef(t *testing.T) {
 // to run before cloud-init's "mounts" module, so runcmd is too late.
 func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 	userData, err := buildCloudInitUserData(
-		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil, true,
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData returned an error: %v", err)
@@ -351,7 +351,7 @@ func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 // actual credential is delivered later, over the heartbeat leg, into tmpfs.
 func TestBuildCloudInitUserData_DeclaresGitCredentialHelper(t *testing.T) {
 	userData, err := buildCloudInitUserData(
-		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil, true,
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData returned an error: %v", err)
@@ -483,7 +483,7 @@ func TestReconcileSession_ImagePullFallback(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -563,7 +563,7 @@ func TestReconcileSession_SecretProjection(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -673,7 +673,7 @@ func TestReconcileSession_AgentCredentialSecretCreatedAndProjected(t *testing.T)
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -779,7 +779,7 @@ func TestReconcileSession_AgentSystemdUnitWiredAndEnabled(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -837,7 +837,7 @@ func TestReconcileSession_AgentBinaryFetchOnlyWhenURLConfigured(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -900,7 +900,7 @@ func TestReconcileSession_AgentCredentialSecretStableAcrossReconciles(t *testing
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -939,7 +939,7 @@ func TestReconcileSession_AgentCredentialSecretStableAcrossReconciles(t *testing
 	}
 }
 
-func TestReconcileSession_VncTokenAndIp(t *testing.T) {
+func TestReconcileSession_IPAndPort(t *testing.T) {
 	scheme := runtime.NewScheme()
 
 	// Create a test session
@@ -954,7 +954,7 @@ func TestReconcileSession_VncTokenAndIp(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -1004,9 +1004,8 @@ func TestReconcileSession_VncTokenAndIp(t *testing.T) {
 		t.Fatalf("Failed to get updated session: %v", err)
 	}
 
-	vncToken, found, _ := unstructured.NestedString(updatedSess.Object, "status", "vncToken")
-	if !found || vncToken == "" {
-		t.Errorf("Expected vncToken to be generated in status")
+	if _, found, _ := unstructured.NestedString(updatedSess.Object, "status", "vncToken"); found {
+		t.Errorf("Expected status.vncToken to be removed")
 	}
 
 	vncPort, found, _ := unstructured.NestedInt64(updatedSess.Object, "status", "vncPort")
@@ -1020,10 +1019,11 @@ func TestReconcileSession_VncTokenAndIp(t *testing.T) {
 	}
 }
 
-// TestReconcileSession_CloudInitNoLongerCarriesKasmVncConfig covers AD-4/Story
-// 9.3 AC2: the VNC token/UID/GID remap no longer travel via cloud-init - they
-// reach the guest through the heartbeat leg instead (internal/agent/kasmconfig).
-func TestReconcileSession_CloudInitNoLongerCarriesKasmVncConfig(t *testing.T) {
+// TestReconcileSession_CloudInitNoLongerCarriesDesktopConfig covers AD-4/Story
+// 9.3 AC2: the desktop config (token/UID/GID/resolution) no longer travels via
+// cloud-init - it reaches the guest through the heartbeat leg instead
+// (internal/agent/selkiesconfig).
+func TestReconcileSession_CloudInitNoLongerCarriesDesktopConfig(t *testing.T) {
 	scheme := runtime.NewScheme()
 
 	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
@@ -1036,7 +1036,7 @@ func TestReconcileSession_CloudInitNoLongerCarriesKasmVncConfig(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -1063,18 +1063,9 @@ func TestReconcileSession_CloudInitNoLongerCarriesKasmVncConfig(t *testing.T) {
 		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
 	}
 
-	updatedSess, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Failed to get updated session: %v", err)
-	}
-	vncToken, _, _ := unstructured.NestedString(updatedSess.Object, "status", "vncToken")
-	if vncToken == "" {
-		t.Fatalf("Expected vncToken to be generated in status")
-	}
-
 	userData := cloudInitUserDataFromVmi(t, client, vmi)
 
-	if strings.Contains(userData, `VNC_PW="`+vncToken+`"`) {
+	if strings.Contains(userData, "VNC_PW=") {
 		t.Errorf("Expected cloud-init userData to no longer carry the VNC token (AD-4: delivered via heartbeat instead), got:\n%s", userData)
 	}
 	if strings.Contains(userData, "RESOLUTION=") {
@@ -1083,13 +1074,15 @@ func TestReconcileSession_CloudInitNoLongerCarriesKasmVncConfig(t *testing.T) {
 	if strings.Contains(userData, "usermod -u") || strings.Contains(userData, "groupmod -g") {
 		t.Errorf("Expected cloud-init userData to no longer perform the UID/GID remap (AD-4: applied by the guest agent instead), got:\n%s", userData)
 	}
-	if strings.Contains(userData, "systemctl restart kasmvnc") {
-		t.Errorf("Expected cloud-init userData to no longer restart kasmvnc (AD-4: triggered by the guest agent instead), got:\n%s", userData)
+	if strings.Contains(userData, "systemctl restart selkies") {
+		t.Errorf("Expected cloud-init userData to no longer restart selkies (AD-4: triggered by the guest agent instead), got:\n%s", userData)
 	}
 }
 
+// TestReconcileSession_SelkiesMasterSecretAndDesktopStack asserts the Selkies
+// master Secret is always created, never leaks into cloud-init, and
+// status.desktopStack is persisted as "selkies".
 func TestReconcileSession_SelkiesMasterSecretAndDesktopStack(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 	scheme := runtime.NewScheme()
 
 	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
@@ -1098,7 +1091,7 @@ func TestReconcileSession_SelkiesMasterSecretAndDesktopStack(t *testing.T) {
 			"apiVersion": "vdi.corp.internal/v1alpha1",
 			"kind":       "VdiProfile",
 			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
-			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+			"spec":       map[string]interface{}{"image": "base-debian:latest"},
 		},
 	}
 
@@ -1115,10 +1108,6 @@ func TestReconcileSession_SelkiesMasterSecretAndDesktopStack(t *testing.T) {
 		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
 	}
 	userData := cloudInitUserDataFromVmi(t, client, vmi)
-
-	if !strings.Contains(userData, `VDI_DESKTOP_STACK="selkies"`) {
-		t.Errorf("Expected cloud-init userData to contain VDI_DESKTOP_STACK=\"selkies\", got:\n%s", userData)
-	}
 
 	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
 	master, err := client.Resource(secretGVR).Namespace("vdi-brice").Get(ctx, "session-test"+SelkiesMasterSecretSuffix, metav1.GetOptions{})
@@ -1155,54 +1144,6 @@ func TestReconcileSession_SelkiesMasterSecretAndDesktopStack(t *testing.T) {
 	}
 	if _, found, _ := unstructured.NestedString(updatedSess.Object, "status", "selkiesMasterToken"); found {
 		t.Errorf("Selkies master token must never be stored in VdiSession.status")
-	}
-}
-
-func TestReconcileSession_KasmVncHasNoSelkiesMasterSecret(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-	scheme := runtime.NewScheme()
-
-	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
-	profile := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "vdi.corp.internal/v1alpha1",
-			"kind":       "VdiProfile",
-			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
-			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
-		},
-	}
-
-	client := newTestFakeClient(scheme, sess, profile)
-	controller := NewSessionController(client, t.TempDir(), "192.168.122.24")
-	ctx := context.Background()
-
-	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
-		t.Fatalf("ReconcileSession failed: %v", err)
-	}
-
-	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
-	}
-	userData := cloudInitUserDataFromVmi(t, client, vmi)
-
-	if !strings.Contains(userData, `VDI_DESKTOP_STACK="kasmvnc"`) {
-		t.Errorf("Expected cloud-init userData to contain VDI_DESKTOP_STACK=\"kasmvnc\", got:\n%s", userData)
-	}
-
-	secretGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
-	_, err = client.Resource(secretGVR).Namespace("vdi-brice").Get(ctx, "session-test"+SelkiesMasterSecretSuffix, metav1.GetOptions{})
-	if err == nil || !apierrors.IsNotFound(err) {
-		t.Errorf("Expected no Selkies master Secret on kasmvnc stack, got err=%v", err)
-	}
-
-	updatedSess, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Failed to get updated session: %v", err)
-	}
-	stack, found, _ := unstructured.NestedString(updatedSess.Object, "status", "desktopStack")
-	if !found || stack != "kasmvnc" {
-		t.Errorf("Expected status.desktopStack to be 'kasmvnc', got %q (found=%v)", stack, found)
 	}
 }
 
@@ -1332,7 +1273,7 @@ func TestReconcileSession_ImagePullFallbackTriggered(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -1393,7 +1334,7 @@ func TestReconcileSession_ImagePullFallbackTriggered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to find replacement VirtualMachineInstance: %v", err)
 	}
-	if bootImage := vmiBootImage(t, vmi); bootImage != "kasmweb/ubuntu-sharing-desktop:1.14.0" {
+	if bootImage := vmiBootImage(t, vmi); bootImage != "base-debian:latest" {
 		t.Errorf("Expected replacement VMI to boot from base image, got %v", bootImage)
 	}
 }
@@ -1413,7 +1354,7 @@ func TestReconcileSession_FallbackTransitionIncrementsParityOnce(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -1479,7 +1420,7 @@ func TestReconcileSession_StopClearsBootLatencyButKeepsStopReason(t *testing.T) 
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image": "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image": "base-debian:latest",
 				"defaultResources": map[string]interface{}{
 					"cpu": "4",
 					"ram": "16Gi",
@@ -1534,7 +1475,7 @@ func TestReconcileSession_SweeperStopReasonSurvivesReconcile(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image": "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image": "base-debian:latest",
 				"defaultResources": map[string]interface{}{
 					"cpu": "4",
 					"ram": "16Gi",
@@ -1597,7 +1538,7 @@ func TestReconcileSession_ImagePullFallbackActiveNoRetrigger(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -1613,7 +1554,7 @@ func TestReconcileSession_ImagePullFallbackActiveNoRetrigger(t *testing.T) {
 	// failure signal - is what prevents a second delete/recreate. Marked with a
 	// canary annotation: the VMI builder never sets it, so if the controller
 	// ever deleted+recreated this object the annotation would disappear.
-	existingVmi := stuckVmiFixture("vdi-brice", "session-test", "kasmweb/ubuntu-sharing-desktop:1.14.0", map[string]interface{}{
+	existingVmi := stuckVmiFixture("vdi-brice", "session-test", "base-debian:latest", map[string]interface{}{
 		"test-marker": "original",
 	})
 
@@ -1659,7 +1600,7 @@ func TestReconcileSession_ImagePullFallbackNotTriggeredWithoutCustomImage(t *tes
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{
@@ -1673,7 +1614,7 @@ func TestReconcileSession_ImagePullFallbackNotTriggeredWithoutCustomImage(t *tes
 	// Booted from the base image but (implausibly) still shows a stale
 	// ImagePullBackOff condition - detection must not fire because isCustomImage
 	// gates the check before it even looks at the VMI's conditions.
-	baseVmi := stuckVmiFixture("vdi-brice", "session-test", "kasmweb/ubuntu-sharing-desktop:1.14.0", map[string]interface{}{
+	baseVmi := stuckVmiFixture("vdi-brice", "session-test", "base-debian:latest", map[string]interface{}{
 		"test-marker": "original",
 	})
 
@@ -1718,7 +1659,7 @@ func TestReconcileSession_StopDeletesVmiOnlyNotBatchJob(t *testing.T) {
 				"name": "golang-dev-standard",
 			},
 			"spec": map[string]interface{}{
-				"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+				"image":       "base-debian:latest",
 				"displayName": "Base Go & Docker Dev Tools",
 				"description": "Ubuntu VDI with Go 1.22 compiler",
 				"defaultResources": map[string]interface{}{

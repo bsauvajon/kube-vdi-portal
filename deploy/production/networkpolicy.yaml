@@ -94,8 +94,8 @@ spec:
       ports:
         - protocol: TCP
           port: 3310
-    # Same-cluster mode: the VNC websocket proxy (internal/proxy/websocket_
-    # hijack.go) dials the VMI pod's IP directly on kasmvncserver's port
+    # Same-cluster mode: the desktop proxy (internal/proxy/websocket_hijack.go
+    # -> selkies_proxy.go) dials the VMI pod's IP directly on Selkies' port
     # (session_controller.go's vncPort, 6901), bypassing any Service. Every
     # session namespace carries vdi.corp.internal/owner (see EnsureNamespace
     # in internal/api/k8s.go), so match on that instead of name prefix. Not

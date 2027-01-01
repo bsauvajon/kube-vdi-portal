@@ -18,8 +18,7 @@ import (
 )
 
 // selkiesResponseWriter wraps Gin's ResponseWriter so httputil.ReverseProxy can
-// drive it without tripping over Gin's CloseNotify behaviour in unit tests,
-// matching the wrapper used by the KasmVNC branch.
+// drive it without tripping over Gin's CloseNotify behaviour in unit tests.
 type selkiesResponseWriter struct {
 	http.ResponseWriter
 }
@@ -35,8 +34,7 @@ func writeDesktopNotReady(w http.ResponseWriter) {
 }
 
 // hijackSelkiesConnection proxies a browser request to the Selkies guest.
-// Unlike the KasmVNC branch it never requires (or injects) status.vncToken:
-// authentication is carried by the browser's selkies_token cookie, which is
+// Authentication is carried by the browser's selkies_token cookie, which is
 // forwarded untouched. The full request path is passed through unchanged
 // because Selkies runs with --subfolder=/api/v1/vdi-sessions/<name>/vnc.
 func hijackSelkiesConnection(c *gin.Context, target sessionTarget) {
@@ -147,11 +145,9 @@ func hijackSelkiesWebSocket(c *gin.Context, target sessionTarget) {
 
 	selected := wsTarget.Subprotocol()
 
-	// Construct a fresh upgrader instead of copying the package-level one:
-	// the KasmVNC branch mutates that shared global's Subprotocols field, so
-	// reading it here would be a data race. Leave Subprotocols nil so gorilla
-	// takes the selected subprotocol from responseHeader instead of
-	// re-negotiating against the browser request.
+	// Construct a fresh upgrader rather than a package-level global. Leave
+	// Subprotocols nil so gorilla takes the selected subprotocol from
+	// responseHeader instead of re-negotiating against the browser request.
 	selkiesUpgrader := websocket.Upgrader{
 		ReadBufferSize:  4096,
 		WriteBufferSize: 4096,
@@ -170,8 +166,8 @@ func hijackSelkiesWebSocket(c *gin.Context, target sessionTarget) {
 	}
 	defer wsClient.Close()
 
-	// Proxy traffic bidirectionally (same lifetime/deadline handling as the
-	// KasmVNC branch).
+	// Proxy traffic bidirectionally with the same lifetime/deadline handling
+	// as the HTTP leg.
 	var wg sync.WaitGroup
 	wg.Add(2)
 

@@ -17,7 +17,6 @@ import (
 	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/recordingupload"
 	"kube-vdi/backend/internal/agent/selkiesconfig"
-	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/desktop/selkies"
 )
 
@@ -35,41 +34,33 @@ func newUploader(apiBase, dir, session string) *recordingupload.Uploader {
 
 // --- chantier 3: câblage de la jambe d'enregistrement dans l'agent ---
 
-func TestStartRecordingsLeg_NoLegOnKasmVNCOrBatch(t *testing.T) {
+func TestStartRecordingsLeg_NoLegOnBatchOrMissingApplySeam(t *testing.T) {
 	cases := map[string]Config{
-		"kasmvnc": {
-			Stack:     desktop.StackKasmVNC,
-			Heartbeat: heartbeat.Config{ApplyKasmConfig: func(heartbeat.KasmConfig) error { return nil }},
-		},
 		"batch": {
-			Stack:     desktop.StackSelkies,
 			BatchMode: true,
-			Heartbeat: heartbeat.Config{ApplyKasmConfig: func(heartbeat.KasmConfig) error { return nil }},
+			Heartbeat: heartbeat.Config{ApplyDesktopConfig: func(heartbeat.DesktopConfig) error { return nil }},
 		},
-		"no apply seam": {
-			Stack: desktop.StackSelkies,
-		},
+		"no apply seam": {},
 	}
 	for name, cfg := range cases {
 		t.Run(name, func(t *testing.T) {
 			c := cfg
 			if leg := startRecordingsLeg(context.Background(), &c); leg != nil {
-				t.Fatalf("startRecordingsLeg returned a leg on %s, want nil (no recorder on that stack)", name)
+				t.Fatalf("startRecordingsLeg returned a leg on %s, want nil (no recorder there)", name)
 			}
 		})
 	}
 }
 
-// The recording leg must wrap ApplyKasmConfig (not replace it) and push the
+// The recording leg must wrap ApplyDesktopConfig (not replace it) and push the
 // GPO recordingEnabled state to the recorder on every heartbeat.
 func TestStartRecordingsLeg_WrapsApplyAndPushesDesiredState(t *testing.T) {
 	var applied int
 	cfg := Config{
-		Stack: desktop.StackSelkies,
 		Heartbeat: heartbeat.Config{
 			APIBase: "http://backend.invalid",
 			Name:    "s1",
-			ApplyKasmConfig: func(heartbeat.KasmConfig) error {
+			ApplyDesktopConfig: func(heartbeat.DesktopConfig) error {
 				applied++
 				return nil
 			},
@@ -80,17 +71,17 @@ func TestStartRecordingsLeg_WrapsApplyAndPushesDesiredState(t *testing.T) {
 	defer cancel()
 	leg := startRecordingsLeg(ctx, &cfg)
 	if leg == nil {
-		t.Fatal("startRecordingsLeg returned nil on the selkies stack")
+		t.Fatal("startRecordingsLeg returned nil on a desktop config")
 	}
-	if cfg.Heartbeat.ApplyKasmConfig == nil {
-		t.Fatal("ApplyKasmConfig was dropped")
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Fatal("ApplyDesktopConfig was dropped")
 	}
 
-	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{SelkiesMasterToken: "m", RecordingEnabled: false}); err != nil {
-		t.Fatalf("wrapped ApplyKasmConfig: %v", err)
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{SelkiesMasterToken: "m", RecordingEnabled: false}); err != nil {
+		t.Fatalf("wrapped ApplyDesktopConfig: %v", err)
 	}
 	if applied != 1 {
-		t.Errorf("base ApplyKasmConfig calls = %d, want 1 (the wrapper must delegate)", applied)
+		t.Errorf("base ApplyDesktopConfig calls = %d, want 1 (the wrapper must delegate)", applied)
 	}
 	if leg.recorder == nil {
 		t.Fatal("the recorder was not started after the first successful apply")
@@ -98,28 +89,27 @@ func TestStartRecordingsLeg_WrapsApplyAndPushesDesiredState(t *testing.T) {
 	if leg.recorder.Desired() {
 		t.Error("Desired() = true, want false (recordingEnabled=false was not pushed)")
 	}
-	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{SelkiesMasterToken: "m", RecordingEnabled: true}); err != nil {
-		t.Fatalf("second ApplyKasmConfig: %v", err)
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{SelkiesMasterToken: "m", RecordingEnabled: true}); err != nil {
+		t.Fatalf("second ApplyDesktopConfig: %v", err)
 	}
 	if !leg.recorder.Desired() {
 		t.Error("Desired() = false after a hot toggle to true")
 	}
 	if applied != 2 {
-		t.Errorf("base ApplyKasmConfig calls = %d, want 2", applied)
+		t.Errorf("base ApplyDesktopConfig calls = %d, want 2", applied)
 	}
 }
 
 func TestStartRecordingsLeg_KeepsTheOriginalApplyError(t *testing.T) {
 	cfg := Config{
-		Stack: desktop.StackSelkies,
 		Heartbeat: heartbeat.Config{
-			Name:            "s1",
-			ApplyKasmConfig: func(heartbeat.KasmConfig) error { return fmt.Errorf("apply failed") },
+			Name:               "s1",
+			ApplyDesktopConfig: func(heartbeat.DesktopConfig) error { return fmt.Errorf("apply failed") },
 		},
 	}
 	leg := startRecordingsLeg(context.Background(), &cfg)
-	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{}); err == nil {
-		t.Fatal("wrapped ApplyKasmConfig swallowed the base error")
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{}); err == nil {
+		t.Fatal("wrapped ApplyDesktopConfig swallowed the base error")
 	}
 	if leg.recorder != nil {
 		t.Error("the recorder started despite a failed apply")
@@ -127,16 +117,15 @@ func TestStartRecordingsLeg_KeepsTheOriginalApplyError(t *testing.T) {
 }
 
 // The heartbeat loop uses Runner.cfg (a value copy taken at NewRunner time):
-// the wrapped ApplyKasmConfig must be part of THAT config, otherwise the
+// the wrapped ApplyDesktopConfig must be part of THAT config, otherwise the
 // loop calls the original seam and the recorder never starts in production.
 func TestStartRecordingsLeg_RunnerConfigDrivesTheRecorder(t *testing.T) {
 	var applied int
 	cfg := Config{
-		Stack: desktop.StackSelkies,
 		Heartbeat: heartbeat.Config{
 			APIBase: "http://backend.invalid",
 			Name:    "s1",
-			ApplyKasmConfig: func(heartbeat.KasmConfig) error {
+			ApplyDesktopConfig: func(heartbeat.DesktopConfig) error {
 				applied++
 				return nil
 			},
@@ -148,15 +137,15 @@ func TestStartRecordingsLeg_RunnerConfigDrivesTheRecorder(t *testing.T) {
 	if leg == nil || leg.runner == nil {
 		t.Fatal("startRecordingsLeg did not build the heartbeat runner")
 	}
-	apply := leg.runner.Config().ApplyKasmConfig
+	apply := leg.runner.Config().ApplyDesktopConfig
 	if apply == nil {
-		t.Fatal("the runner config carries no ApplyKasmConfig")
+		t.Fatal("the runner config carries no ApplyDesktopConfig")
 	}
-	if err := apply(heartbeat.KasmConfig{SelkiesMasterToken: "m", RecordingEnabled: false}); err != nil {
-		t.Fatalf("runner ApplyKasmConfig: %v", err)
+	if err := apply(heartbeat.DesktopConfig{SelkiesMasterToken: "m", RecordingEnabled: false}); err != nil {
+		t.Fatalf("runner ApplyDesktopConfig: %v", err)
 	}
 	if applied != 1 {
-		t.Errorf("base ApplyKasmConfig calls = %d, want 1", applied)
+		t.Errorf("base ApplyDesktopConfig calls = %d, want 1", applied)
 	}
 	if leg.recorder == nil {
 		t.Fatal("the recorder was not started through the runner's config")

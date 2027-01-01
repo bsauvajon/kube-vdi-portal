@@ -21,7 +21,6 @@ import (
 	"k8s.io/client-go/dynamic"
 	sigyaml "sigs.k8s.io/yaml"
 
-	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
@@ -277,10 +276,10 @@ const (
 //
 // RequiresMountsFor pins the unit's start to the NFS home mount (implies
 // After= on the generated .mount unit too). Without it the agent can start
-// before the mount lands, apply KasmVNC's first config against the local
+// before the mount lands, apply the first desktop config against the local
 // overlay directory, and then never re-apply once the real NFS home mount
-// shadows it - kasmconfig.Apply's hash marker sees no change and skips,
-// leaving kasmvncserver stuck without a valid ~/.vnc/passwd.
+// shadows it - the applied hash marker sees no change and skips, leaving the
+// desktop stuck without its home.
 func agentSystemdUnit(homeMountPath string) string {
 	return fmt.Sprintf(`[Unit]
 Description=kube-vdi-agent heartbeat/GPO daemon
@@ -517,14 +516,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		running = val
 	}
 
-	vncToken, _, _ := unstructured.NestedString(session.Object, "status", "vncToken")
-	if vncToken == "" && running {
-		var genErr error
-		vncToken, genErr = generateRandomToken()
-		if genErr != nil {
-			return fmt.Errorf("failed to generate VNC token: %w", genErr)
-		}
-	}
 	ipAddress := ""
 
 	// Build owner reference pointing to session
@@ -537,13 +528,11 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		BlockOwnerDeletion: func(b bool) *bool { return &b }(true),
 	}
 
-	// Selkies POC: per-session master token, stored in its own Secret (never
+	// Selkies: per-session master token, stored in its own Secret (never
 	// status / cloud-init) and delivered to the guest only via the
-	// agent-authenticated heartbeat. Created only for the selkies stack.
-	if desktop.Current() == desktop.StackSelkies {
-		if _, err := c.ensureSelkiesMasterSecret(ctx, namespace, name, ownerRef); err != nil {
-			return fmt.Errorf("failed to ensure selkies master secret: %w", err)
-		}
+	// agent-authenticated heartbeat.
+	if _, err := c.ensureSelkiesMasterSecret(ctx, namespace, name, ownerRef); err != nil {
+		return fmt.Errorf("failed to ensure selkies master secret: %w", err)
 	}
 
 	// Collect user secrets to deliver via cloud-init (env-style -> /etc/vdi-env,
@@ -598,15 +587,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	// VDI_USERNAME (see internal/agent/activity).
 	agentEnvLines := []string{
 		fmt.Sprintf("AGENT_SECRET=%q", agentSecretValue),
-		// Guest desktop stack selection ("kasmvnc" or "selkies"), always
-		// projected so the agent on the guest agrees with the backend.
-		fmt.Sprintf("VDI_DESKTOP_STACK=%q", desktop.Current()),
-		// The same token status.vncToken carries and the backend's VNC
-		// reverse-proxy always sends as Basic Auth. Bootstrapping
-		// kube-vdi-agent's KasmVNC password with this (instead of
-		// AGENT_SECRET) closes the 401 race window between VM boot and the
-		// agent's first successful heartbeat.
-		fmt.Sprintf("VDI_VNC_TOKEN=%q", vncToken),
 		fmt.Sprintf("VDI_SESSION_NAMESPACE=%q", namespace),
 		fmt.Sprintf("VDI_SESSION_NAME=%q", name),
 		// AD-2 cross-cluster amendment: resolved once here, baked into this
@@ -633,13 +613,10 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	// must mount a path relative to that root, not the real host path, or
 	// the mount fails with ENOENT even though the directory exists on disk.
 	nfsClientExportPath := filepath.Join("/users", username)
-	// Chantier 1 re-review (C7): the named guest account is a Selkies-stack
-	// feature. On the KasmVNC rollback stack kasmconfig creates and remaps
-	// kasm-user itself and would collide with a cloud-init account at
-	// uid/gid 1000 (fallback) or at the IdP gid - so nothing is created there
-	// and no write_files entry is owned by <username>.
-	createGuestAccount := desktop.Current() == desktop.StackSelkies
-	cloudInitUserData, err := buildCloudInitUserData(homeMountPath, c.NfsServerAddr, nfsClientExportPath, username, uid, gid, agentEnvLines, envLines, cloudInitFiles, createGuestAccount)
+	// Chantier 1: the named guest account <username> is created by cloud-init
+	// (group via bootcmd with its explicit gid, account via the users
+	// module) and every user-owned write_files entry is deferred to it.
+	cloudInitUserData, err := buildCloudInitUserData(homeMountPath, c.NfsServerAddr, nfsClientExportPath, username, uid, gid, agentEnvLines, envLines, cloudInitFiles)
 	if err != nil {
 		return fmt.Errorf("failed to build cloud-init userData: %w", err) // Finding 5
 	}
@@ -764,9 +741,9 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		return fmt.Errorf("failed to set VdiSession status: %w", err)
 	}
 
-	// Persist the guest desktop stack alongside status (kept across stops,
-	// mirroring vncToken). Never carries the master token itself.
-	if err = unstructured.SetNestedField(session.Object, desktop.Current(), "status", "desktopStack"); err != nil {
+	// Persist the guest desktop stack alongside status (kept across stops).
+	// Always "selkies"; never carries the master token.
+	if err = unstructured.SetNestedField(session.Object, "selkies", "status", "desktopStack"); err != nil {
 		return fmt.Errorf("failed to set desktopStack in VdiSession status: %w", err)
 	}
 
@@ -782,9 +759,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	}
 
 	if running {
-		if err = unstructured.SetNestedField(session.Object, vncToken, "status", "vncToken"); err != nil {
-			return fmt.Errorf("failed to set vncToken in VdiSession status: %w", err)
-		}
 		if err = unstructured.SetNestedField(session.Object, int64(vncPort), "status", "vncPort"); err != nil {
 			return fmt.Errorf("failed to set vncPort in VdiSession status: %w", err)
 		}
@@ -803,7 +777,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		// capacity - see sweeper_controller.go's accrueIdleReclaim.
 		unstructured.RemoveNestedField(session.Object, "status", "stopReason")
 	} else {
-		// Conserve vncToken as per Option 1 to avoid mismatch on next start
 		unstructured.RemoveNestedField(session.Object, "status", "vncPort")
 		unstructured.RemoveNestedField(session.Object, "status", "ip")
 		// Stop: drop only the boot-latency marker so the next start is
@@ -869,16 +842,14 @@ func SecretValue(item unstructured.Unstructured) string {
 const AgentCredentialSecretSuffix = "-agent-credential"
 
 // ensureAgentCredentialSecret fetches the session's per-VM agent credential
-// Secret, creating it with a fresh random value the first time (mirrors the
-// existing "generate once, when empty" vncToken pattern). The value is
+// Secret, creating it with a fresh random value the first time. The value is
 // stable across reconciles once created.
 func (c *SessionController) ensureAgentCredentialSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
 	return ensureAgentCredentialSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef)
 }
 
 // ensureSelkiesMasterSecret fetches the session's Selkies master token
-// Secret, creating it with a fresh random value the first time (selkies
-// stack only).
+// Secret, creating it with a fresh random value the first time.
 func (c *SessionController) ensureSelkiesMasterSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
 	return ensureSelkiesMasterSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef)
 }
@@ -887,8 +858,8 @@ func (c *SessionController) ensureSelkiesMasterSecret(ctx context.Context, names
 // userData referenced by the VMI's cloudInitNoCloud.userDataSecretRef. KubeVirt
 // caps *inline* userData at 2048 bytes ("userdata exceeds 2048 byte limit.
 // Should use UserDataSecretRef for larger data") and our bootstrap payload runs
-// past that; a Secret has no such limit. It also keeps AGENT_SECRET and
-// VDI_VNC_TOKEN out of the VMI spec, which is readable by anyone who can get
+// past that; a Secret has no such limit. It also keeps AGENT_SECRET and the
+// Selkies master secret out of the VMI spec, which is readable by anyone who can get
 // VMIs in the namespace.
 //
 // The suffix must differ from AgentCredentialSecretSuffix and the secret must
@@ -934,7 +905,7 @@ func cloudInitSecretUserData(item unstructured.Unstructured) string {
 // as reserved for mDNS (RFC 6762) and refuses to route it to a unicast DNS
 // server, so every *.svc.cluster.local lookup fails instantly — without emitting
 // a single packet — while ordinary names resolve fine. That breaks the NFS home
-// mount and the agent download alike, leaving the VM up but with no KasmVNC.
+// mount and the agent download alike, leaving the VM up but with no desktop.
 //
 // Registering cluster.local as an explicit routing domain ("~") lifts that
 // refusal. It has to be set globally *together with* DNS=, not as a bare
@@ -1089,23 +1060,16 @@ func bashrcUserEnvHook() string {
 // buildCloudInitUserData builds the #cloud-config userData delivered to the guest VMI
 // via the cloudInitNoCloud volume. It covers bootstrap only (AD-4): the home mount and
 // any env-style secrets written as KEY=VALUE lines to /etc/vdi-env; file-style secrets
-// get their own write_files entry. KasmVNC's own config (UID/GID, VNC password,
-// resolution) is no longer delivered here — it's applied continuously by the guest
-// agent from the heartbeat leg (internal/agent/kasmconfig).
+// get their own write_files entry. The Selkies desktop config (UID/GID, resolution,
+// session options) is not delivered here — it's applied continuously by the guest
+// agent from the heartbeat leg (internal/agent/selkiesconfig).
 //
 // Chantier 1: it also creates the guest account named after the real login
 // (username, uid/gid from the spec) - the primary group with its explicit gid
 // via bootcmd, the account via the users module - and splits the bootstrap
 // files into /etc/vdi/agent.env (root:root, agent secrets) and /etc/vdi-env
 // (<username>:<username>, user variables only).
-//
-// Chantier 1 re-review (C7): the account is created ONLY on the Selkies stack.
-// On the KasmVNC rollback stack the agent's kasmconfig leg creates and remaps
-// kasm-user itself, and a cloud-init account at uid/gid 1000 (or at the IdP
-// gid) would collide with it - groupadd -g 1000 kasm-user / groupmod -g <gid>
-// would fail and the rollback would never apply. createGuestAccount is the
-// single switch.
-func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, username string, uid, gid int64, agentEnvLines, userEnvLines []string, files []cloudInitFile, createGuestAccount bool) (string, error) {
+func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, username string, uid, gid int64, agentEnvLines, userEnvLines []string, files []cloudInitFile) (string, error) {
 	// Sanitize variables to prevent shell injection (Finding 2)
 	safeHome := sanitizeShellArg(homeMountPath)
 	if strings.TrimSpace(nfsServerAddr) == "" {
@@ -1121,18 +1085,8 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 	// stage: write_files runs before users-groups, so a <username>-owned file
 	// can only be written after the users module has created the account.
 	// Both halves of the owner are resolved BY NAME by cloud-init (C3).
-	//
-	// On the KasmVNC stack no account is created (C7), so nothing may be
-	// owned by <username>: a deferred entry would fail at the final stage on
-	// chownbyname("<username>") and take the whole write_files module down.
 	userOwner := guestOwner(username)
-	userOwned := func() (owner string, deferred bool) {
-		if !createGuestAccount {
-			return "root:root", false
-		}
-		return userOwner, true
-	}
-	vdiEnvOwner, vdiEnvDefer := userOwned()
+	vdiEnvOwner, vdiEnvDefer := userOwner, true
 
 	// Chantier 1 re-review (C6): cc_bootcmd shellifies the WHOLE list into a
 	// single /bin/sh script, so the group creation MUST come first - the DNS
@@ -1140,11 +1094,10 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 	// or no resolver is found, and a groupadd placed after it is then never
 	// reached. The DNS block is also wrapped in a subshell so its exits can
 	// never terminate the rest of the bootcmd script either.
-	bootCmd := []string{}
-	if createGuestAccount {
-		bootCmd = append(bootCmd, guestGroupBootCmd(username, gid))
+	bootCmd := []string{
+		guestGroupBootCmd(username, gid),
+		"(" + clusterLocalResolvedFix(clusterDNSAddr()) + "\n)",
 	}
-	bootCmd = append(bootCmd, "("+clusterLocalResolvedFix(clusterDNSAddr())+"\n)")
 
 	config := CloudInitConfig{
 		BootCmd: bootCmd,
@@ -1197,25 +1150,23 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 				Content:     guestUserEnvScript(),
 			},
 		},
-		// No more `chown kasm-user` runcmd: /etc/vdi-env and /run/secrets are
-		// carried by write_files with the right owner (deferred to the final
-		// stage, after the users module created <username>).
+		// No chown runcmd needed: /etc/vdi-env and /run/secrets are carried
+		// by write_files with the right owner (deferred to the final stage,
+		// after the users module created <username>).
 		RunCmd: []string{},
 	}
 
-	if createGuestAccount {
-		config.Users = []CloudInitUser{{
-			Name:         sanitizeShellArg(username),
-			UID:          uid,
-			PrimaryGroup: sanitizeShellArg(username),
-			HomeDir:      safeHome,
-			Shell:        "/bin/bash",
-			LockPasswd:   true,
-			NoCreateHome: true,
-		}}
-	}
+	config.Users = []CloudInitUser{{
+		Name:         sanitizeShellArg(username),
+		UID:          uid,
+		PrimaryGroup: sanitizeShellArg(username),
+		HomeDir:      safeHome,
+		Shell:        "/bin/bash",
+		LockPasswd:   true,
+		NoCreateHome: true,
+	}}
 
-	secretOwner, secretDefer := userOwned()
+	secretOwner, secretDefer := userOwner, true
 	for _, f := range files {
 		config.WriteFiles = append(config.WriteFiles, CloudInitWriteFile{
 			Path:        f.path,

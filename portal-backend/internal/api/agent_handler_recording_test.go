@@ -13,7 +13,6 @@ import (
 // --- Chantier 3 : sessionOptions.recordingEnabled sur le heartbeat agent ---
 
 func TestHandleAgentHeartbeat_MockMode_ResponseIncludesRecordingEnabled(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "")
 	ClearMockStore()
 	delete(store.profiles, GlobalProfileName)
 	r := SetupRouter()
@@ -59,7 +58,6 @@ func TestHandleAgentHeartbeat_MockMode_ResponseIncludesRecordingEnabled(t *testi
 }
 
 func TestHandleAgentHeartbeat_MockMode_RecordingEnabledDefaultsTrue(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "")
 	ClearMockStore()
 	delete(store.profiles, GlobalProfileName)
 	delete(store.profiles, "profile-no-recording-field")

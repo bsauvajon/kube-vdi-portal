@@ -1,5 +1,10 @@
 # POC Selkies — rapport et critères go/no-go
 
+> **Archive historique (23/12/2026)** — document de POC conservé pour
+> référence. La documentation active du bureau Selkies est
+> [`docs/stack/stack.md`](../stack/stack.md) ; les mentions KasmVNC et
+> `VDI_DESKTOP_STACK` ci-dessous décrivent l'état antérieur au retrait.
+
 > **Statut : validé, pile de bureau par défaut depuis le 28/12/2026.** Campagne
 > E2E locale exécutée le 23/12/2026 sur la stack k3s locale (k3s v1.37.4,
 > KubeVirt v1.8.4, Keycloak, JuiceFS, registre local), Traefik exposé sur

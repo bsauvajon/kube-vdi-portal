@@ -20,7 +20,6 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"kube-vdi/backend/internal/controllers"
-	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/metrics"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/gvr"
@@ -76,7 +75,7 @@ var errAgentSecretNotFound = &agentError{"agent credential secret not found"}
 // resolveSelkiesMasterToken lit le secret maître de la session (live : Secret
 // <name>-selkies-master ; mock : store.sessions[key]["selkiesMasterToken"]).
 // Headless batch VMIs have no VdiSession master secret and get an empty
-// token without error, mirroring resolveKasmConfig's batch fallback.
+// token without error, mirroring resolveDesktopConfig's batch fallback.
 func resolveSelkiesMasterToken(ctx context.Context, namespace, name string) (string, error) {
 	if DynamicClient != nil {
 		secret, err := DynamicClient.Resource(agentSecretGVR).Namespace(namespace).Get(ctx, name+selkiesMasterSecretSuffix, metav1.GetOptions{})
@@ -108,25 +107,25 @@ func resolveSelkiesMasterToken(ctx context.Context, namespace, name string) (str
 	return token, nil
 }
 
-// defaultKasmResolution is the only resolution VdiSession currently supports
-// (session_controller.go's ReconcileSession hardcodes the same value before
-// this story - AD-4 only changes how it reaches the guest, not its source).
-const defaultKasmResolution = "1920x1080"
+// defaultDesktopResolution is the only resolution VdiSession currently
+// supports (session_controller.go's ReconcileSession hardcodes the same value
+// before this story - AD-4 only changes how it reaches the guest, not its
+// source).
+const defaultDesktopResolution = "1920x1080"
 
-// KasmConfig is the desired KasmVNC identity/credential state delivered to
-// the guest agent over the heartbeat leg (AD-4, Story 9.3): the agent applies
-// it continuously instead of relying on a one-shot cloud-init runcmd.
-type KasmConfig struct {
-	PosixUID    int64  `json:"posixUid"`
-	PosixGID    int64  `json:"posixGid"`
-	VncPassword string `json:"vncPassword"`
-	Resolution  string `json:"resolution"`
+// DesktopConfig is the desired Selkies desktop identity/config delivered to
+// the guest agent over the heartbeat leg (AD-4): the agent applies it
+// continuously instead of relying on a one-shot cloud-init runcmd.
+type DesktopConfig struct {
+	PosixUID   int64  `json:"posixUid"`
+	PosixGID   int64  `json:"posixGid"`
+	Resolution string `json:"resolution"`
 }
 
 // isBatchJob reports whether namespace/name identifies a VdiBatchJob rather
 // than a VdiSession. Headless batch VMIs run the same kube-vdi-agent binary
 // and heartbeat leg as desktop sessions (AD-2), but have no VdiSession to
-// poll: without this check, resolveSessionPolicy/resolveKasmConfig's
+// poll: without this check, resolveSessionPolicy/resolveDesktopConfig's
 // session Get 404s on every one of the agent's 30s polls for the job's
 // entire runtime.
 func isBatchJob(ctx context.Context, namespace, name string) bool {
@@ -140,22 +139,22 @@ func isBatchJob(ctx context.Context, namespace, name string) bool {
 	return ok
 }
 
-// resolveKasmConfig resolves the desired KasmVNC config (Story 9.3, AC3) for
-// the session, mirroring resolveSessionPolicy's dual-mode shape. UID/GID
-// default to 1000 when unset, matching session_controller.go's own default
+// resolveDesktopConfig resolves the desired Selkies desktop config for the
+// session, mirroring resolveSessionPolicy's dual-mode shape. UID/GID default
+// to 1000 when unset, matching session_controller.go's own default
 // (ReconcileSession, spec.posixUid/posixGid).
-func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig, error) {
+func resolveDesktopConfig(ctx context.Context, namespace, name string) (DesktopConfig, error) {
 	if DynamicClient != nil {
 		session, err := DynamicClient.Resource(gvr.Session).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) && isBatchJob(ctx, namespace, name) {
-				// Headless batch VMIs have no KasmVNC to configure and never
-				// wire ApplyKasmConfig (cmd/kube-vdi-agent/main.go) - this
-				// default is never actually applied on the guest, it just
-				// keeps the heartbeat from failing.
-				return KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultKasmResolution}, nil
+				// Headless batch VMIs have no Selkies desktop to configure
+				// and never wire ApplyDesktopConfig (cmd/kube-vdi-agent/main.go)
+				// - this default is never actually applied on the guest, it
+				// just keeps the heartbeat from failing.
+				return DesktopConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultDesktopResolution}, nil
 			}
-			return KasmConfig{}, err
+			return DesktopConfig{}, err
 		}
 		uid, foundUID, _ := unstructured.NestedInt64(session.Object, "spec", "posixUid")
 		if !foundUID {
@@ -165,8 +164,7 @@ func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig,
 		if !foundGID {
 			gid = 1000
 		}
-		vncToken, _, _ := unstructured.NestedString(session.Object, "status", "vncToken")
-		return KasmConfig{PosixUID: uid, PosixGID: gid, VncPassword: vncToken, Resolution: defaultKasmResolution}, nil
+		return DesktopConfig{PosixUID: uid, PosixGID: gid, Resolution: defaultDesktopResolution}, nil
 	}
 
 	store.mu.RLock()
@@ -174,9 +172,9 @@ func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig,
 	store.mu.RUnlock()
 	if !ok {
 		if isBatchJob(ctx, namespace, name) {
-			return KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultKasmResolution}, nil
+			return DesktopConfig{PosixUID: 1000, PosixGID: 1000, Resolution: defaultDesktopResolution}, nil
 		}
-		return KasmConfig{}, errAgentSecretNotFound
+		return DesktopConfig{}, errAgentSecretNotFound
 	}
 	uid := int64(1000)
 	if v, ok := sess["posixUid"].(int64); ok {
@@ -186,8 +184,7 @@ func resolveKasmConfig(ctx context.Context, namespace, name string) (KasmConfig,
 	if v, ok := sess["posixGid"].(int64); ok {
 		gid = v
 	}
-	vncToken, _ := sess["vncToken"].(string)
-	return KasmConfig{PosixUID: uid, PosixGID: gid, VncPassword: vncToken, Resolution: defaultKasmResolution}, nil
+	return DesktopConfig{PosixUID: uid, PosixGID: gid, Resolution: defaultDesktopResolution}, nil
 }
 
 // recordFirstAgentHeartbeat is a best-effort observation of the KPI SPEC
@@ -467,12 +464,12 @@ func HandleAgentHeartbeat(c *gin.Context) {
 		}
 	}
 
-	kasmConfig, err := resolveKasmConfig(ctx, namespace, name)
+	desktopConfig, err := resolveDesktopConfig(ctx, namespace, name)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": gin.H{
 				"code":    "INTERNAL_ERROR",
-				"message": "Failed to resolve KasmVNC config: " + err.Error(),
+				"message": "Failed to resolve desktop config: " + err.Error(),
 			},
 		})
 		return
@@ -480,19 +477,16 @@ func HandleAgentHeartbeat(c *gin.Context) {
 
 	// The Selkies master token is delivered only over this agent-authenticated
 	// heartbeat channel; never log it, never expose it in status or any
-	// frontend-facing response. Empty for kasmvnc and batch jobs.
-	selkiesMasterToken := ""
-	if desktop.Current() == desktop.StackSelkies {
-		selkiesMasterToken, err = resolveSelkiesMasterToken(ctx, namespace, name)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": gin.H{
-					"code":    "INTERNAL_ERROR",
-					"message": "Failed to resolve Selkies master token.",
-				},
-			})
-			return
-		}
+	// frontend-facing response. Empty for batch jobs.
+	selkiesMasterToken, err := resolveSelkiesMasterToken(ctx, namespace, name)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": gin.H{
+				"code":    "INTERNAL_ERROR",
+				"message": "Failed to resolve Selkies master token.",
+			},
+		})
+		return
 	}
 
 	rotated, err := security.IssueAgentToken(namespace, name, secret, agentTokenTTL)
@@ -512,10 +506,10 @@ func HandleAgentHeartbeat(c *gin.Context) {
 	// the guest agent tell "nothing to do" apart from "erase the cached
 	// credential" (internal/agent/gitcred). The token here is the only
 	// secret this handler adds to a response that already carries
-	// vncPassword over the same per-VM-authenticated channel.
+	// selkiesMasterToken over the same per-VM-authenticated channel.
 	// Cache-Control: no-store unconditionally (review fix): the response
-	// carries vncPassword even when no grant is active, and a conditional
-	// header's mere presence would otherwise signal grant existence.
+	// carries selkiesMasterToken, and a conditional header's mere presence
+	// would otherwise signal grant existence.
 	c.Header("Cache-Control", "no-store")
 	gitAccess := gin.H{"active": false}
 	if grant, ok := security.GitCredentials.Deliver(namespace, name); ok {
@@ -537,13 +531,12 @@ func HandleAgentHeartbeat(c *gin.Context) {
 				"audioEnabled":      policy.AudioEnabled,
 				"recordingEnabled":  policy.RecordingEnabled,
 			},
-			"posixUid":           kasmConfig.PosixUID,
-			"posixGid":           kasmConfig.PosixGID,
-			"vncPassword":        kasmConfig.VncPassword,
-			"resolution":         kasmConfig.Resolution,
+			"posixUid":           desktopConfig.PosixUID,
+			"posixGid":           desktopConfig.PosixGID,
+			"resolution":         desktopConfig.Resolution,
 			"policyHash":         policyHash,
 			"gitAccess":          gitAccess,
-			"desktopStack":       desktop.Current(),
+			"desktopStack":       "selkies",
 			"selkiesMasterToken": selkiesMasterToken,
 		},
 	})

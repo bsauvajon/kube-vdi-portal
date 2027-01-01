@@ -473,7 +473,7 @@ func TestEffectiveInactivityTimeout(t *testing.T) {
 	}{
 		{0, 120 * time.Minute},
 		{30, 30 * time.Minute},
-		{10, 15 * time.Minute},  // below min → clamped to 15
+		{10, 15 * time.Minute},   // below min → clamped to 15
 		{300, 240 * time.Minute}, // above max → clamped to 240
 		{120, 120 * time.Minute},
 	}

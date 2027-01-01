@@ -12,7 +12,6 @@ import (
 	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/recordingupload"
 	"kube-vdi/backend/internal/agent/selkiesconfig"
-	"kube-vdi/backend/internal/desktop"
 	"kube-vdi/backend/internal/desktop/selkies"
 )
 
@@ -34,9 +33,8 @@ var shutdownBudget = 15 * time.Second
 var finalHeartbeatBudget = 2 * time.Second
 
 // recordingsLeg wires the Selkies recorder (GPO-driven), the segment uploader
-// and the shutdown flush into the agent. It is a no-op on the KasmVNC stack
-// and on headless batch VMIs: KasmVNC has no recorder, so nothing must
-// regress there.
+// and the shutdown flush into the agent. It is a no-op on headless batch
+// VMIs: no recorder runs there.
 type recordingsLeg struct {
 	recorder *selkiesconfig.Recorder
 	uploader *recordingupload.Uploader
@@ -48,15 +46,16 @@ type recordingsLeg struct {
 	recorderWG sync.WaitGroup
 }
 
-// startRecordingsLeg wraps the heartbeat's ApplyKasmConfig so that, once the
+// startRecordingsLeg wraps the heartbeat's ApplyDesktopConfig so that, once the
 // first Selkies config has been applied, the recorder and the uploader run
 // for the lifetime of the agent. The GPO recordingEnabled state delivered by
 // every heartbeat is pushed to the recorder, which starts or finalizes the
 // current segment accordingly.
 //
-// It returns nil when the stack has no recorder (KasmVNC, batch).
+// It returns nil on headless batch VMIs (no recorder) and when no apply seam
+// is wired.
 func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
-	if cfg.BatchMode || cfg.Stack != desktop.StackSelkies || cfg.Heartbeat.ApplyKasmConfig == nil {
+	if cfg.BatchMode || cfg.Heartbeat.ApplyDesktopConfig == nil {
 		return nil
 	}
 
@@ -65,13 +64,13 @@ func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
 
 	// The wrapper must be in place BEFORE the Runner copies its Config:
 	// Runner.cfg is a value copy, so wrapping cfg.Heartbeat afterwards would
-	// leave the heartbeat loop calling the original, unwrapped ApplyKasmConfig
+	// leave the heartbeat loop calling the original, unwrapped ApplyDesktopConfig
 	// and the recorder would never start.
 	leg := &recordingsLeg{}
 	var once sync.Once
-	baseApply := cfg.Heartbeat.ApplyKasmConfig
+	baseApply := cfg.Heartbeat.ApplyDesktopConfig
 	var recorder *selkiesconfig.Recorder
-	cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
+	cfg.Heartbeat.ApplyDesktopConfig = func(kc heartbeat.DesktopConfig) error {
 		// Before a Selkies restart triggered by a config change, ask for the
 		// recording to stop: Selkies only emits recording.stop on
 		// DELETE /api/recording, never on SIGTERM.

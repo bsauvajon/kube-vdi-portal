@@ -15,7 +15,7 @@ import (
 const cpuSampleWindow = 200 * time.Millisecond
 
 // xauthPath is the guest login's X cookie location (chantier 1): under the
-// NFS-mounted home rather than the retired kasm-user local home.
+// NFS-mounted home.
 func xauthPath(username string) string {
 	return "/home/" + username + "/.Xauthority"
 }
@@ -179,7 +179,7 @@ func parseCPUStat(out string) (idle uint64, total uint64, err error) {
 // detectTerminalActive reports whether any tmux pane or screen session shows a
 // running foreground process. Missing tools (no tmux/screen) yield "not
 // active" with no error (AC2). The terminal tools are invoked as the guest
-// login (chantier 1) rather than the retired kasm-user.
+// login (chantier 1).
 func detectTerminalActive(ctx context.Context, username string) (bool, error) {
 	if tmuxHasForegroundJob(ctx, username) {
 		return true, nil

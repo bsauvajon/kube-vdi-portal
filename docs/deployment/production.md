@@ -194,11 +194,6 @@ Symptômes côté VM et cause probable :
 | secrets `secret-key-type: env` invisibles dans un shell | le shell n'est pas un shell de **login** ni un bash interactif | `/etc/profile.d/vdi-env.sh` (sourcé par `/etc/profile` et par le hook `/etc/bash.bashrc`) ne charge `/etc/vdi-env` que pour le compte **propriétaire** du fichier — `sudo -i` / `su -` en root ne chargent rien |
 | `echo $API_TOKEN` vide alors que le shell est bien celui de `<username>` | le snippet exige `id -u` = `stat -c %u /etc/vdi-env` ; un `/etc/vdi-env` chowné ailleurs (dérive) n'est plus chargé | recréer la session (l'identité invitée est immuable) |
 
-En rollback KasmVNC (`VDI_DESKTOP_STACK=kasmvnc`), le cloud-init ne crée
-**aucun** compte : c'est l'agent (`kasmconfig`, ensure-account) qui crée puis
-remappe `kasm-user`. Un `groupadd -g 1000 kasm-user` en échec signale une
-image hors contrat (un autre groupe occupe déjà gid 1000).
-
 ## DNS et TLS wildcard (CAP-14)
 
 Le proxy de port applicatif expose les applications des VM sous
@@ -261,6 +256,29 @@ wildcard).
    d'implémentation et de support n'est pas justifié tant que le wildcard est
    disponible. Décision à reconsidérer si le wildcard s'avère indisponible.
 
+## Migration depuis KasmVNC (Phase B)
+
+Le backend Phase B ne sert plus que la console Selkies. Une session encore
+créée sur l'ancienne image KasmVNC n'a pas de Secret `-selkies-master` :
+`POST /api/v1/vdi-sessions/<name>/vnc-token` renvoie `503 DESKTOP_NOT_READY` et
+sa console est perdue dès le rollout backend (la VM reste allumée, le home NFS
+est intact). Aucune nouvelle session KasmVNC n'est possible.
+
+Ordre de migration après (ou concomitamment à) le déploiement du backend Phase B :
+
+1. Construire et pousser la nouvelle image de base sans KasmVNC
+   (`make build-base-image-k3s`).
+2. Mettre à jour `VdiProfile.spec.image` de chaque profil vers cette image.
+3. Recréer les sessions existantes (arrêt/suppression puis création) pour
+   qu'elles démarrent sur la nouvelle image, créent leur compte `<username>` et
+   leur Secret `<session>-selkies-master`.
+
+> [!WARNING]
+> Après Phase B, **aucun rollback KasmVNC n'est possible** (paquet retiré de
+> l'image, code KasmVNC supprimé du backend, de l'agent et du proxy). Le
+> rollback des Deployments décrit ci-dessous ne restaure pas KasmVNC : prévoyez
+> la recréation des sessions sur l'image Selkies.
+
 ## Rollback
 
 ```bash
@@ -270,7 +288,9 @@ kubectl -n kube-vdi rollout undo deployment/portal-frontend
 
 Les deux Deployments sont sans état (l'état des sessions vit dans les CRD, pas
 dans les pods), donc le rollback est sûr à tout moment et ne nécessite pas de
-vider les sessions au préalable.
+vider les sessions au préalable. Ce rollback ne concerne que les Deployments
+applicatifs : il ne restaure ni l'image de base ni KasmVNC (impossible après
+Phase B, voir « Migration depuis KasmVNC »).
 
 ## Garde-fou CI
 

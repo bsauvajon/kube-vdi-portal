@@ -272,7 +272,7 @@ func DialSession(sessionId, targetIP string, targetPort int64) (io.ReadWriteClos
 }
 
 // DialBatchLog reaches a headless batch VMI's passive log listener
-// (internal/agent/logstream) the same way the VNC path reaches KasmVNC
+// (internal/agent/logstream) the same way the console path reaches Selkies
 // (websocket_hijack.go): straight through the pod network in same-cluster
 // mode, through the DIAL_REQ tunnel when the workload cluster is remote.
 // Without this, dialing unconditionally through DialSession fails with

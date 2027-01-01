@@ -53,9 +53,9 @@ type Recorder struct {
 	// can ship it. Optional.
 	OnFinalized func(name string, durationS float64)
 
-	// desired is nil until SetDesired is called: an unset state keeps the POC
-	// behaviour (always record), so a recorder wired without the GPO leg is
-	// unchanged.
+	// desired is nil until SetDesired is called: an unset state keeps the
+	// default behaviour (always record), so a recorder wired without the GPO
+	// leg is unchanged.
 	desired atomic.Pointer[bool]
 
 	mu         sync.Mutex
@@ -85,8 +85,8 @@ func (r *Recorder) SetDesired(enabled bool) {
 	r.desired.Store(&v)
 }
 
-// Desired reports the desired state, defaulting to true (POC behaviour) when
-// the GPO leg never set one.
+// Desired reports the desired state, defaulting to true when the GPO leg
+// never set one.
 func (r *Recorder) Desired() bool {
 	if v := r.desired.Load(); v != nil {
 		return *v
@@ -283,7 +283,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 // session that never recorded) there is nothing to finalize, and issuing a
 // DELETE would be a pointless call against an idle server. When the status
 // query itself fails the state is unknown, so the DELETE is still attempted
-// (best effort, as in the POC) rather than risking a lost segment.
+// (best effort) rather than risking a lost segment.
 func (r *Recorder) shutdownFlush(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	active, err := r.Client.RecordingActive(sctx)

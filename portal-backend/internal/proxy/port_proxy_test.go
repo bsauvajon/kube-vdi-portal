@@ -117,11 +117,10 @@ func setupMockSession(t *testing.T, userID, name, status, ip string, vncPort int
 			return nil, false
 		}
 		return map[string]interface{}{
-			"user":     userID,
-			"status":   status,
-			"ip":       ip,
-			"vncPort":  vncPort,
-			"vncToken": "irrelevant-for-port-proxy",
+			"user":    userID,
+			"status":  status,
+			"ip":      ip,
+			"vncPort": vncPort,
 		}, true
 	})
 	t.Cleanup(func() { SetGetMockSession(nil) })

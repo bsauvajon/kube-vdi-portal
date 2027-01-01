@@ -22,8 +22,8 @@ func TestParseAuditLog_Fixture(t *testing.T) {
 	if first.Type != EventExec || first.Binary != "ls" || first.Argv != "ls -la /tmp" {
 		t.Fatalf("first event = %+v, want ls/ls -la /tmp", first)
 	}
-	if first.UID != 1000 || first.CWD != "/home/kasm-user" {
-		t.Fatalf("first event ctx = %+v, want uid 1000 cwd /home/kasm-user", first)
+	if first.UID != 1000 || first.CWD != "/home/alice" {
+		t.Fatalf("first event ctx = %+v, want uid 1000 cwd /home/alice", first)
 	}
 	second := got[1]
 	if second.Binary != "sudo" || second.UID != 1000 {

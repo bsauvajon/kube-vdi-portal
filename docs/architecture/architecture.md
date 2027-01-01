@@ -4,8 +4,8 @@
 
 Kube-VDI est un portail self-service de provisionnement d'environnements de
 bureau virtuels (VDI) dans un cluster Kubernetes. Il s'appuie sur **KubeVirt**
-pour l'exécution des machines virtuelles et sur **KasmVNC** pour le bureau
-graphique accessible depuis le navigateur.
+pour l'exécution des machines virtuelles et sur **Selkies** pour le bureau
+graphique accessible depuis le navigateur (XFCE 4 sur Xvfb, pile unique).
 
 ```
 ┌─────────────────┐      ┌──────────────────┐      ┌──────────────────────┐
@@ -50,12 +50,12 @@ Chaque handler vérifie `DynamicClient != nil` :
 |---|---|
 | `internal/api` | Handlers Gin, routage, initialisation du client Kubernetes, store mock |
 | `internal/controllers` | `ImageController` — boucle de réconciliation des `VdiBuildJob` (pods Kaniko, sync `VdiCustomImage.status`) ; contrôleurs session / batch / scheduling |
-| `internal/proxy` | Hijack WebSocket pour VNC ; proxy navigateur → port VNC du VMI KubeVirt ; **proxy de port applicatif (CAP-14)** : reverse proxy HTTP/WS par Host pour exposer un port whitelisté d'un VMI derrière `<port>-<slug>.<domaine>` |
+| `internal/proxy` | Proxy bureau Selkies (HTTP + WebSocket) navigateur → port du VMI KubeVirt ; **proxy de port applicatif (CAP-14)** : reverse proxy HTTP/WS par Host pour exposer un port whitelisté d'un VMI derrière `<port>-<slug>.<domaine>` |
 | `internal/security` | Vérification JWT OIDC (JWKS), tokens visuels à usage unique pour VNC, hachage MD5 des namespaces, whitelist de ports + grants/sessions du proxy de port (`PortPolicy`, `PortGrant`) |
 | `pkg/apis/vdi/v1alpha1` | Définitions Go de toutes les CRD (VdiSession, VdiProfile, VdiSnippet, VdiCustomImage, VdiBuildJob, VdiBatchJob, VdiWorkloadCluster) |
 | `cmd/typescriptify` | Générateur AST Go → TypeScript (parité de types frontend/backend) |
 | `cmd/workload-agent` | Relais réseau (tunnel) déployé par cluster de workload |
-| `cmd/kube-vdi-agent` | Agent invité exécuté dans la VM (heartbeat, GPO, config KasmVNC) |
+| `cmd/kube-vdi-agent` | Agent invité exécuté dans la VM (heartbeat, GPO, config Selkies) |
 
 ## Isolation utilisateur
 
@@ -118,8 +118,8 @@ git clone https://forge/… ─▶ git-credential-vdi get ─▶ lit le fichier 
 - **Le seul canal qui transporte le token est la réponse du heartbeat**
   (`HandleAgentHeartbeat`), déjà authentifié par le credential agent
   per-VM existant (AD-2/Story 2.6) et déjà porteur d'un secret
-  (`vncPassword`) — pas de nouvelle classe d'exposition, mais c'est le point
-  exact qu'une revue sécurité doit examiner.
+  (`selkiesMasterToken`) — pas de nouvelle classe d'exposition, mais c'est le
+  point exact qu'une revue sécurité doit examiner.
 - **Côté invité**, `internal/agent/gitcred` écrit le credential sous
   `/run/vdi` (tmpfs, jamais le home NFS monté) ; le binaire agent expose une
   sous-commande `git-credential`, déclarée à git via `/etc/gitconfig`
@@ -173,15 +173,15 @@ ARCHITECTURE-SPINE du projet et se résument à :
   seul artefact de disque VM bootable (+ métadonnées cloud-init), consommé à
   l'identique par desktop et batch. La distinction desktop/headless est portée
   par le userData cloud-init au moment de la création du VMI.
-- **AD-4 — L'agent invité est seul propriétaire de la config KasmVNC** : le
+- **AD-4 — L'agent invité est seul propriétaire de la config Selkies** : le
   build d'image n'installe que les logiciels ; cloud-init ne fait que le
   bootstrap (montage `/home`, dépôt de l'agent + unité systemd + `/etc/vdi-env`) ;
-  l'agent applique la config KasmVNC désirée (UID/GID, mot de passe VNC,
-  résolution) à chaque poll heartbeat, uniquement en cas de dérive détectée par
-  comparaison de hachage. En cas d'échec de poll, la dernière config connue
-  reste appliquée (fail-safe).
+  l'agent applique la config Selkies désirée (UID/GID, jeton maître, mot de
+  passe/options de session, résolution) à chaque poll heartbeat, uniquement en
+  cas de dérive détectée par comparaison de hachage. En cas d'échec de poll, la
+  dernière config connue reste appliquée (fail-safe).
 - **Cross-cluster** : quand le backend et le cluster de workload ne partagent
-  pas de réseau routable, le chemin VNC/log passe par un tunnel inversé initié
-  par l'agent du cluster de workload (`VdiWorkloadCluster.spec.backendURL`
-  résout l'URL du backend pour le heartbeat, résolue au moment de la génération
-  du cloud-init).
+  pas de réseau routable, le chemin bureau Selkies/log passe par un tunnel
+  inversé initié par l'agent du cluster de workload
+  (`VdiWorkloadCluster.spec.backendURL` résout l'URL du backend pour le
+  heartbeat, résolue au moment de la génération du cloud-init).

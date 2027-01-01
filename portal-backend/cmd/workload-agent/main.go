@@ -105,7 +105,7 @@ func fetchToken(ctx context.Context, backendURL string) (string, error) {
 
 	bootstrapToken := os.Getenv("TUNNEL_BOOTSTRAP_TOKEN")
 	if bootstrapToken != "" {
-		req.Header.Set("Authorization", "Bearer " + bootstrapToken)
+		req.Header.Set("Authorization", "Bearer "+bootstrapToken)
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
@@ -314,7 +314,7 @@ func isAllowedPort(portStr string) bool {
 	}
 	var allowedPorts []string
 	if allowed == "" {
-		// 6901/8443: KasmVNC. logstream.DefaultPort: Story 9.2's batch VMI
+		// 6901/8443: Selkies desktop. logstream.DefaultPort: Story 9.2's batch VMI
 		// stdout/stderr log leg (a separate port from VNC, per AD-2).
 		allowedPorts = []string{"6901", "8443", strconv.Itoa(logstream.DefaultPort)}
 	} else {

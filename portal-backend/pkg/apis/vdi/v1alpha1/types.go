@@ -47,7 +47,6 @@ type VdiProfileSpec struct {
 	// RecordingEnabled drives the Selkies session recorder on the guest agent
 	// (chantier 3). Same *bool semantics as above: nil falls through to the
 	// next link in the resolution chain, whose built-in default is true.
-	// KasmVNC has no recorder, so the field is a no-op on that stack.
 	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 }
 
@@ -192,7 +191,6 @@ type SessionStatus struct {
 	Status                  string `json:"status"` // "ARRÊTÉE" | "EN COURS DE COMPILATION" | "DÉMARRÉE" | "Pending" | "Error"
 	IP                      string `json:"ip,omitempty"`
 	VncPort                 int    `json:"vncPort,omitempty"`
-	VncToken                string `json:"vncToken,omitempty"`
 	NodeName                string `json:"nodeName,omitempty"`
 	ResourceTier            string `json:"resourceTier,omitempty"`
 	LastActiveTime          string `json:"lastActiveTime,omitempty"`
@@ -212,8 +210,7 @@ type SessionStatus struct {
 	// "inactivity"). Set only by the sweeper; absent for a manual stop.
 	StopReason string `json:"stopReason,omitempty"`
 	// DesktopStack identifie la pile de bureau invité de la session
-	// ("kasmvnc" ou "selkies") ; le proxy et l'API l'utilisent pour choisir
-	// le protocole de console (Task 8/9).
+	// (toujours "selkies") ; conservé pour compatibilité API/CRD.
 	DesktopStack string `json:"desktopStack,omitempty"`
 }
 

@@ -14,7 +14,7 @@ import (
 
 type Token struct {
 	Role string `json:"role"` // "controller" | "viewer"
-	Slot []int  `json:"slot"` // nil : pas de gamepad dans le POC
+	Slot []int  `json:"slot"` // nil : pas de gamepad
 }
 
 type Client struct {

@@ -29,9 +29,9 @@ apparaît immédiatement, sans attendre la boucle KubeVirt.
 ### 3. Accéder au bureau
 
 Depuis une session active, ouvrez la **console** : le bureau graphique
-(KasmVNC) s'affiche directement dans le navigateur, sans plugin. L'accès est
+(Selkies) s'affiche directement dans le navigateur, sans plugin. L'accès est
 restreint au propriétaire authentifié de la session (token visuel à usage
-unique, puis cookie de session).
+unique, puis jeton de session Selkies transmis dans le fragment d'URL).
 
 ### 4. Personnaliser son image (build)
 

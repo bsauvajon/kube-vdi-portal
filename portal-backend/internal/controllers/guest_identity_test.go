@@ -29,7 +29,7 @@ func TestReconcileSession_ReservedIdentitySetsError(t *testing.T) {
 			"apiVersion": "vdi.corp.internal/v1alpha1",
 			"kind":       "VdiProfile",
 			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
-			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+			"spec":       map[string]interface{}{"image": "base-debian:latest"},
 		},
 	}
 
@@ -72,7 +72,7 @@ func TestReconcileSession_ReservedUIDRejected(t *testing.T) {
 			"apiVersion": "vdi.corp.internal/v1alpha1",
 			"kind":       "VdiProfile",
 			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
-			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+			"spec":       map[string]interface{}{"image": "base-debian:latest"},
 		},
 	}
 
@@ -95,72 +95,11 @@ func TestReconcileSession_ReservedUIDRejected(t *testing.T) {
 	}
 }
 
-// TestReconcileSession_KasmVNCStackCreatesNoGuestAccount covers the
-// chantier-1 re-review C7 fix end to end: the named guest account is created
-// only on the Selkies stack, so a session reconciled with
-// VDI_DESKTOP_STACK=kasmvnc must emit NO users section and NO groupadd.
-// kasmconfig creates and remaps kasm-user itself and would collide with a
-// cloud-init account at uid/gid 1000 (local fallback) or at the IdP gid.
-func TestReconcileSession_KasmVNCStackCreatesNoGuestAccount(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-
-	scheme := runtime.NewScheme()
-	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
-	_ = unstructured.SetNestedField(sess.Object, "brice", "spec", "username")
-	_ = unstructured.SetNestedField(sess.Object, int64(1000), "spec", "posixUid")
-	_ = unstructured.SetNestedField(sess.Object, int64(1000), "spec", "posixGid")
-
-	profile := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "vdi.corp.internal/v1alpha1",
-			"kind":       "VdiProfile",
-			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
-			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
-		},
-	}
-
-	client := newTestFakeClient(scheme, sess, profile)
-	controller := NewSessionController(client, t.TempDir(), "192.168.122.24")
-	ctx := context.Background()
-
-	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
-		t.Fatalf("ReconcileSession failed: %v", err)
-	}
-
-	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
-	}
-	userData := cloudInitUserDataFromVmi(t, client, vmi)
-
-	if strings.Contains(userData, "groupadd --gid") {
-		t.Errorf("kasmvnc: cloud-init must not create a guest group (kasmconfig owns kasm-user), got:\n%s", userData)
-	}
-	if strings.Contains(userData, "\nusers:") {
-		t.Errorf("kasmvnc: cloud-init must not emit a users section, got:\n%s", userData)
-	}
-	if strings.Contains(userData, "brice:brice") {
-		t.Errorf("kasmvnc: no write_files entry may be owned by the absent <username> account, got:\n%s", userData)
-	}
-	// The rest of the bootstrap must be unchanged, or the rollback session
-	// loses its NFS home, its agent and its secrets.
-	for _, want := range []string{
-		"path: /etc/vdi/agent.env",
-		"path: /etc/vdi-env",
-		"path: " + agentUnitPath,
-		`VDI_DESKTOP_STACK="kasmvnc"`,
-	} {
-		if !strings.Contains(userData, want) {
-			t.Errorf("kasmvnc: expected the bootstrap to keep %q, got:\n%s", want, userData)
-		}
-	}
-}
-
 // chantier-1 desktop cloud-init contract: the bootcmd stage creates the
 // <username> group with its explicit gid, the users module creates the account
 // (uid/home/shell, primary group linked by name), and the bootstrap files
 // split into /etc/vdi/agent.env (root:root) and /etc/vdi-env
-// (<username>:<username>), with no kasm-user reference anywhere.
+// (<username>:<username>).
 //
 // The shape asserted here is the one cloud-init actually accepts (chantier 1
 // review C1/C2/C3): no `gid` key in groups/users, and an owner whose group
@@ -169,20 +108,18 @@ func TestReconcileSession_KasmVNCStackCreatesNoGuestAccount(t *testing.T) {
 func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) {
 	agentEnvLines := []string{
 		`AGENT_SECRET="s3cr3t"`,
-		`VDI_VNC_TOKEN="tok"`,
 		`VDI_SESSION_NAMESPACE="vdi-brice"`,
 		`VDI_SESSION_NAME="s1"`,
 		`VDI_API_BASE="http://api"`,
 		`VDI_USER_ID="brice"`,
 		`VDI_USERNAME="brice"`,
-		`VDI_DESKTOP_STACK="selkies"`,
 	}
 	userEnvLines := []string{`API_TOKEN="secret-token"`}
 	files := []cloudInitFile{{path: "/run/secrets/git-ssh-key", content: "ssh-rsa data"}}
 
 	userData, err := buildCloudInitUserData(
 		"/home/brice", "10.0.0.10", "/users/brice", "brice", 1001, 1001,
-		agentEnvLines, userEnvLines, files, true,
+		agentEnvLines, userEnvLines, files,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData failed: %v", err)
@@ -310,16 +247,5 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 	}
 	if !strings.Contains(hook, "grep -q") || !strings.Contains(hook, ">> /etc/bash.bashrc") {
 		t.Errorf("the bashrc hook must be idempotent (grep guard) and append-only, got %q", hook)
-	}
-
-	// No kasm-user reference anywhere (chantier 1).
-	if strings.Contains(userData, "kasm-user") {
-		t.Errorf("expected no kasm-user reference in desktop cloud-init, got:\n%s", userData)
-	}
-	// runcmd no longer chowns kasm-user.
-	for _, rc := range parsed.RunCmd {
-		if strings.Contains(rc, "chown kasm-user") {
-			t.Errorf("runcmd must not chown kasm-user, got %q", rc)
-		}
 	}
 }

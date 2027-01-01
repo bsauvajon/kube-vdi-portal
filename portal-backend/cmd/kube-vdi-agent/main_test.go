@@ -11,7 +11,6 @@ import (
 	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/logstream"
 	"kube-vdi/backend/internal/agent/selkiesconfig"
-	"kube-vdi/backend/internal/desktop"
 )
 
 func TestLoadConfig_RequiresIdentityEnv(t *testing.T) {
@@ -25,11 +24,11 @@ func TestLoadConfig_RequiresIdentityEnv(t *testing.T) {
 }
 
 func TestLoadConfig_DefaultsAPIBase(t *testing.T) {
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -43,11 +42,8 @@ func TestLoadConfig_DefaultsAPIBase(t *testing.T) {
 	if cfg.Heartbeat.Namespace != "vdi-brice" || cfg.Heartbeat.Name != "session-test" || cfg.Heartbeat.Secret != "s3cr3t" {
 		t.Errorf("unexpected identity in config: %+v", cfg.Heartbeat)
 	}
-	if cfg.Heartbeat.ApplyClipboard == nil {
-		t.Error("expected ApplyClipboard to be wired")
-	}
-	if cfg.Heartbeat.ApplyKasmConfig == nil {
-		t.Error("expected ApplyKasmConfig to be wired on a desktop VMI (AD-4)")
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Error("expected ApplyDesktopConfig to be wired on a desktop VMI (AD-4)")
 	}
 	if cfg.BatchMode {
 		t.Error("expected BatchMode false when VDI_BATCH_MODE is unset")
@@ -123,8 +119,8 @@ func TestLoadConfig_BatchModeDoesNotRequireUserID(t *testing.T) {
 	if !cfg.BatchMode {
 		t.Fatal("expected BatchMode true")
 	}
-	if cfg.Heartbeat.ApplyKasmConfig != nil {
-		t.Error("expected ApplyKasmConfig to stay unwired on a headless batch VMI (AD-4) - it has no KasmVNC to configure")
+	if cfg.Heartbeat.ApplyDesktopConfig != nil {
+		t.Error("expected ApplyDesktopConfig to stay unwired on a headless batch VMI (AD-4) - it has no desktop to configure")
 	}
 }
 
@@ -204,33 +200,22 @@ func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
 	}
 }
 
-// POC Selkies: VDI_DESKTOP_STACK=selkies swaps the desktop config leg to
-// selkiesconfig, disables the separate clipboard apply (policy rides the
-// selkies hash), and leaves the bootstrap config without any secret.
-func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
+// The desktop stack wires selkiesconfig and leaves the bootstrap config without
+// any secret (the master token arrives on the heartbeat).
+func TestLoadConfig_WiresSelkiesConfig(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
 	cfg, err := loadConfig()
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.Stack != desktop.StackSelkies {
-		t.Errorf("Stack = %q, want %q", cfg.Stack, desktop.StackSelkies)
-	}
-	if cfg.Heartbeat.ApplyKasmConfig == nil {
-		t.Error("expected ApplyKasmConfig to be wired for selkies")
-	}
-	if cfg.Heartbeat.ApplyClipboard != nil {
-		t.Error("expected ApplyClipboard to be nil for selkies (policy rides ApplyKasmConfig)")
-	}
-	if cfg.BootstrapKasmConfig == nil || cfg.BootstrapKasmConfig.SelkiesMasterToken != "" || cfg.BootstrapKasmConfig.VncPassword != "" {
-		t.Errorf("expected secret-less selkies bootstrap config, got %+v", cfg.BootstrapKasmConfig)
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Error("expected ApplyDesktopConfig to be wired")
 	}
 	if cfg.AuditReceiver == nil {
 		t.Fatal("expected Selkies audit webhook receiver wired")
@@ -252,7 +237,7 @@ func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
 	if got := cfg.Heartbeat.EventsSource(); len(got) != 1 || got[0].Type != audit.EventClipboard {
 		t.Errorf("EventsSource = %+v, want buffered clipboard event", got)
 	}
-	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080"}); err == nil {
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080"}); err == nil {
 		t.Error("expected selkies apply to refuse a heartbeat without a master token")
 	}
 }
@@ -272,7 +257,6 @@ func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
 	cfg, err := loadConfig()
 	if err != nil {
@@ -298,53 +282,6 @@ func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
 	}
 	if !sawExec || !sawClipboard {
 		t.Fatalf("EventsSource = %+v, want both exec (auditd) and webhook clipboard", events)
-	}
-}
-
-func TestLoadConfig_DefaultStackIsSelkies(t *testing.T) {
-	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
-	t.Setenv("VDI_SESSION_NAME", "session-test")
-	t.Setenv("AGENT_SECRET", "s3cr3t")
-	t.Setenv("VDI_USER_ID", "brice")
-	t.Setenv("VDI_USERNAME", "brice")
-	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "")
-
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
-	}
-	if cfg.Stack != desktop.StackSelkies {
-		t.Errorf("Stack = %q, want %q", cfg.Stack, desktop.StackSelkies)
-	}
-	if cfg.Heartbeat.ApplyClipboard != nil {
-		t.Error("expected ApplyClipboard to stay nil on selkies path")
-	}
-	if cfg.AuditReceiver == nil {
-		t.Error("expected Selkies audit receiver on default selkies path")
-	}
-}
-
-func TestLoadConfig_KasmVNCRollbackStack(t *testing.T) {
-	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
-	t.Setenv("VDI_SESSION_NAME", "session-test")
-	t.Setenv("AGENT_SECRET", "s3cr3t")
-	t.Setenv("VDI_USER_ID", "brice")
-	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
-	}
-	if cfg.Stack != desktop.StackKasmVNC {
-		t.Errorf("Stack = %q, want %q", cfg.Stack, desktop.StackKasmVNC)
-	}
-	if cfg.Heartbeat.ApplyClipboard == nil {
-		t.Error("expected ApplyClipboard wired on kasmvnc path")
-	}
-	if cfg.AuditReceiver != nil {
-		t.Error("expected no Selkies audit receiver on kasmvnc path")
 	}
 }
 
@@ -428,67 +365,18 @@ func TestMain_GitCredentialDispatch_RoutingPredicate(t *testing.T) {
 	}
 }
 
-// Chantier 1: on the Selkies stack VDI_USERNAME is mandatory - the guest
-// account is named after it and there is no kasm-user fallback.
-func TestLoadConfig_SelkiesRequiresUsername(t *testing.T) {
+// Chantier 1: on the desktop stack VDI_USERNAME is mandatory - the guest
+// account is named after it and there is no fallback.
+func TestLoadConfig_DesktopRequiresUsername(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_USERNAME", "")
 	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
 	if _, err := loadConfig(); err == nil {
-		t.Fatal("expected error when VDI_USERNAME is missing on the Selkies stack")
-	}
-}
-
-// Chantier 1: on the KasmVNC rollback stack (or legacy sessions) VDI_USERNAME
-// is not mandatory and falls back to kasm-user. Chantier 4A made Selkies the
-// default stack, so the rollback stack must be selected explicitly.
-func TestLoadConfig_KasmVNCUsernameFallsBackToKasmUser(t *testing.T) {
-	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
-	t.Setenv("VDI_SESSION_NAME", "session-test")
-	t.Setenv("AGENT_SECRET", "s3cr3t")
-	t.Setenv("VDI_USER_ID", "brice")
-	t.Setenv("VDI_USERNAME", "")
-	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
-	}
-	if cfg.Activity.Username != "kasm-user" {
-		t.Errorf("Activity.Username = %q, want kasm-user fallback", cfg.Activity.Username)
-	}
-}
-
-// Chantier 1 re-review (C7): on the KasmVNC stack the backend creates NO
-// named account (buildCloudInitUserData gates it on the Selkies stack), but
-// VDI_USERNAME is still projected. It must therefore stay the HOME identity
-// (kasm-user is remapped to /home/<username>) while the detectors keep
-// probing kasm-user - the account kasmvnc.service actually runs as. Probing
-// <username> there would silently disable the terminal signal.
-func TestLoadConfig_KasmVNCSudoAccountIsKasmUser(t *testing.T) {
-	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
-	t.Setenv("VDI_SESSION_NAME", "session-test")
-	t.Setenv("AGENT_SECRET", "s3cr3t")
-	t.Setenv("VDI_USER_ID", "brice")
-	t.Setenv("VDI_USERNAME", "thomas")
-	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
-
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatalf("loadConfig: %v", err)
-	}
-	if cfg.Activity.Username != "thomas" {
-		t.Errorf("Activity.Username = %q, want thomas (the home identity)", cfg.Activity.Username)
-	}
-	if cfg.Activity.SudoAccount != "kasm-user" {
-		t.Errorf("Activity.SudoAccount = %q, want kasm-user (the account kasmvnc.service runs as)", cfg.Activity.SudoAccount)
+		t.Fatal("expected error when VDI_USERNAME is missing on the desktop stack")
 	}
 }
 
@@ -500,7 +388,6 @@ func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_USERNAME", "thomas")
 	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "")
 
 	cfg, err := loadConfig()
 	if err != nil {
@@ -509,18 +396,13 @@ func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
 	if cfg.Activity.Username != "thomas" {
 		t.Errorf("Activity.Username = %q, want thomas", cfg.Activity.Username)
 	}
-	// Selkies: vdi-desktop.service is User=<username>, so the detectors sudo
-	// as the same account they read the X cookie of.
-	if cfg.Activity.SudoAccount != "thomas" {
-		t.Errorf("Activity.SudoAccount = %q, want thomas", cfg.Activity.SudoAccount)
-	}
 }
 
 // Chantier 1 review M2: the binary must hand the guest login to
 // selkiesconfig.Apply. Without this the Selkies leg would verify (and run the
 // desktop as) the wrong account. The apply seam is stubbed so nothing touches
 // /etc or a real getent; the heartbeat payload carries a master token because
-// ApplyKasmConfig short-circuits without one.
+// ApplyDesktopConfig short-circuits without one.
 func TestLoadConfig_PropagatesUsernameToSelkiesConfig(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
 	t.Setenv("VDI_SESSION_NAME", "session-test")
@@ -528,7 +410,6 @@ func TestLoadConfig_PropagatesUsernameToSelkiesConfig(t *testing.T) {
 	t.Setenv("VDI_USER_ID", "brice")
 	t.Setenv("VDI_USERNAME", "thomas")
 	t.Setenv("VDI_BATCH_MODE", "")
-	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
 	orig := applySelkiesConfig
 	t.Cleanup(func() { applySelkiesConfig = orig })
@@ -545,14 +426,14 @@ func TestLoadConfig_PropagatesUsernameToSelkiesConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig: %v", err)
 	}
-	if cfg.Heartbeat.ApplyKasmConfig == nil {
-		t.Fatal("expected ApplyKasmConfig to be wired on the selkies stack")
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Fatal("expected ApplyDesktopConfig to be wired")
 	}
-	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{
 		PosixUID: 1001, PosixGID: 1001, Resolution: "1920x1080",
 		SelkiesMasterToken: "master-token",
 	}); err != nil {
-		t.Fatalf("ApplyKasmConfig: %v", err)
+		t.Fatalf("ApplyDesktopConfig: %v", err)
 	}
 
 	if calls != 1 {

@@ -2,8 +2,6 @@ package audit
 
 import (
 	"log/slog"
-	"os"
-	"strings"
 	"time"
 )
 
@@ -13,14 +11,12 @@ import (
 // every source is best-effort, failures are debug-logged, and an auditd
 // miss degrades to shell history (documented as circumventable).
 type Collector struct {
-	// HomeDir is the desktop user's home (KasmVNC log + shell history).
+	// HomeDir is the desktop user's home (shell history).
 	HomeDir string
 	// AuditLogPath overrides DefaultAuditLogPath (images, tests).
 	AuditLogPath string
 
 	auditOffset int64
-	kasmLog     string
-	kasmOffset  int64
 	shellOffset int64
 }
 
@@ -28,7 +24,6 @@ type Collector struct {
 // events. Safe to call every heartbeat tick; never fails.
 func (c *Collector) Collect(now time.Time) []InVmEvent {
 	var out []InVmEvent
-	out = append(out, c.collectClipboard(now)...)
 	out = append(out, c.collectExec(now)...)
 	return out
 }
@@ -38,31 +33,6 @@ func (c *Collector) auditPath() string {
 		return c.AuditLogPath
 	}
 	return DefaultAuditLogPath
-}
-
-func (c *Collector) collectClipboard(now time.Time) []InVmEvent {
-	if c.kasmLog == "" {
-		c.kasmLog = FindKasmLog(c.HomeDir)
-		if c.kasmLog == "" {
-			return nil
-		}
-	}
-	// The instance log path is stable per boot; re-resolve if it vanished
-	// (log rotation renames the file).
-	if _, err := os.Stat(c.kasmLog); err != nil {
-		c.kasmLog = FindKasmLog(c.HomeDir)
-		c.kasmOffset = 0
-		if c.kasmLog == "" {
-			return nil
-		}
-	}
-	lines, off, err := TailFile(c.kasmLog, c.kasmOffset)
-	if err != nil {
-		slog.Debug("audit: clipboard tail failed", "path", c.kasmLog, "error", err)
-		return nil
-	}
-	c.kasmOffset = off
-	return ParseDLPLog(strings.NewReader(strings.Join(lines, "\n")), now)
 }
 
 func (c *Collector) collectExec(now time.Time) []InVmEvent {

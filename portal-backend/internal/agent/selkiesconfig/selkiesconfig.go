@@ -24,8 +24,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-
-	"kube-vdi/backend/internal/agent/posixuser"
 )
 
 // Config is the desired Selkies desktop state for this VM. PosixUID/PosixGID,
@@ -59,12 +57,21 @@ var (
 	unitPath        = "/etc/systemd/system/selkies.service"
 )
 
-// runCmd/chown mirror kasmconfig's test seams; defaults delegate to the shared
-// posixuser helpers.
-var (
-	runCmd = posixuser.RunCmd
-	chown  = posixuser.Chown
-)
+// runCmd executes name with args (never a shell string - argv slices avoid
+// injection by construction). A package var so tests can stub it out; no real
+// systemd is available in CI.
+var runCmd = func(name string, args ...string) error {
+	//nolint:gosec // G204: name/args are argv slices from this package's own fixed call sites (systemctl), never a shell string built from untrusted input
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %v: %w: %s", name, args, err, out)
+	}
+	return nil
+}
+
+// chown is os.Chown behind a package var so tests (running unprivileged) can
+// stub it out - only root can chown to an arbitrary uid/gid.
+var chown = os.Chown
 
 // dnsLabel matches a DNS-1123 label (SessionName is a Kubernetes resource
 // name fragment; bounding it also keeps log/unit context predictable).
@@ -104,8 +111,8 @@ func AuditToken(master string) string {
 // StopRecordingBeforeRestart est appelé par Apply avant le redémarrage de
 // selkies, uniquement quand la config change. L'agent y branche l'API Selkies
 // locale (DELETE /api/recording) pour que le segment courant soit finalisé et
-// que recording.stop soit émis par Selkies. No-op par défaut (tests, autre
-// pile).
+// que recording.stop soit émis par Selkies. No-op par défaut (tests, ou avant
+// branchement par l'agent).
 var StopRecordingBeforeRestart = func(cfg Config) error { return nil }
 
 // Apply reconciles the guest's Selkies config to cfg, only writing anything
@@ -237,7 +244,7 @@ func desiredHash(cfg Config) string {
 }
 
 // parseResolution parses the heartbeat's "WIDTHxHEIGHT" resolution string
-// (same contract as kasmconfig's).
+// into the integer width/height the Xvfb screen consumes.
 func parseResolution(resolution string) (width, height int, err error) {
 	w, h, ok := strings.Cut(resolution, "x")
 	if !ok {
@@ -310,8 +317,8 @@ WantedBy=multi-user.target
 `, cfg.Resolution)
 
 	// Chantier 1: the desktop runs as the real <username> account (its primary
-	// group is the same-name <username> group cloud-init created), not the
-	// retired kasm-user. RuntimeDirectory=vdi-desktop gives it its own
+	// group is the same-name <username> group cloud-init created), never a
+	// shared technical account. RuntimeDirectory=vdi-desktop gives it its own
 	// XDG_RUNTIME_DIR under /run/vdi-desktop.
 	desktop := fmt.Sprintf(`[Unit]
 Description=VDI Xfce desktop (%s)
@@ -375,8 +382,8 @@ func restartServices() error {
 	return runCmd("systemctl", "restart", "selkies")
 }
 
-// writeAtomic writes content to path via temp-file-then-rename, root-owned
-// (matching kasmconfig's bookkeeping writer).
+// writeAtomic writes content to path via temp-file-then-rename, root-owned -
+// used only for the agent's own bookkeeping (the hash marker and selkies.env).
 func writeAtomic(path string, content []byte, perm os.FileMode) error {
 	//nolint:gosec // G301: /etc/vdi is world-traversable by design; the secret-bearing files themselves are 0600
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

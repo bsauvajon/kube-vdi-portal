@@ -16,7 +16,7 @@ import (
 
 func TestHeartbeat_DecodesRecordingEnabled(t *testing.T) {
 	var mu sync.Mutex
-	var got KasmConfig
+	var got DesktopConfig
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -42,7 +42,7 @@ func TestHeartbeat_DecodesRecordingEnabled(t *testing.T) {
 		Namespace: "vdi-brice",
 		Name:      "session-test",
 		Secret:    "s3cr3t",
-		ApplyKasmConfig: func(kc KasmConfig) error {
+		ApplyDesktopConfig: func(kc DesktopConfig) error {
 			mu.Lock()
 			got = kc
 			mu.Unlock()
@@ -71,7 +71,7 @@ func TestHeartbeat_DecodesRecordingEnabled(t *testing.T) {
 // decoder therefore exposes the raw value and the caller decides.
 func TestHeartbeat_AbsentRecordingEnabledDecodesFalse(t *testing.T) {
 	var mu sync.Mutex
-	var got KasmConfig
+	var got DesktopConfig
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -95,7 +95,7 @@ func TestHeartbeat_AbsentRecordingEnabledDecodesFalse(t *testing.T) {
 		Namespace: "vdi-brice",
 		Name:      "session-test",
 		Secret:    "s3cr3t",
-		ApplyKasmConfig: func(kc KasmConfig) error {
+		ApplyDesktopConfig: func(kc DesktopConfig) error {
 			mu.Lock()
 			got = kc
 			mu.Unlock()
@@ -159,13 +159,13 @@ func TestRunner_FinalFlushSendsAccumulatedEventsAndPolicyHash(t *testing.T) {
 
 	var buf audit.Buffer
 	cfg := Config{
-		APIBase:         srv.URL,
-		Namespace:       "vdi-brice",
-		Name:            "session-test",
-		Secret:          "s3cr3t",
-		ApplyKasmConfig: func(KasmConfig) error { return nil },
-		EventsSource:    func() []audit.InVmEvent { return buf.Drain() },
-		interval:        10 * time.Millisecond,
+		APIBase:            srv.URL,
+		Namespace:          "vdi-brice",
+		Name:               "session-test",
+		Secret:             "s3cr3t",
+		ApplyDesktopConfig: func(DesktopConfig) error { return nil },
+		EventsSource:       func() []audit.InVmEvent { return buf.Drain() },
+		interval:           10 * time.Millisecond,
 	}
 
 	runner := NewRunner(cfg)

@@ -471,8 +471,8 @@ var workloadClusterGVR = schema.GroupVersionResource{
 // runs as an in-cluster pod there (AD-2), so the podSelector-based "portal
 // backend" egress rule below never matches it - the guest's heartbeat leg
 // (internal/agent/heartbeat) would be silently dropped without this ipBlock,
-// which is exactly what leaves KasmVNC never started (kasmconfig.Apply is
-// only invoked from a successful heartbeat response). Resolution mirrors
+// which is exactly what leaves the Selkies desktop never started (the config
+// apply is only invoked from a successful heartbeat response). Resolution mirrors
 // session_controller.go's resolveAPIBase: only a single, unambiguous
 // VdiWorkloadCluster.spec.backendURL yields a rule; any other case (none,
 // several) returns nil rather than guessing.
@@ -811,7 +811,7 @@ func ensureNfsCiliumEgressPolicy(ctx context.Context, namespace string) error {
 							map[string]interface{}{
 								"matchLabels": map[string]interface{}{
 									"k8s:io.kubernetes.pod.namespace": svcNamespace,
-									"app":                              svcName,
+									"app":                             svcName,
 								},
 							},
 						},
