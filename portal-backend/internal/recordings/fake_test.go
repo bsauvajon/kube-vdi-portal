@@ -28,7 +28,6 @@ type fakeObject struct {
 }
 
 type fakeUpload struct {
-	parts []byte
 	byNum map[int][]byte
 	meta  map[string]string
 }
@@ -47,6 +46,9 @@ type fakeObjectAPI struct {
 
 	// deleteErr, when set, makes every RemoveObject fail (S3 outage).
 	deleteErr error
+	// onList, when set, is called with the cursor of every ListObjects call,
+	// so a test can assert how many pages the purge really walked.
+	onList func(startAfter string)
 }
 
 func newFakeObjectAPI() *fakeObjectAPI {
@@ -168,6 +170,9 @@ func (f *fakeObjectAPI) RemoveObject(_ context.Context, _ string, key string, _ 
 // key of the previous page and the next page starts strictly after it.
 func (f *fakeObjectAPI) ListObjects(_ context.Context, _ string, prefix, startAfter string, maxKeys int) (ListPage, error) {
 	f.mu.Lock()
+	if f.onList != nil {
+		f.onList(startAfter)
+	}
 	defer f.mu.Unlock()
 	var keys []string
 	for _, key := range f.order {

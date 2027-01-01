@@ -25,11 +25,11 @@ const GlobalProfileName = "global"
 // walking the image-profile -> global-profile -> built-in-default chain
 // (Story 7.5, AC2).
 type EffectivePolicy struct {
-	ClipboardEnabled        bool
-	PrintingEnabled         bool
-	MicrophoneEnabled       bool
-	WebcamEnabled           bool
-	AudioEnabled            bool
+	ClipboardEnabled  bool
+	PrintingEnabled   bool
+	MicrophoneEnabled bool
+	WebcamEnabled     bool
+	AudioEnabled      bool
 	// RecordingEnabled drives the Selkies session recorder on the guest agent
 	// (chantier 3). The built-in default is TRUE: an unconfigured deployment
 	// records its sessions (SNDS traceability) and an operator opts out

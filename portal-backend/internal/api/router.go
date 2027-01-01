@@ -201,6 +201,11 @@ func SetupRouter() *gin.Engine {
 	if portProxyCfg.Enabled() {
 		r.Use(proxy.RedactPortAuthMiddleware())
 	}
+	// Chantier 3 (F1): the signed recording token is a 300 s read credential
+	// carried in the query string. Unconditional, unlike the port-proxy
+	// redaction above: the route is always mounted, so the leak would always
+	// exist. The handler reads the token from the stash this middleware sets.
+	r.Use(redactRecordingsTokenMiddleware())
 	r.Use(gin.Logger())
 	r.Use(gin.Recovery())
 

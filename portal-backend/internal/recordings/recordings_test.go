@@ -481,14 +481,12 @@ func TestPurge_DeleteErrorDoesNotStopTheLoop(t *testing.T) {
 	}
 }
 
-func TestPurge_WalksEveryPage(t *testing.T) {
+// The page walk itself is covered by purge_pagination_test.go, which injects a
+// small PageSize so the sweep really changes page.
+func TestPurge_DeletesEveryOldObject(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	fs := newFakeObjectAPI()
 	store := newTestStore(fs, 1<<20)
-	// More objects than a single listing page holds (listPageSize = 1000 is
-	// too large for a unit test, so the fake is paged by the store's own
-	// maxKeys through several distinct prefixes instead: the sweep must
-	// follow the continuation token until it is empty).
 	for i := 0; i < 5; i++ {
 		key := ObjectKey("vdi-abc", "s1", "s1-179806596"+string(rune('0'+i))+".mp4")
 		if err := fs.putObjectAt(key, []byte("x"), now.Add(-200*24*time.Hour), nil); err != nil {

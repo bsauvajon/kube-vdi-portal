@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -48,7 +47,6 @@ type fakePutCall struct {
 	sha256   string
 	metadata map[string]string
 	limit    int64
-	size     int64
 }
 
 type fakeGetCall struct {
@@ -267,5 +265,3 @@ func (f *fakeRecordingsStore) List(_ context.Context, prefix, startAfter string,
 	page.IsTruncated = next != ""
 	return page, nil
 }
-
-var _ = errors.New

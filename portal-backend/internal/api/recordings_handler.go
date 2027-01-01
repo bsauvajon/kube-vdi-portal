@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -164,7 +165,12 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 	duration := 0.0
 	if durationRaw != "" {
 		parsed, parseErr := strconv.ParseFloat(durationRaw, 64)
-		if parseErr != nil || parsed < 0 || parsed > maxInVmDurationS {
+		// NaN and ±Inf parse successfully and compare false against every
+		// bound, so they must be rejected explicitly: stored as object
+		// metadata, a non-finite duration later makes json.Marshal fail on
+		// the operator listing (200 with an empty body, page broken for
+		// every row).
+		if parseErr != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > maxInVmDurationS {
 			operatorInvalidParameters(c, "Durée d'enregistrement invalide.")
 			return
 		}
@@ -188,6 +194,10 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 
 	key := recordings.ObjectKey(namespace, name, filename)
 
+	// The server-resolved identity of the session, needed by every outcome
+	// below (idempotent 200, 409 and 201 all audit with it).
+	userID := resolveAgentUserID(ctx, namespace, name)
+
 	// Idempotence: an object already stored with the same digest (and, when
 	// the request declares one, the same size) is acknowledged without a
 	// rewrite; a different content under the same key is a conflict (never a
@@ -198,6 +208,10 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 		sameSHA := strings.EqualFold(existing.UserMetadata["sha256"], expectedSHA)
 		sizeMatches := c.Request.ContentLength < 0 || c.Request.ContentLength == existing.Size
 		if sameSHA && sizeMatches {
+			// An acknowledged re-upload is still an upload from the audit
+			// trail's point of view (spec §4.1: the upload flow emits
+			// recording.upload), it just did not rewrite the object.
+			auditRecordingUpload(c.ClientIP(), userID, namespace, name, filename, existing.Size, strings.ToLower(expectedSHA), duration, durationRaw != "", http.StatusOK)
 			c.JSON(http.StatusOK, gin.H{"data": gin.H{
 				"key":    key,
 				"size":   existing.Size,
@@ -219,7 +233,6 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 		return
 	}
 
-	userID := resolveAgentUserID(ctx, namespace, name)
 	meta := map[string]string{
 		"username":    resolveAgentUsername(ctx, namespace, name),
 		"session":     name,
@@ -256,7 +269,7 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 		return
 	}
 
-	auditRecordingUpload(c.ClientIP(), userID, namespace, name, filename, size, strings.ToLower(expectedSHA), duration, durationRaw != "")
+	auditRecordingUpload(c.ClientIP(), userID, namespace, name, filename, size, strings.ToLower(expectedSHA), duration, durationRaw != "", http.StatusCreated)
 
 	c.JSON(http.StatusCreated, gin.H{"data": gin.H{
 		"key":    key,
@@ -267,8 +280,9 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 
 // auditRecordingUpload emits the recording.upload audit line. Identity is
 // always the server-resolved one (namespace/session/userId), never anything
-// the agent supplied.
-func auditRecordingUpload(ip, userID, namespace, session, filename string, size int64, sha string, duration float64, hasDuration bool) {
+// the agent supplied. status is the HTTP status the handler answered with
+// (201 on a fresh object, 200 on an idempotent acknowledgement).
+func auditRecordingUpload(ip, userID, namespace, session, filename string, size int64, sha string, duration float64, hasDuration bool, status int) {
 	args := []any{
 		"namespace", namespace,
 		"session", session,
@@ -293,7 +307,7 @@ func auditRecordingUpload(ip, userID, namespace, session, filename string, size 
 		SessionID: session,
 		Action:    "recording.upload",
 		Resource:  recordings.ObjectKey(namespace, session, filename),
-		Result:    "201",
+		Result:    strconv.Itoa(status),
 		IP:        ip,
 		Category:  "A",
 		Type:      "audit",
@@ -445,7 +459,10 @@ func ListOperatorRecordings(c *gin.Context) {
 				UploadedAt: obj.UserMetadata["uploaded-at"],
 			}
 			if raw := obj.UserMetadata["duration-seconds"]; raw != "" {
-				if d, err := strconv.ParseFloat(raw, 64); err == nil {
+				// A non-finite value is dropped rather than propagated: it
+				// would make json.Marshal fail and turn the whole listing
+				// into a 200 with an empty body.
+				if d, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(d) && !math.IsInf(d, 0) {
 					row.DurationSeconds = d
 				}
 			}
@@ -505,17 +522,6 @@ func signRecordingToken(signingKey, key, action, operator string, exp time.Time)
 	mac.Write(payload)
 	return base64.RawURLEncoding.EncodeToString(payload) + "." +
 		base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-}
-
-// verifyRecordingToken validates a token against an expected object key and
-// returns its payload. Any malformed, tampered, expired or wrong-key token is
-// rejected.
-func verifyRecordingToken(signingKey, token, expectedKey string, now time.Time) (recordingTokenPayload, bool) {
-	claims, ok := decodeRecordingToken(signingKey, token, now)
-	if !ok || claims.Key != expectedKey {
-		return recordingTokenPayload{}, false
-	}
-	return claims, true
 }
 
 // decodeRecordingToken checks the signature, the action and the expiry.
@@ -654,7 +660,7 @@ func auditRecordingAccess(ip, operator, key, action string) {
 // read-only, and it expires after recordingsSignedURLTTL.
 func StreamOperatorRecordingContent(c *gin.Context) {
 	signingKey := recordingSigningKey()
-	token := c.Query("token")
+	token := recordingTokenFromRequest(c)
 	if signingKey == "" || token == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{
 			"code":    "RECORDING_TOKEN_INVALID",

@@ -62,6 +62,10 @@ const (
 
 	// listPageSize is the S3 page size used by the purge sweep.
 	listPageSize = 1000
+
+	// maxS3ListKeys is the ceiling S3 itself applies to max-keys: asking for
+	// more is clamped by the server (and rejected by some implementations).
+	maxS3ListKeys = 1000
 )
 
 // Sentinel errors the HTTP layer maps onto status codes.
@@ -467,6 +471,17 @@ type Purger struct {
 	Audit func(key string, ageDays int)
 	// Prefix bounds the sweep; empty means every recording.
 	Prefix string
+	// PageSize overrides listPageSize so a test can exercise a real page
+	// change through NextContinuationToken. 0 means listPageSize.
+	PageSize int
+}
+
+// pageSize returns the effective listing page size.
+func (p *Purger) pageSize() int {
+	if p.PageSize > 0 {
+		return p.PageSize
+	}
+	return listPageSize
 }
 
 // RunOnce performs a single sweep and returns how many objects were deleted
@@ -488,7 +503,7 @@ func (p *Purger) RunOnce(ctx context.Context) (deleted, failed int, err error) {
 
 	token := ""
 	for {
-		page, listErr := p.Store.List(ctx, prefix, token, listPageSize)
+		page, listErr := p.Store.List(ctx, prefix, token, p.pageSize())
 		if listErr != nil {
 			return deleted, failed, fmt.Errorf("recordings: purge listing failed: %w", listErr)
 		}
@@ -596,25 +611,48 @@ func (m *minioAPI) RemoveObject(ctx context.Context, bucket, key string, _ Remov
 	return mapError(m.core.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{}))
 }
 
-func (m *minioAPI) ListObjects(_ context.Context, bucket, prefix, startAfter string, maxKeys int) (ListPage, error) {
+func (m *minioAPI) ListObjects(ctx context.Context, bucket, prefix, startAfter string, maxKeys int) (ListPage, error) {
+	if maxKeys <= 0 {
+		maxKeys = listPageSize
+	}
+	// One extra key is requested so a full page is known to be truncated
+	// without a second round-trip (S3 caps max-keys at 1000).
+	wireMaxKeys := maxKeys + 1
+	if wireMaxKeys > maxS3ListKeys {
+		wireMaxKeys = maxS3ListKeys
+	}
 	// The cursor is a KEY, not S3's opaque continuation token: callers stop
 	// mid-page when a server-side filter or the purge no longer needs the
-	// rest, so they must be able to resume strictly after a known key.
-	// minio.Core.ListObjectsV2 has no context parameter (it uses
-	// context.Background internally); the purge's own cancellation is
-	// enforced by the caller's loop instead.
-	result, err := m.core.ListObjectsV2(bucket, prefix, startAfter, "", "", maxKeys)
-	if err != nil {
-		return ListPage{}, mapError(err)
-	}
-	page := ListPage{IsTruncated: result.IsTruncated}
-	for _, obj := range result.Contents {
+	// rest, so they must be able to resume strictly after a known key
+	// (StartAfter). WithMetadata is NOT optional: minio.Core.ListObjectsV2
+	// hard-codes metadata=false, and without the `metadata=true` query
+	// parameter a non-MinIO endpoint (Ceph RGW, AWS S3) returns no user
+	// metadata at all — username, sha256, uploaded-at and duration-seconds
+	// then come back empty and the operator from/to filters never match.
+	// The iterator follows the server's own continuation token internally, so
+	// a page truncated by S3's own limits is completed transparently; the
+	// loop below stops as soon as one key beyond the page size is observed.
+	iter := m.core.ListObjectsIter(ctx, bucket, minio.ListObjectsOptions{
+		Prefix:       prefix,
+		Recursive:    true,
+		WithMetadata: true,
+		MaxKeys:      wireMaxKeys,
+		StartAfter:   startAfter,
+	})
+	page := ListPage{}
+	for obj := range iter {
+		if obj.Err != nil {
+			return ListPage{}, mapError(obj.Err)
+		}
 		page.Objects = append(page.Objects, fromMinioObject(obj))
-	}
-	// S3 returns keys in lexicographic order, so the last key of a truncated
-	// page is exactly the start-after of the next one.
-	if result.IsTruncated && len(page.Objects) > 0 {
-		page.NextContinuationToken = page.Objects[len(page.Objects)-1].Key
+		if len(page.Objects) > maxKeys {
+			page.IsTruncated = true
+			page.Objects = page.Objects[:maxKeys]
+			// S3 returns keys in lexicographic order, so the last key of the
+			// page is exactly the start-after of the next one.
+			page.NextContinuationToken = page.Objects[len(page.Objects)-1].Key
+			break
+		}
 	}
 	return page, nil
 }
