@@ -74,6 +74,12 @@ Définitions : `deploy/crds/` ; structs Go : `portal-backend/pkg/apis/vdi/v1alph
 | `OIDC_ISSUER` / `OIDC_AUDIENCE` | Issuer et audience attendus du token |
 | `VDI_LOCAL_MODE` / `OIDC_LOCAL_MODE` | Force le mode JWT local/mock |
 | `VDI_DESKTOP_STACK` | Pile de bureau invitée : absent, vide ou toute valeur autre que `kasmvnc` → Selkies (défaut) ; seule la valeur exacte `kasmvnc` → rollback KasmVNC (voir [docs/poc/selkies.md](../poc/selkies.md)) |
+| `VDI_RECORDINGS_S3_ENDPOINT` | Endpoint S3-compatible des enregistrements de session, avec schéma (ex. `http://minio.kube-vdi.svc.cluster.local:9000`) ; absent/incomplet → uploads désactivés (503) |
+| `VDI_RECORDINGS_S3_BUCKET` | Bucket des enregistrements (ex. `recordings`) |
+| `VDI_RECORDINGS_S3_ACCESS_KEY` / `VDI_RECORDINGS_S3_SECRET_KEY` | Credentials S3 (Secret Kubernetes, jamais en ConfigMap) |
+| `VDI_RECORDINGS_S3_REGION` | Région S3 (défaut `us-east-1`) |
+| `VDI_RECORDINGS_S3_PATH_STYLE` | `true` pour MinIO / Ceph RGW (adressage path-style) |
+| `RECORDINGS_URL_SIGNING_KEY` | Clé HMAC-SHA256 des URL signées opérateur (TTL 300 s), partagée entre tous les réplicas backend |
 
 `make local-up` écrit `.env.local`, sourcé automatiquement par
 `make run-backend`.
