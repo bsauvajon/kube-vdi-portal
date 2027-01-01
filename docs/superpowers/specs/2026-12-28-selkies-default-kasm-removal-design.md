@@ -108,10 +108,14 @@ Changement borné, sans autre modification fonctionnelle :
 ### 3.4 Migration et rollback
 
 - Ordre de déploiement : nouveau build d'image de base → mise à jour des
-  `VdiProfile.spec.image` vers la nouvelle image → redémarrage/recréation des
-  sessions. Les sessions créées sur l'ancienne image restent fonctionnelles
-  jusqu'à leur recréation (ancien binaire agent et ancienne image), mais
-  aucune nouvelle session KasmVNC n'est possible.
+  `VdiProfile.spec.image` vers la nouvelle image → recréation des sessions.
+  Après le rollout du backend Phase B, les sessions encore créées sur
+  l'ancienne image KasmVNC ne peuvent plus ouvrir de console : le backend ne
+  sert plus que Selkies et ces sessions n'ont pas de Secret `-selkies-master`,
+  donc `POST /vdi-sessions/:id/vnc-token` répond `503 DESKTOP_NOT_READY`. Leurs
+  VMs restent allumées et les homes NFS intacts, mais elles doivent être
+  recréées sur la nouvelle image ; aucune nouvelle session KasmVNC n'est
+  possible.
 - Après la phase B, **aucun rollback KasmVNC** n'est possible : le paquet
   n'est plus dans l'image et le code a disparu.
 

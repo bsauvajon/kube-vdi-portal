@@ -60,6 +60,31 @@ variable de sélection) :
   dérivé du jeton maître) pour `clipboard` et `recording`, plus auditd/historique
   shell de l'agent ; voir `docs/audit-in-vm.md`.
 
+### Migration depuis KasmVNC (Phase B)
+
+Après le rollout du backend Phase B, **aucune session créée sur l'ancienne image
+KasmVNC ne peut plus ouvrir de console** : le backend ne sert plus que Selkies
+et ces sessions n'ont pas de Secret `<session>-selkies-master`, donc
+`POST /api/v1/vdi-sessions/<name>/vnc-token` répond `503 DESKTOP_NOT_READY`.
+Les VMs restent allumées et les homes NFS intacts, mais la console est perdue
+jusqu'à la recréation de la session.
+
+Ordre de migration obligatoire :
+
+1. Construire et pousser la nouvelle image de base sans KasmVNC
+   (`make build-base-image-k3s`) — elle ne contient plus de paquet KasmVNC ni de
+   compte `kasm-user`.
+2. Mettre à jour `VdiProfile.spec.image` de chaque profil vers la nouvelle
+   image.
+3. Recréer les sessions existantes (stop/suppression puis nouvelle session) pour
+   qu'elles démarrent sur la nouvelle image et obtiennent leur Secret Selkies.
+
+> [!WARNING]
+> Après Phase B, **aucun rollback KasmVNC n'est possible** : le paquet n'est
+> plus dans l'image et le code backend/agent/proxy KasmVNC a été supprimé. Un
+> rollback des Deployments applicatifs ne restaure pas KasmVNC. La procédure
+> production détaillée est dans `docs/deployment/production.md`.
+
 ## Frontend (`portal-frontend/`)
 
 - React 19.2, TypeScript ~6.0, Vite 8, Tailwind CSS v4
