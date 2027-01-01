@@ -188,11 +188,16 @@ func HandleAgentRecordingUpload(c *gin.Context) {
 
 	key := recordings.ObjectKey(namespace, name, filename)
 
-	// Idempotence: an object already stored with the same digest is
-	// acknowledged without a rewrite; a different content under the same key
-	// is a conflict (never a silent overwrite of evidence).
+	// Idempotence: an object already stored with the same digest (and, when
+	// the request declares one, the same size) is acknowledged without a
+	// rewrite; a different content under the same key is a conflict (never a
+	// silent overwrite of evidence). For a chunked upload with no
+	// Content-Length the declared size is unknown, so the digest alone
+	// decides.
 	if existing, statErr := RecordingsStore.Stat(ctx, key); statErr == nil {
-		if strings.EqualFold(existing.UserMetadata["sha256"], expectedSHA) {
+		sameSHA := strings.EqualFold(existing.UserMetadata["sha256"], expectedSHA)
+		sizeMatches := c.Request.ContentLength < 0 || c.Request.ContentLength == existing.Size
+		if sameSHA && sizeMatches {
 			c.JSON(http.StatusOK, gin.H{"data": gin.H{
 				"key":    key,
 				"size":   existing.Size,
@@ -693,16 +698,17 @@ func StreamOperatorRecordingContent(c *gin.Context) {
 	}
 	defer rc.Close()
 
-	if info.ContentType != "" {
-		c.Header("Content-Type", info.ContentType)
-	} else {
-		c.Header("Content-Type", "video/mp4")
-	}
+	c.Header("Content-Type", "video/mp4")
 	c.Header("Accept-Ranges", "bytes")
 	c.Header("Cache-Control", "private, no-store")
+	if cl := hdr.Get("Content-Length"); cl != "" {
+		c.Header("Content-Length", cl)
+	}
 	if cr := hdr.Get("Content-Range"); cr != "" {
 		c.Header("Content-Range", cr)
 		c.Status(http.StatusPartialContent)
+	} else if info.Size > 0 {
+		c.Header("Content-Length", strconv.FormatInt(info.Size, 10))
 	}
 	if claims.Action == "download" {
 		filename := claims.Key[strings.LastIndex(claims.Key, "/")+1:]

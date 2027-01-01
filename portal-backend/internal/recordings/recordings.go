@@ -11,6 +11,7 @@
 package recordings
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -397,7 +398,7 @@ func (s *Store) Put(ctx context.Context, key string, body io.Reader, userMetadat
 				return 0, ErrTooLarge
 			}
 			_, _ = hasher.Write(buf[:n])
-			info, partErr := s.api.PutObjectPart(ctx, s.bucket, key, uploadID, partNumber, strings.NewReader(string(buf[:n])), int64(n), PartOptions{})
+			info, partErr := s.api.PutObjectPart(ctx, s.bucket, key, uploadID, partNumber, bytes.NewReader(buf[:n]), int64(n), PartOptions{})
 			if partErr != nil {
 				return 0, fmt.Errorf("recordings: part %d upload failed: %w", partNumber, partErr)
 			}

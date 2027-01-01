@@ -340,6 +340,30 @@ func TestAgentRecordingUpload_ConflictingContentIs409(t *testing.T) {
 	}
 }
 
+func TestAgentRecordingUpload_ConflictOnSameDigestDifferentSize(t *testing.T) {
+	seedRecordingAgent(t)
+	fake := withFakeRecordingsStore(t)
+	r := SetupRouter()
+
+	body := []byte("fake-mp4-payload")
+	filename := recSession + "-1798065964.mp4"
+	key := recordings.ObjectKey(recNamespace, recSession, filename)
+	fake.seed(key, body, map[string]string{"sha256": recSHA256(body)}, time.Now().UTC())
+
+	// Same announced digest and key, but a body of a different size: that
+	// cannot be the same object, so the handler must refuse it as a conflict.
+	other := []byte("a-different-length-payload")
+	req := uploadRequest(t, recToken(t), filename, recSHA256(body), "", other)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when declared size differs, got %d (%s)", w.Code, w.Body.String())
+	}
+	if len(fake.putCalls()) != 0 {
+		t.Errorf("Put calls = %d, want 0", len(fake.putCalls()))
+	}
+}
+
 // --- upload: storage disabled ---
 
 func TestAgentRecordingUpload_StorageDisabledIs503(t *testing.T) {
@@ -882,5 +906,35 @@ func TestSignRecordingToken_IsStableAndBoundToItsInputs(t *testing.T) {
 		if v == a {
 			t.Errorf("variant %d produced the same token as the base input", i)
 		}
+	}
+}
+
+func TestAuditRecordingPurge_EmitsKeyAndAge(t *testing.T) {
+	buf, _ := setupAuditTest(t, 64)
+	key := "recordings/vdi-abc/s1/s1-1798065964.mp4"
+	auditRecordingPurge(key, 181)
+
+	events := waitForEvents(t, buf, 1)
+	var found bool
+	for _, e := range events {
+		if e.Action != "recording.purge" {
+			continue
+		}
+		found = true
+		if e.Resource != key {
+			t.Errorf("resource = %q, want %q", e.Resource, key)
+		}
+		if e.UserID != "system" {
+			t.Errorf("userId = %q, want system", e.UserID)
+		}
+		if e.Detail != "ageDays=181" {
+			t.Errorf("detail = %q, want ageDays=181", e.Detail)
+		}
+		if e.Type != "audit" || e.Category != "D" {
+			t.Errorf("type/category = %q/%q, want audit/D", e.Type, e.Category)
+		}
+	}
+	if !found {
+		t.Fatalf("no recording.purge audit event: %q", buf.String())
 	}
 }
