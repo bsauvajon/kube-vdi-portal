@@ -3,7 +3,7 @@
 # scripts/deploy-demo-sandbox.sh, avec l'image pointée vers le registre local
 # NodePort exposé par registry.yaml.
 # Un seul profil par image réellement présente dans le registre local
-# (vdi/base-debian, construite par packer/ : Debian + XFCE4 + KasmVNC).
+# (vdi/base-debian, construite par packer/ : Debian + XFCE4 + Selkies).
 # N'ajouter un profil ici qu'une fois son image publiée — sinon le portail
 # propose une VM qui échouera à l'ImagePull.
 # Reserved global GPO profile (Story 7.5, AC1) — not a bootable image, hence

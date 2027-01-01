@@ -1,6 +1,6 @@
 #!/bin/bash
 # scripts/build-base-image.sh
-# Builds the KasmVNC-enabled base image via Packer, then pushes it to the
+# Builds the Selkies-enabled base image via Packer, then pushes it to the
 # local k3d registry. The Packer template (packer/base-image.pkr.hcl) is
 # environment-agnostic and reusable as-is in CI/prod pipelines; only the
 # local-registry push below is dev-specific.

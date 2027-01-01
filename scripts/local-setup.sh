@@ -123,9 +123,9 @@ kind: VdiProfile
 metadata:
   name: default
 spec:
-  displayName: "Ubuntu Desktop 22.04"
-  description: "Environnement de bureau Ubuntu standard pour le calcul scientifique."
-  image: "kasmweb/core-ubuntu-jammy:1.15.0"
+  displayName: "Debian Desktop (Selkies)"
+  description: "Environnement de bureau Debian XFCE standard pour le calcul scientifique."
+  image: "localhost:30500/vdi/base-debian:latest"
   defaultResources:
     cpu: "2"
     ram: "8Gi"
