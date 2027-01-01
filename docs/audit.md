@@ -67,6 +67,30 @@ internes (`/internal/*`). Les routes non trouvées (`FullPath() == ""`) et les
 > périmètre doit modifier cette table et ce document conjointement, puis
 > être validée RSSI/DPO via l'AARR.
 
+### Enregistrements de session (chantier 3) — événements dédiés
+
+Les opérations sur les enregistrements de session émettent des événements
+`type: "audit"` hors table de routes (le handler porte l'identité et la clé
+d'objet, jamais de contenu vidéo) :
+
+| Action | Cat. | Émis par | `userId` | `resource` | `detail` |
+|--------|------|----------|----------|------------|----------|
+| `recording.upload` | A | `POST /api/v1/internal/agent/recordings` (succès 201) | `userId` résolu serveur depuis la session | `recordings/<ns>/<session>/<fichier>.mp4` | `filename=… size=… sha256=… [durationSeconds=…]` |
+| `recording.view` | A | `GET /api/v1/operator/recordings/*id/url?action=view` (émission d'URL signée 300 s) | identité opérateur (`sub`) | clé d'objet | — |
+| `recording.download` | A | `GET /api/v1/operator/recordings/*id/url?action=download` (émission d'URL) | identité opérateur (`sub`) | clé d'objet | — |
+| `recording.purge` | D | purge de rétention backend (toutes les 24 h + démarrage) | `system` | clé d'objet supprimée | `ageDays=<n>` |
+
+- Aucun événement `recording.*` ne contient de contenu vidéo, de jeton
+  (`token=` de l'URL signée) ni de header d'autorisation : uniquement des
+  métadonnées (`filename`, `size`, `sha256`, `durationSeconds`, `ageDays`).
+- Le flux de contenu `GET /api/v1/operator-recordings/content?token=…` n'émet
+  pas d'événement supplémentaire : l'autorisation est le jeton HMAC émis (et
+  audité) par `recording.view`/`recording.download`, valable 300 s.
+- Le listing `GET /api/v1/operator/recordings` est une lecture de métadonnées
+  hors périmètre (même traitement que les autres listes opérateur) ; les
+  échecs d'autorisation sur les routes `/api/v1/operator/*` restent fail-closed
+  via `OperatorAuthMiddleware` (403).
+
 ## Schéma d'événement
 
 Chaque ligne du journal est un objet JSON (JSON Lines, une ligne = un événement)
