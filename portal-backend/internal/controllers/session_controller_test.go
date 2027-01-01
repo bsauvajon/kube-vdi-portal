@@ -315,7 +315,7 @@ func TestReconcileSession_CloudInitDeliveredViaSecretRef(t *testing.T) {
 // to run before cloud-init's "mounts" module, so runcmd is too late.
 func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 	userData, err := buildCloudInitUserData(
-		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil,
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil, true,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData returned an error: %v", err)
@@ -351,7 +351,7 @@ func TestBuildCloudInitUserData_FixesClusterLocalResolution(t *testing.T) {
 // actual credential is delivered later, over the heartbeat leg, into tmpfs.
 func TestBuildCloudInitUserData_DeclaresGitCredentialHelper(t *testing.T) {
 	userData, err := buildCloudInitUserData(
-		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil,
+		"/home/dev", "nfs-server.kube-vdi.svc.cluster.local", "/users/dev", "dev", 1000, 1000, nil, nil, nil, true,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData returned an error: %v", err)

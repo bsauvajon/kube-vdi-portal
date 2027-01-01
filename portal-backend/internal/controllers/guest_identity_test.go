@@ -95,7 +95,67 @@ func TestReconcileSession_ReservedUIDRejected(t *testing.T) {
 	}
 }
 
-// TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles covers the
+// TestReconcileSession_KasmVNCStackCreatesNoGuestAccount covers the
+// chantier-1 re-review C7 fix end to end: the named guest account is created
+// only on the Selkies stack, so a session reconciled with
+// VDI_DESKTOP_STACK=kasmvnc must emit NO users section and NO groupadd.
+// kasmconfig creates and remaps kasm-user itself and would collide with a
+// cloud-init account at uid/gid 1000 (local fallback) or at the IdP gid.
+func TestReconcileSession_KasmVNCStackCreatesNoGuestAccount(t *testing.T) {
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
+
+	scheme := runtime.NewScheme()
+	sess := newUnstructuredSession("vdi-brice", "session-test", "brice", "golang-dev-standard")
+	_ = unstructured.SetNestedField(sess.Object, "brice", "spec", "username")
+	_ = unstructured.SetNestedField(sess.Object, int64(1000), "spec", "posixUid")
+	_ = unstructured.SetNestedField(sess.Object, int64(1000), "spec", "posixGid")
+
+	profile := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "vdi.corp.internal/v1alpha1",
+			"kind":       "VdiProfile",
+			"metadata":   map[string]interface{}{"name": "golang-dev-standard"},
+			"spec":       map[string]interface{}{"image": "kasmweb/ubuntu-sharing-desktop:1.14.0"},
+		},
+	}
+
+	client := newTestFakeClient(scheme, sess, profile)
+	controller := NewSessionController(client, t.TempDir(), "192.168.122.24")
+	ctx := context.Background()
+
+	if err := controller.ReconcileSession(ctx, "vdi-brice", "session-test"); err != nil {
+		t.Fatalf("ReconcileSession failed: %v", err)
+	}
+
+	vmi, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
+	}
+	userData := cloudInitUserDataFromVmi(t, client, vmi)
+
+	if strings.Contains(userData, "groupadd --gid") {
+		t.Errorf("kasmvnc: cloud-init must not create a guest group (kasmconfig owns kasm-user), got:\n%s", userData)
+	}
+	if strings.Contains(userData, "\nusers:") {
+		t.Errorf("kasmvnc: cloud-init must not emit a users section, got:\n%s", userData)
+	}
+	if strings.Contains(userData, "brice:brice") {
+		t.Errorf("kasmvnc: no write_files entry may be owned by the absent <username> account, got:\n%s", userData)
+	}
+	// The rest of the bootstrap must be unchanged, or the rollback session
+	// loses its NFS home, its agent and its secrets.
+	for _, want := range []string{
+		"path: /etc/vdi/agent.env",
+		"path: /etc/vdi-env",
+		"path: " + agentUnitPath,
+		`VDI_DESKTOP_STACK="kasmvnc"`,
+	} {
+		if !strings.Contains(userData, want) {
+			t.Errorf("kasmvnc: expected the bootstrap to keep %q, got:\n%s", want, userData)
+		}
+	}
+}
+
 // chantier-1 desktop cloud-init contract: the bootcmd stage creates the
 // <username> group with its explicit gid, the users module creates the account
 // (uid/home/shell, primary group linked by name), and the bootstrap files
@@ -122,7 +182,7 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 
 	userData, err := buildCloudInitUserData(
 		"/home/brice", "10.0.0.10", "/users/brice", "brice", 1001, 1001,
-		agentEnvLines, userEnvLines, files,
+		agentEnvLines, userEnvLines, files, true,
 	)
 	if err != nil {
 		t.Fatalf("buildCloudInitUserData failed: %v", err)
@@ -141,9 +201,22 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 	// The group is created with its explicit gid at the init stage, before
 	// cloud-init's users_groups module runs (cloud-init's own groups module
 	// cannot pin a gid: it shells out to a bare `groupadd <name>`).
+	//
+	// Chantier 1 re-review (C6): cc_bootcmd shellifies the whole list into a
+	// single /bin/sh script, so this entry must come FIRST - a groupadd placed
+	// after the DNS block is unreachable whenever that block exits early.
+	// TestCloudInitBootCmd_GroupCreationSurvivesDNSBlockEarlyExit executes the
+	// shellified bootcmd to prove it.
 	boot := strings.Join(parsed.BootCmd, "\n")
-	if !strings.Contains(boot, "getent group brice >/dev/null || groupadd --gid 1001 brice") {
+	groupIdx := strings.Index(boot, "groupadd --gid 1001 brice")
+	if groupIdx == -1 {
 		t.Errorf("bootcmd must create the primary group with its explicit gid, got:\n%s", boot)
+	}
+	if idx := strings.Index(boot, "resolvectl"); idx != -1 && idx < groupIdx {
+		t.Errorf("the group creation must precede the DNS block (whose `exit 0` would make it unreachable), got:\n%s", boot)
+	}
+	if !strings.Contains(boot, "getent group brice") {
+		t.Errorf("bootcmd must stay idempotent across reboots (getent before groupadd), got:\n%s", boot)
 	}
 
 	if len(parsed.Users) != 1 {
@@ -155,7 +228,7 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 		t.Errorf("user = %+v, want name=brice uid=1001 primary_group=brice home=/home/brice shell=/bin/bash lock_passwd no_create_home", u)
 	}
 
-	var agentEnv, vdiEnv, secretFile *CloudInitWriteFile
+	var agentEnv, vdiEnv, secretFile, profileScript *CloudInitWriteFile
 	for i := range parsed.WriteFiles {
 		switch parsed.WriteFiles[i].Path {
 		case "/etc/vdi/agent.env":
@@ -164,6 +237,8 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 			vdiEnv = &parsed.WriteFiles[i]
 		case "/run/secrets/git-ssh-key":
 			secretFile = &parsed.WriteFiles[i]
+		case userEnvProfilePath:
+			profileScript = &parsed.WriteFiles[i]
 		}
 	}
 
@@ -194,6 +269,47 @@ func TestBuildCloudInitUserData_CreatesGuestAccountAndSplitsFiles(t *testing.T) 
 
 	if secretFile == nil || secretFile.Owner != "brice:brice" || secretFile.Permissions != "0400" || !secretFile.Defer {
 		t.Errorf("secret file entry = %+v, want owner brice:brice perms 0400 defer true", secretFile)
+	}
+
+	// Chantier 1 re-review (I4): /etc/vdi-env needs a consumer inside the
+	// guest, otherwise env-style user secrets stay inert. The profile snippet
+	// loads it for the account's login shells, must not be deferred (it
+	// depends on no account) and must carry no secret of its own.
+	if profileScript == nil {
+		t.Fatalf("missing %s write_files entry (the /etc/vdi-env consumer):\n%s", userEnvProfilePath, userData)
+	}
+	if profileScript.Owner != "root:root" || profileScript.Permissions != "0644" || profileScript.Defer {
+		t.Errorf("profile snippet owner/perms/defer = %q/%q/%v, want root:root/0644/false", profileScript.Owner, profileScript.Permissions, profileScript.Defer)
+	}
+	if !strings.Contains(profileScript.Content, "[ -r /etc/vdi-env ]") {
+		t.Errorf("profile snippet must guard on readability (root and other accounts load nothing), got:\n%s", profileScript.Content)
+	}
+	// It must PARSE, never source: /etc/vdi-env holds user-chosen secret
+	// values, and sourcing would execute a value containing $(...) in every
+	// login shell.
+	if strings.Contains(profileScript.Content, ". /etc/vdi-env") || strings.Contains(profileScript.Content, "source /etc/vdi-env") {
+		t.Errorf("profile snippet must not source /etc/vdi-env (secret values must never be executed), got:\n%s", profileScript.Content)
+	}
+	if !strings.Contains(profileScript.Content, "done < /etc/vdi-env") {
+		t.Errorf("profile snippet must read /etc/vdi-env line by line, got:\n%s", profileScript.Content)
+	}
+	if strings.Contains(profileScript.Content, "AGENT_SECRET") || strings.Contains(profileScript.Content, "agent.env") {
+		t.Errorf("profile snippet must never point at the root-only agent.env, got:\n%s", profileScript.Content)
+	}
+	// Non-login interactive bash (xfce4-terminal) never reads /etc/profile,
+	// so the snippet must also be hooked into /etc/bash.bashrc - exactly once
+	// per boot, append-only.
+	var hook string
+	for _, rc := range parsed.RunCmd {
+		if strings.Contains(rc, "kube-vdi: vdi-env") {
+			hook = rc
+		}
+	}
+	if hook == "" {
+		t.Fatalf("runcmd must hook the snippet into /etc/bash.bashrc for non-login bash, got %v", parsed.RunCmd)
+	}
+	if !strings.Contains(hook, "grep -q") || !strings.Contains(hook, ">> /etc/bash.bashrc") {
+		t.Errorf("the bashrc hook must be idempotent (grep guard) and append-only, got %q", hook)
 	}
 
 	// No kasm-user reference anywhere (chantier 1).

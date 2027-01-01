@@ -212,11 +212,36 @@ type CloudInitConfig struct {
 // entry resolves to a group that already carries the IdP gid.
 //
 // It is the only way to pin a gid: cloud-init's own `groups` module calls
-// `groupadd <name>` without -g, so the system would pick the gid. Idempotent
-// (`getent || groupadd`), because bootcmd runs on every boot.
+// `groupadd <name>` without -g, so the system would pick the gid. Idempotent,
+// because bootcmd runs on every boot.
+//
+// Chantier 1 re-review (C6): cc_bootcmd shellifies the WHOLE bootcmd list into
+// a single /bin/sh script, so this entry MUST be the first one and must never
+// sit behind a block that can `exit`. It must also never depend on an external
+// helper beyond getent/groupadd, hence the pure-shell parameter expansion
+// used to read getent's third field (no cut/awk).
+//
+// Chantier 1 re-review (minor 6): `getent group <name> || groupadd --gid <gid>`
+// was idempotent but not corrective - a group already present with another gid
+// (out-of-band drift) left the IdP gid unrestored and surfaced later as an
+// opaque selkiesconfig `identity mismatch`. The gid is now verified and a
+// drift fails bootcmd loudly instead: the guest identity is immutable, so the
+// fix is to recreate the VM, and cloud-init reporting an error beats a
+// silently wrong account.
 func guestGroupBootCmd(username string, gid int64) string {
 	safeUser := sanitizeShellArg(username)
-	return fmt.Sprintf("getent group %s >/dev/null || groupadd --gid %d %s", safeUser, gid, safeUser)
+	return fmt.Sprintf(`if existing=$(getent group %s 2>/dev/null); then
+  # getent group line: name:password:gid:members - field 3 is the gid.
+  rest=${existing#*:}
+  rest=${rest#*:}
+  current_gid=${rest%%:*}
+  if [ "$current_gid" != "%d" ]; then
+    echo "kube-vdi: group %s already exists with gid $current_gid, expected %d; the guest identity is immutable - recreate the VM" >&2
+    exit 1
+  fi
+else
+  groupadd --gid %d %s
+fi`, safeUser, gid, safeUser, gid, gid, safeUser)
 }
 
 // guestOwner is the write_files owner for user-owned files. cloud-init
@@ -247,7 +272,8 @@ const (
 // EnvironmentFile uses `=` (no leading `-`): the file is written by the same
 // cloud-init payload, so a missing one means a broken bootstrap and the unit
 // must fail loudly rather than start an agent without AGENT_SECRET and loop on
-// 401s (chantier 1 review M1; the batch unit keeps `-`, see §3.3).
+// 401s (chantier 1 review M1). Both legs share this unit - the batch job unit
+// (kube-vdi-batch.service) declares NO EnvironmentFile at all, see §3.3.
 //
 // RequiresMountsFor pins the unit's start to the NFS home mount (implies
 // After= on the generated .mount unit too). Without it the agent can start
@@ -545,7 +571,8 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 			if secType == "env" {
 				// Use double quotes for shell safety of secret values (Finding 6).
 				// Env-style secrets are user-facing: they land in /etc/vdi-env
-				// (0600 <username>:<gid>), never in the root-only agent.env.
+				// (0600 <username>:<username>, sourced by the login profile via
+				// userEnvProfilePath), never in the root-only agent.env.
 				envLines = append(envLines, fmt.Sprintf("%s=%q", strings.ToUpper(strings.ReplaceAll(secretName, "-", "_")), value))
 			} else {
 				cloudInitFiles = append(cloudInitFiles, cloudInitFile{
@@ -606,7 +633,13 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	// must mount a path relative to that root, not the real host path, or
 	// the mount fails with ENOENT even though the directory exists on disk.
 	nfsClientExportPath := filepath.Join("/users", username)
-	cloudInitUserData, err := buildCloudInitUserData(homeMountPath, c.NfsServerAddr, nfsClientExportPath, username, uid, gid, agentEnvLines, envLines, cloudInitFiles)
+	// Chantier 1 re-review (C7): the named guest account is a Selkies-stack
+	// feature. On the KasmVNC rollback stack kasmconfig creates and remaps
+	// kasm-user itself and would collide with a cloud-init account at
+	// uid/gid 1000 (fallback) or at the IdP gid - so nothing is created there
+	// and no write_files entry is owned by <username>.
+	createGuestAccount := desktop.Current() == desktop.StackSelkies
+	cloudInitUserData, err := buildCloudInitUserData(homeMountPath, c.NfsServerAddr, nfsClientExportPath, username, uid, gid, agentEnvLines, envLines, cloudInitFiles, createGuestAccount)
 	if err != nil {
 		return fmt.Errorf("failed to build cloud-init userData: %w", err) // Finding 5
 	}
@@ -972,6 +1005,80 @@ func clusterDNSAddr() string {
 	return ""
 }
 
+// guestUserEnvScript is the login-profile snippet that makes /etc/vdi-env
+// (0600 <username>:<username>, the user's own variables and env-style user
+// secrets) actually reach the user's shells (chantier 1 re-review I4).
+//
+// Without a consumer, /etc/vdi-env was written and then ignored by every
+// process in the guest: env-style user secrets were inert and the user had to
+// source the file by hand. The spec (§3.6) splits the secrets precisely so
+// the USER consumes this file, so it is loaded from the interactive profile
+// rather than from any systemd unit - which keeps AGENT_SECRET (root-only
+// /etc/vdi/agent.env) out of the user's environment and out of the agent's.
+//
+// Two deliberate choices:
+//
+//   - It PARSES the file instead of sourcing it. /etc/vdi-env holds secret
+//     VALUES chosen by the user; sourcing them would let a value containing
+//     `$(...)` or a backtick execute in every login shell. Only the
+//     `KEY="value"` lines cloud-init writes are read, and the surrounding
+//     double quotes are stripped without any expansion.
+//   - It also covers non-login interactive bash (xfce4-terminal opens
+//     non-login shells, which never read /etc/profile): the snippet is
+//     installed as /etc/profile.d/vdi-env.sh AND appended to /etc/bash.bashrc,
+//     with an idempotence guard so a reboot does not stack copies.
+//
+// The file is only readable by <username>, so a login shell running as
+// another account (or root) reads nothing and stays silent: the guard below
+// is on readability, not on existence. The snippet itself carries no secret
+// and is written 0644 root:root, not deferred (it depends on no account).
+func guestUserEnvScript() string {
+	return `#!/bin/sh
+# kube-vdi (chantier 1): export the session user's own variables and
+# env-style user secrets from /etc/vdi-env (0600 <username>:<username>).
+# Readable by <username> only - any other account loads nothing here.
+# Values are parsed, never sourced: a secret containing $(...) must not
+# execute in the user's shells.
+if [ -r /etc/vdi-env ]; then
+  while IFS= read -r __vdi_line || [ -n "$__vdi_line" ]; do
+    case "$__vdi_line" in
+      ''|'#'*) continue ;;
+    esac
+    __vdi_key=${__vdi_line%%=*}
+    __vdi_val=${__vdi_line#*=}
+    case "$__vdi_key" in
+      ''|*[!A-Za-z0-9_]*) continue ;;
+    esac
+    case "$__vdi_val" in
+      '"'*'"') __vdi_val=${__vdi_val#\"}; __vdi_val=${__vdi_val%\"} ;;
+    esac
+    export "$__vdi_key=$__vdi_val"
+  done < /etc/vdi-env
+  unset __vdi_line __vdi_key __vdi_val
+fi
+`
+}
+
+// userEnvProfilePath is where guestUserEnvScript lands. /etc/profile.d is
+// sourced by every login shell of every account (bash/dash/sh via
+// /etc/profile), which is exactly the audience /etc/vdi-env is written for.
+const userEnvProfilePath = "/etc/profile.d/vdi-env.sh"
+
+// bashrcUserEnvHook is the runcmd that also wires the snippet into
+// /etc/bash.bashrc, so NON-login interactive bash shells get the user's
+// variables too (chantier 1 re-review I4). xfce4-terminal - the terminal the
+// Selkies desktop opens - starts non-login bash, which never reads
+// /etc/profile; without this, a user opening a terminal would still see no
+// env-style secret.
+//
+// It sources the profile snippet rather than duplicating it, and it is guarded
+// on a marker so re-running cloud-init never stacks copies. Appending (never
+// truncating) keeps any /etc/bash.bashrc the base image already ships.
+func bashrcUserEnvHook() string {
+	return "grep -q 'kube-vdi: vdi-env' /etc/bash.bashrc 2>/dev/null || " +
+		"printf '\\n# kube-vdi: vdi-env\\n[ -r " + userEnvProfilePath + " ] && . " + userEnvProfilePath + "\\n' >> /etc/bash.bashrc"
+}
+
 // buildCloudInitUserData builds the #cloud-config userData delivered to the guest VMI
 // via the cloudInitNoCloud volume. It covers bootstrap only (AD-4): the home mount and
 // any env-style secrets written as KEY=VALUE lines to /etc/vdi-env; file-style secrets
@@ -984,7 +1091,14 @@ func clusterDNSAddr() string {
 // via bootcmd, the account via the users module - and splits the bootstrap
 // files into /etc/vdi/agent.env (root:root, agent secrets) and /etc/vdi-env
 // (<username>:<username>, user variables only).
-func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, username string, uid, gid int64, agentEnvLines, userEnvLines []string, files []cloudInitFile) (string, error) {
+//
+// Chantier 1 re-review (C7): the account is created ONLY on the Selkies stack.
+// On the KasmVNC rollback stack the agent's kasmconfig leg creates and remaps
+// kasm-user itself, and a cloud-init account at uid/gid 1000 (or at the IdP
+// gid) would collide with it - groupadd -g 1000 kasm-user / groupmod -g <gid>
+// would fail and the rollback would never apply. createGuestAccount is the
+// single switch.
+func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, username string, uid, gid int64, agentEnvLines, userEnvLines []string, files []cloudInitFile, createGuestAccount bool) (string, error) {
 	// Sanitize variables to prevent shell injection (Finding 2)
 	safeHome := sanitizeShellArg(homeMountPath)
 	if strings.TrimSpace(nfsServerAddr) == "" {
@@ -1000,10 +1114,33 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 	// stage: write_files runs before users-groups, so a <username>-owned file
 	// can only be written after the users module has created the account.
 	// Both halves of the owner are resolved BY NAME by cloud-init (C3).
+	//
+	// On the KasmVNC stack no account is created (C7), so nothing may be
+	// owned by <username>: a deferred entry would fail at the final stage on
+	// chownbyname("<username>") and take the whole write_files module down.
 	userOwner := guestOwner(username)
+	userOwned := func() (owner string, deferred bool) {
+		if !createGuestAccount {
+			return "root:root", false
+		}
+		return userOwner, true
+	}
+	vdiEnvOwner, vdiEnvDefer := userOwned()
+
+	// Chantier 1 re-review (C6): cc_bootcmd shellifies the WHOLE list into a
+	// single /bin/sh script, so the group creation MUST come first - the DNS
+	// block behind it exits early (`|| exit 0`) whenever resolvectl is absent
+	// or no resolver is found, and a groupadd placed after it is then never
+	// reached. The DNS block is also wrapped in a subshell so its exits can
+	// never terminate the rest of the bootcmd script either.
+	bootCmd := []string{}
+	if createGuestAccount {
+		bootCmd = append(bootCmd, guestGroupBootCmd(username, gid))
+	}
+	bootCmd = append(bootCmd, "("+clusterLocalResolvedFix(clusterDNSAddr())+"\n)")
 
 	config := CloudInitConfig{
-		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr()), guestGroupBootCmd(username, gid)},
+		BootCmd: bootCmd,
 		Mounts: [][]string{
 			// Guest mounts the home export directly over the pod network with its
 			// own kernel NFS client, authenticating as its real uid/gid (AUTH_SYS) -
@@ -1012,15 +1149,6 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 			// writes with EPERM. See https://kubevirt.io/user-guide/storage/disks_and_volumes/#sharing-directories-with-vms
 			{nfsSource, safeHome, "nfs4", "defaults,_netdev,nfsvers=4.2", "0", "0"},
 		},
-		Users: []CloudInitUser{{
-			Name:         username,
-			UID:          uid,
-			PrimaryGroup: username,
-			HomeDir:      safeHome,
-			Shell:        "/bin/bash",
-			LockPasswd:   true,
-			NoCreateHome: true,
-		}},
 		WriteFiles: []CloudInitWriteFile{
 			{
 				Path:        "/etc/vdi/agent.env",
@@ -1038,9 +1166,9 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 			},
 			{
 				Path:        "/etc/vdi-env",
-				Owner:       userOwner,
+				Owner:       vdiEnvOwner,
 				Permissions: "0600",
-				Defer:       true,
+				Defer:       vdiEnvDefer,
 				Content: func() string {
 					var sb strings.Builder
 					sb.WriteString(fmt.Sprintf("HOME_MOUNT_PATH=%q\n", safeHome))
@@ -1052,6 +1180,15 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 					return sb.String()
 				}(),
 			},
+			{
+				// Chantier 1 re-review (I4): the consumer that makes the
+				// env-style user secrets in /etc/vdi-env effective. Static
+				// and secret-free, so root:root 0644 without defer.
+				Path:        userEnvProfilePath,
+				Owner:       "root:root",
+				Permissions: "0644",
+				Content:     guestUserEnvScript(),
+			},
 		},
 		// No more `chown kasm-user` runcmd: /etc/vdi-env and /run/secrets are
 		// carried by write_files with the right owner (deferred to the final
@@ -1059,12 +1196,25 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 		RunCmd: []string{},
 	}
 
+	if createGuestAccount {
+		config.Users = []CloudInitUser{{
+			Name:         sanitizeShellArg(username),
+			UID:          uid,
+			PrimaryGroup: sanitizeShellArg(username),
+			HomeDir:      safeHome,
+			Shell:        "/bin/bash",
+			LockPasswd:   true,
+			NoCreateHome: true,
+		}}
+	}
+
+	secretOwner, secretDefer := userOwned()
 	for _, f := range files {
 		config.WriteFiles = append(config.WriteFiles, CloudInitWriteFile{
 			Path:        f.path,
-			Owner:       userOwner,
+			Owner:       secretOwner,
 			Permissions: "0400",
-			Defer:       true,
+			Defer:       secretDefer,
 			Content:     f.content,
 		})
 	}
@@ -1110,7 +1260,11 @@ func buildCloudInitUserData(homeMountPath, nfsServerAddr, nfsExportPath, usernam
 		},
 	)
 
-	config.RunCmd = append(config.RunCmd, "mkdir -p /opt/vdi")
+	config.RunCmd = append(config.RunCmd,
+		"mkdir -p /opt/vdi",
+		// Chantier 1 re-review (I4): cover non-login interactive bash too.
+		bashrcUserEnvHook(),
+	)
 	if binaryURL := os.Getenv("AGENT_BINARY_URL"); binaryURL != "" {
 		// Epic 3 has not yet shipped a VM disk image with the binary
 		// pre-baked at agentBinaryPath, so fetch it at first boot if an

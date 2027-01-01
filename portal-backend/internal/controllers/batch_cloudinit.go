@@ -83,8 +83,22 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 		return sb.String()
 	}()
 
+	// Chantier 1 re-review (C6): cc_bootcmd shellifies the WHOLE list into a
+	// single /bin/sh script, so the group creation MUST come first - the DNS
+	// block behind it exits early (`|| exit 0`) whenever resolvectl is absent
+	// or no resolver is found, and a groupadd placed after it is then never
+	// reached. The DNS block is also wrapped in a subshell so its exits can
+	// never terminate the rest of the bootcmd script either.
+	//
+	// The batch VMI creates its account unconditionally, even when the backend
+	// runs with VDI_DESKTOP_STACK=kasmvnc (chantier 1 re-review C7): no stack
+	// is projected to a headless guest (batchEnvLines carries no
+	// VDI_DESKTOP_STACK), and cmd/kube-vdi-agent wires NO kasmconfig leg in
+	// batch mode - so nothing ever creates or remaps kasm-user there and the
+	// uid/gid 1000 collision the desktop path must avoid cannot happen. The
+	// job's `runuser -u <username>` requires the account to exist.
 	config := CloudInitConfig{
-		BootCmd: []string{clusterLocalResolvedFix(clusterDNSAddr()), guestGroupBootCmd(opts.Username, opts.GID)},
+		BootCmd: []string{guestGroupBootCmd(opts.Username, opts.GID), "(" + clusterLocalResolvedFix(clusterDNSAddr()) + "\n)"},
 		Mounts: [][]string{
 			// Same rationale as the desktop path (buildCloudInitUserData):
 			// the guest mounts its home directly with its own kernel NFS
@@ -96,9 +110,9 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 		// with its explicit gid by the bootcmd line above (cloud-init's
 		// groups module cannot pin a gid) and linked by name here.
 		Users: []CloudInitUser{{
-			Name:         opts.Username,
+			Name:         sanitizeShellArg(opts.Username),
 			UID:          opts.UID,
-			PrimaryGroup: opts.Username,
+			PrimaryGroup: sanitizeShellArg(opts.Username),
 			HomeDir:      safeHome,
 			Shell:        "/bin/bash",
 			LockPasswd:   true,
@@ -117,6 +131,15 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 				Permissions: "0600",
 				Defer:       true,
 				Content:     userEnvContent,
+			},
+			{
+				// Chantier 1 re-review (I4): the consumer that makes the
+				// env-style user secrets in /etc/vdi-env effective for the
+				// account's login shells. Static and secret-free.
+				Path:        userEnvProfilePath,
+				Owner:       "root:root",
+				Permissions: "0644",
+				Content:     guestUserEnvScript(),
 			},
 			{
 				// D5: the user command lands verbatim in its own file, never
@@ -152,6 +175,8 @@ func buildBatchCloudInitUserData(opts batchCloudInitOptions) (string, error) {
 			fmt.Sprintf("mkdir -p %s", filepath.Dir(opts.LogPath)),
 			fmt.Sprintf("chown %d:%d %s", opts.UID, opts.GID, filepath.Dir(opts.LogPath)),
 			"mkdir -p /opt/vdi",
+			// Chantier 1 re-review (I4): cover non-login interactive bash.
+			bashrcUserEnvHook(),
 		},
 	}
 

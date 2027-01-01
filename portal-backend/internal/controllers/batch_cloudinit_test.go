@@ -149,9 +149,13 @@ func TestBuildBatchCloudInitUserData_CreatesGuestAccount(t *testing.T) {
 	// Chantier 1: the headless VMI creates the same <username> account with
 	// the same uid/gid as the desktop session. The group is created with its
 	// explicit gid in bootcmd and linked by name through primary_group -
-	// the shape cloud-init actually accepts (review C1/C2/C3).
+	// the shape cloud-init actually accepts (review C1/C2/C3). The group
+	// creation is the FIRST bootcmd entry: cc_bootcmd concatenates the whole
+	// list into one /bin/sh script, so an `exit` in the DNS block behind it
+	// would otherwise make it unreachable (re-review C6).
 	for _, want := range []string{
-		"getent group brice >/dev/null || groupadd --gid 1001 brice",
+		"getent group brice",
+		"groupadd --gid 1001 brice",
 		"name: brice",
 		"primary_group: brice",
 		"uid: 1001",
@@ -163,6 +167,7 @@ func TestBuildBatchCloudInitUserData_CreatesGuestAccount(t *testing.T) {
 		"owner: root:root",
 		"path: /etc/vdi-env",
 		"owner: brice:brice",
+		"path: " + userEnvProfilePath,
 	} {
 		if !strings.Contains(userData, want) {
 			t.Errorf("expected rendered userData to contain %q, got:\n%s", want, userData)
