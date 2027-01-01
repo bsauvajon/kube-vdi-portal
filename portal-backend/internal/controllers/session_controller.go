@@ -516,14 +516,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		running = val
 	}
 
-	vncToken, _, _ := unstructured.NestedString(session.Object, "status", "vncToken")
-	if vncToken == "" && running {
-		var genErr error
-		vncToken, genErr = generateRandomToken()
-		if genErr != nil {
-			return fmt.Errorf("failed to generate VNC token: %w", genErr)
-		}
-	}
 	ipAddress := ""
 
 	// Build owner reference pointing to session
@@ -749,8 +741,8 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		return fmt.Errorf("failed to set VdiSession status: %w", err)
 	}
 
-	// Persist the guest desktop stack alongside status (kept across stops,
-	// mirroring vncToken). Always "selkies"; never carries the master token.
+	// Persist the guest desktop stack alongside status (kept across stops).
+	// Always "selkies"; never carries the master token.
 	if err = unstructured.SetNestedField(session.Object, "selkies", "status", "desktopStack"); err != nil {
 		return fmt.Errorf("failed to set desktopStack in VdiSession status: %w", err)
 	}
@@ -767,9 +759,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 	}
 
 	if running {
-		if err = unstructured.SetNestedField(session.Object, vncToken, "status", "vncToken"); err != nil {
-			return fmt.Errorf("failed to set vncToken in VdiSession status: %w", err)
-		}
 		if err = unstructured.SetNestedField(session.Object, int64(vncPort), "status", "vncPort"); err != nil {
 			return fmt.Errorf("failed to set vncPort in VdiSession status: %w", err)
 		}
@@ -788,7 +777,6 @@ func (c *SessionController) ReconcileSession(ctx context.Context, namespace, nam
 		// capacity - see sweeper_controller.go's accrueIdleReclaim.
 		unstructured.RemoveNestedField(session.Object, "status", "stopReason")
 	} else {
-		// Conserve vncToken as per Option 1 to avoid mismatch on next start
 		unstructured.RemoveNestedField(session.Object, "status", "vncPort")
 		unstructured.RemoveNestedField(session.Object, "status", "ip")
 		// Stop: drop only the boot-latency marker so the next start is
@@ -854,8 +842,7 @@ func SecretValue(item unstructured.Unstructured) string {
 const AgentCredentialSecretSuffix = "-agent-credential"
 
 // ensureAgentCredentialSecret fetches the session's per-VM agent credential
-// Secret, creating it with a fresh random value the first time (mirrors the
-// existing "generate once, when empty" vncToken pattern). The value is
+// Secret, creating it with a fresh random value the first time. The value is
 // stable across reconciles once created.
 func (c *SessionController) ensureAgentCredentialSecret(ctx context.Context, namespace, name string, ownerRef metav1.OwnerReference) (string, error) {
 	return ensureAgentCredentialSecretFor(ctx, c.DynamicClient, namespace, name, ownerRef)

@@ -372,7 +372,6 @@ func TestHandleAgentHeartbeat_MockMode_DesktopConfigDefaultsToUid1000(t *testing
 	store.mu.Lock()
 	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
 		"profileName": "golang-dev-standard",
-		"vncToken":    "mock-vnc-token-12345",
 	}
 	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
 	store.mu.Unlock()
@@ -1598,7 +1597,6 @@ func TestHandleAgentHeartbeat_MockMode_SelkiesDeliversMasterTokenAndStack(t *tes
 	store.mu.Lock()
 	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
 		"profileName":        "golang-dev-standard",
-		"vncToken":           "mock-vnc-token-12345",
 		"desktopStack":       "selkies",
 		"selkiesMasterToken": "mock-selkies-master-test",
 	}
@@ -1679,7 +1677,6 @@ func TestHandleAgentHeartbeat_MockMode_ResponseIncludesSessionOptions(t *testing
 	store.mu.Lock()
 	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
 		"profileName": "profile-session-options",
-		"vncToken":    "mock-vnc-token-options",
 	}
 	store.profiles["profile-session-options"] = map[string]interface{}{
 		"clipboardEnabled":  false,

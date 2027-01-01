@@ -155,8 +155,7 @@ func buildVMI(opts vmiOptions) *unstructured.Unstructured {
 var secretGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "secrets"}
 
 // ensureAgentCredentialSecretFor fetches the target's per-VM agent credential
-// Secret, creating it with a fresh random value the first time (mirrors the
-// existing "generate once, when empty" vncToken pattern). The value is
+// Secret, creating it with a fresh random value the first time. The value is
 // stable across reconciles once created. Shared by SessionController and
 // BatchController - the wire shape (Secret name, labels, stringData key) must
 // stay identical for both, since internal/api/agent_handler.go reads it back

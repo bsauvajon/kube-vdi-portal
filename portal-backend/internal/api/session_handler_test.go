@@ -660,7 +660,6 @@ func TestVdiSessionVncAuthAndOwnership(t *testing.T) {
 		"status":       v1alpha1.VdiSessionStatusRunning,
 		"ip":           "127.0.0.1",
 		"vncPort":      int64(8443),
-		"vncToken":     "mock-vnc-token-12345",
 	}
 	// Create a session in namespace HashUserNamespace("alex") owned by "brice" (to trigger forbidden check)
 	store.sessions[HashUserNamespace("alex")+"/test-vnc-session"] = map[string]interface{}{
@@ -672,7 +671,6 @@ func TestVdiSessionVncAuthAndOwnership(t *testing.T) {
 		"status":       v1alpha1.VdiSessionStatusRunning,
 		"ip":           "127.0.0.1",
 		"vncPort":      int64(8443),
-		"vncToken":     "mock-vnc-token-12345",
 	}
 	store.mu.Unlock()
 
@@ -734,7 +732,6 @@ func TestVdiSessionVncAuthAndOwnership(t *testing.T) {
 		"status":       v1alpha1.VdiSessionStatusStopped,
 		"ip":           "127.0.0.1",
 		"vncPort":      int64(8443),
-		"vncToken":     "mock-vnc-token-12345",
 	}
 	store.mu.Unlock()
 
@@ -763,7 +760,6 @@ func TestVdiSessionVncAuthAndOwnership(t *testing.T) {
 		"resourceTier": "Standard",
 		"status":       v1alpha1.VdiSessionStatusRunning,
 		"vncPort":      int64(8443),
-		"vncToken":     "mock-vnc-token-12345",
 	}
 	store.mu.Unlock()
 
@@ -798,7 +794,6 @@ func TestGenerateVncSessionToken(t *testing.T) {
 		"status":       v1alpha1.VdiSessionStatusRunning,
 		"ip":           "127.0.0.1",
 		"vncPort":      int64(8443),
-		"vncToken":     "mock-vnc-token-12345",
 	}
 	// 2. Create another session in status "ARRÊTÉE"
 	store.sessions[HashUserNamespace("brice")+"/test-token-stopped"] = map[string]interface{}{

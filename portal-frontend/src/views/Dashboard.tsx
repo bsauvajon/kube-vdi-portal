@@ -69,7 +69,6 @@ interface RawSessionItem {
   status?: string;
   ip?: string;
   vncPort?: number;
-  vncToken?: string;
   nodeName?: string;
   resourceTier?: string;
   lastActiveTime?: string;
@@ -733,7 +732,6 @@ export default function Dashboard() {
               status: item.status || VdiSessionStatusStopped,
               ip: item.ip,
               vncPort: item.vncPort,
-              vncToken: item.vncToken,
               nodeName: item.nodeName,
               resourceTier: item.resourceTier,
               lastActiveTime: item.lastActiveTime

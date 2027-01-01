@@ -939,7 +939,7 @@ func TestReconcileSession_AgentCredentialSecretStableAcrossReconciles(t *testing
 	}
 }
 
-func TestReconcileSession_VncTokenAndIp(t *testing.T) {
+func TestReconcileSession_IPAndPort(t *testing.T) {
 	scheme := runtime.NewScheme()
 
 	// Create a test session
@@ -1004,9 +1004,8 @@ func TestReconcileSession_VncTokenAndIp(t *testing.T) {
 		t.Fatalf("Failed to get updated session: %v", err)
 	}
 
-	vncToken, found, _ := unstructured.NestedString(updatedSess.Object, "status", "vncToken")
-	if !found || vncToken == "" {
-		t.Errorf("Expected vncToken to be generated in status")
+	if _, found, _ := unstructured.NestedString(updatedSess.Object, "status", "vncToken"); found {
+		t.Errorf("Expected status.vncToken to be removed")
 	}
 
 	vncPort, found, _ := unstructured.NestedInt64(updatedSess.Object, "status", "vncPort")
@@ -1064,18 +1063,9 @@ func TestReconcileSession_CloudInitNoLongerCarriesDesktopConfig(t *testing.T) {
 		t.Fatalf("Failed to find VirtualMachineInstance: %v", err)
 	}
 
-	updatedSess, err := client.Resource(gvr.Session).Namespace("vdi-brice").Get(ctx, "session-test", metav1.GetOptions{})
-	if err != nil {
-		t.Fatalf("Failed to get updated session: %v", err)
-	}
-	vncToken, _, _ := unstructured.NestedString(updatedSess.Object, "status", "vncToken")
-	if vncToken == "" {
-		t.Fatalf("Expected vncToken to be generated in status")
-	}
-
 	userData := cloudInitUserDataFromVmi(t, client, vmi)
 
-	if strings.Contains(userData, `VNC_PW="`+vncToken+`"`) {
+	if strings.Contains(userData, "VNC_PW=") {
 		t.Errorf("Expected cloud-init userData to no longer carry the VNC token (AD-4: delivered via heartbeat instead), got:\n%s", userData)
 	}
 	if strings.Contains(userData, "RESOLUTION=") {

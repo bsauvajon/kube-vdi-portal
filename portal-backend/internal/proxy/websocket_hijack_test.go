@@ -91,12 +91,11 @@ func TestHijackVncConnection_Integration(t *testing.T) {
 	sessions := make(map[string]map[string]interface{})
 	ns := security.HashUserNamespace("brice")
 	sessions[ns+"/test-session"] = map[string]interface{}{
-		"id":       "test-session",
-		"user":     "brice",
-		"status":   v1alpha1.VdiSessionStatusRunning,
-		"ip":       ip,
-		"vncPort":  int64(port),
-		"vncToken": "secrettoken123",
+		"id":      "test-session",
+		"user":    "brice",
+		"status":  v1alpha1.VdiSessionStatusRunning,
+		"ip":      ip,
+		"vncPort": int64(port),
 	}
 
 	SetGetMockSession(func(namespace, name string) (map[string]interface{}, bool) {
@@ -300,10 +299,9 @@ func TestHijackVncConnection_CrossClusterTunnelMode(t *testing.T) {
 		},
 		"spec": map[string]interface{}{"user": userId},
 		"status": map[string]interface{}{
-			"status":   v1alpha1.VdiSessionStatusRunning,
-			"ip":       ip,
-			"vncPort":  int64(port),
-			"vncToken": "secrettoken123",
+			"status":  v1alpha1.VdiSessionStatusRunning,
+			"ip":      ip,
+			"vncPort": int64(port),
 		},
 	}}
 	fakeClient := fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, sess)

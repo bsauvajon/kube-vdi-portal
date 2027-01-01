@@ -111,8 +111,8 @@ func AuditToken(master string) string {
 // StopRecordingBeforeRestart est appelé par Apply avant le redémarrage de
 // selkies, uniquement quand la config change. L'agent y branche l'API Selkies
 // locale (DELETE /api/recording) pour que le segment courant soit finalisé et
-// que recording.stop soit émis par Selkies. No-op par défaut (tests, autre
-// pile).
+// que recording.stop soit émis par Selkies. No-op par défaut (tests, ou avant
+// branchement par l'agent).
 var StopRecordingBeforeRestart = func(cfg Config) error { return nil }
 
 // Apply reconciles the guest's Selkies config to cfg, only writing anything

@@ -191,7 +191,6 @@ type SessionStatus struct {
 	Status                  string `json:"status"` // "ARRÊTÉE" | "EN COURS DE COMPILATION" | "DÉMARRÉE" | "Pending" | "Error"
 	IP                      string `json:"ip,omitempty"`
 	VncPort                 int    `json:"vncPort,omitempty"`
-	VncToken                string `json:"vncToken,omitempty"`
 	NodeName                string `json:"nodeName,omitempty"`
 	ResourceTier            string `json:"resourceTier,omitempty"`
 	LastActiveTime          string `json:"lastActiveTime,omitempty"`

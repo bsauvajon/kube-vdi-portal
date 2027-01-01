@@ -20,7 +20,6 @@ type sessionTarget struct {
 	Name      string
 	IP        string
 	VncPort   int64
-	VncToken  string
 }
 
 var (
@@ -37,9 +36,6 @@ var (
 // status == Running and status.ip != "". Works in both live and mock mode.
 // The namespace is ALWAYS derived from the authenticated identity, never
 // from request-controlled input - this is the inter-user isolation invariant.
-//
-// VncToken is returned as-is, possibly empty (Selkies does not require it);
-// the application-port proxy has no such requirement either.
 func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarget, error) {
 	namespace := security.HashUserNamespace(userID)
 	target := sessionTarget{Namespace: namespace, Name: name, VncPort: 8443}
@@ -73,9 +69,6 @@ func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarg
 		if port, found, _ := unstructured.NestedInt64(session.Object, "status", "vncPort"); found && port != 0 {
 			target.VncPort = port
 		}
-
-		vncToken, _, _ := unstructured.NestedString(session.Object, "status", "vncToken")
-		target.VncToken = vncToken
 
 		return target, nil
 	}
@@ -111,9 +104,6 @@ func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarg
 	} else if portInt, ok := sess["vncPort"].(int); ok && portInt != 0 {
 		target.VncPort = int64(portInt)
 	}
-
-	vncToken, _ := sess["vncToken"].(string)
-	target.VncToken = vncToken
 
 	return target, nil
 }

@@ -733,11 +733,9 @@ func setSessionRunningState(c *gin.Context, targetRunning bool, targetStatus str
 		if targetRunning {
 			newSess["ip"] = "127.0.0.1"
 			newSess["vncPort"] = int64(8443)
-			newSess["vncToken"] = "mock-vnc-token-12345"
 		} else {
 			delete(newSess, "ip")
 			delete(newSess, "vncPort")
-			delete(newSess, "vncToken")
 		}
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
@@ -867,7 +865,6 @@ func RestartVdiSession(c *gin.Context) {
 		newSess["running"] = true
 		newSess["ip"] = "127.0.0.1"
 		newSess["vncPort"] = int64(8443)
-		newSess["vncToken"] = "mock-vnc-token-12345"
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
 

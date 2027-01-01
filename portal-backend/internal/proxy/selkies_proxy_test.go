@@ -66,7 +66,7 @@ func TestSelkiesProxy_HTTPKeepsFullPathAndStripsAuth(t *testing.T) {
 
 	userID := "brice"
 	namespace := security.HashUserNamespace(userID)
-	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", serverPort(t, up.URL), "")
+	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", serverPort(t, up.URL))
 
 	SetDynamicClient(newFakeSessionClient(sess))
 	defer SetDynamicClient(nil)
@@ -150,7 +150,7 @@ func TestSelkiesProxy_WebSocketRelaysSelectedSubprotocol(t *testing.T) {
 
 	userID := "brice"
 	namespace := security.HashUserNamespace(userID)
-	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", serverPort(t, up.URL), "")
+	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", serverPort(t, up.URL))
 	SetDynamicClient(newFakeSessionClient(sess))
 	defer SetDynamicClient(nil)
 
@@ -218,8 +218,8 @@ func TestSelkiesProxy_DoesNotRequireVncToken(t *testing.T) {
 
 	userID := "brice"
 	namespace := security.HashUserNamespace(userID)
-	// Selkies session with an EMPTY status.vncToken.
-	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", serverPort(t, up.URL), "")
+	// Selkies sessions no longer carry status.vncToken at all.
+	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", serverPort(t, up.URL))
 	SetDynamicClient(newFakeSessionClient(sess))
 	defer SetDynamicClient(nil)
 
@@ -249,7 +249,7 @@ func TestSelkiesProxy_UpstreamErrorReturns502JSON(t *testing.T) {
 
 	userID := "brice"
 	namespace := security.HashUserNamespace(userID)
-	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", deadPort, "")
+	sess := newFakeSession(namespace, "s1", userID, vdiSessionRunning, "127.0.0.1", deadPort)
 	SetDynamicClient(newFakeSessionClient(sess))
 	defer SetDynamicClient(nil)
 

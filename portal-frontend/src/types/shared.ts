@@ -153,7 +153,6 @@ export interface SessionStatus {
   status: string;
   ip?: string;
   vncPort?: number;
-  vncToken?: string;
   nodeName?: string;
   resourceTier?: string;
   lastActiveTime?: string;
