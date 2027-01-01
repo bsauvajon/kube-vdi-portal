@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, operatorFetch, operatorFetchEnvelope } from '../lib/api';
-import { formatDate, formatSize } from '../lib/format';
+import { formatDate, formatDuration, formatSize } from '../lib/format';
 
 /** One row of `GET /api/v1/operator/recordings`. */
 interface RecordingRow {
@@ -23,18 +23,6 @@ interface RecordingURL {
 }
 
 const PAGE_SIZE = 50;
-
-/** Duration in seconds → "m s" / "h m s", French wording. */
-export function formatDuration(seconds?: number): string {
-  if (seconds === undefined || Number.isNaN(seconds)) return '—';
-  const total = Math.max(0, Math.round(seconds));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  if (h > 0) return `${h} h ${m} min ${s} s`;
-  if (m > 0) return `${m} min ${s} s`;
-  return `${s} s`;
-}
 
 /** ISO date → the value an <input type="date"> expects (local day). */
 function toDateInput(iso?: string): string {

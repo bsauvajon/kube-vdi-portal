@@ -39,6 +39,7 @@ export interface VdiProfileSpec {
   microphoneEnabled?: boolean;
   webcamEnabled?: boolean;
   audioEnabled?: boolean;
+  recordingEnabled?: boolean;
 }
 
 export interface VdiProfile {
