@@ -155,27 +155,23 @@ redimensionnement désactivé.
   `DELETE /api/recording` (timeout 5 s) et `run()` attend sa fin avant de
   quitter afin de finaliser l'enregistrement fMP4. Chaque segment fMP4 reste
   lisible dès sa première frame même après coupure brutale.
-- **Limite POC connue — événement `recording.stop` à l'arrêt final** : sur
-  SIGTERM, le récepteur webhook et le heartbeat s'arrêtent sur le même
-  contexte ; l'événement `recording.stop` émis par Selkies à l'arrêt ne peut
-  donc pas être délivré au backend. Le `stop` n'est réellement observable que
-  lorsque Selkies redémarre pendant que l'agent est encore actif (par ex.
-  changement GPO clipboard → `DELETE /api/recording` appelé par l'agent avant
-  `systemctl restart selkies` → finalisation du segment + `recording.stop`
-  puis `recording.start` pour le nouveau segment ; le desktop Xfce n'est pas
-  redémarré, `RemapUser` étant idempotent quand uid/gid/home sont inchangés).
-  Un mécanisme de flush final reste à concevoir pour couvrir l'arrêt de
-  session.
-- Les fichiers restent sur le disque de la VM, dans le répertoire
-  `0700 vdi-selkies` ; le POC n'implémente **aucun export** vers un stockage
-  contrôlé ni aucune lecture depuis le portail.
+- **Flush final borné (spec chantier 3 §3)** : sur SIGTERM, l'agent enchaîne
+  `DELETE /api/recording` (5 s) → attente du `recording.stop` émis par Selkies
+  (récepteur webhook maintenu vivant) → upload du dernier segment → heartbeat
+  final portant les événements accumulés (dont `recording.stop`) et
+  `appliedPolicyHash`, dans un budget total de 15 s. Si le budget expire, le
+  heartbeat final part quand même sur un budget court dédié et le fichier
+  reste lisible sur le disque de la VM (repris au prochain démarrage).
+- **Export et rétention** : les segments finalisés sont uploadés par l'agent
+  vers le stockage objet S3-compatible du backend
+  (`recordings/<namespace>/<session>/<session>-<unix>.mp4`), supprimés du
+  disque de la VM après accusé `201`/`200`, et purgés par le backend après
+  exactement 180 jours (SNDS §7.2). La console opérateur permet de les lister,
+  lire et télécharger via une URL signée de 300 s ; aucun accès n'existe dans
+  le portail utilisateur.
 
 ## 2. Limites connues
 
-- **Pas d'export des enregistrements** : les fichiers restent dans
-  `/var/lib/vdi/recordings` sur la VM ; pas d'upload vers un stockage contrôlé,
-  pas de rétention 6 mois implémentée, pas de lecture/téléchargement dans le
-  portail (hors POC — voir cadrage du plan).
 - **Pas de watermark, de censure de zone ni de rate-limit clavier** : ces
   fonctionnalités KasmVNC ne sont pas reprises dans le POC (hors POC).
 - **Une console par session** : chaque `POST /vnc-token` remplace la table de

@@ -192,7 +192,7 @@ func TestUpsertGlobalProfile_MockMode_CreatesWhenAbsent(t *testing.T) {
 	ClearMockStore()
 	delete(store.profiles, GlobalProfileName)
 
-	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, 999, []string{"*.env"})
+	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, nil, 999, []string{"*.env"})
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -214,7 +214,7 @@ func TestUpsertGlobalProfile_MockMode_UpdatesWhenPresent(t *testing.T) {
 	store.profiles[GlobalProfileName] = map[string]interface{}{"clipboardEnabled": true}
 	store.mu.Unlock()
 
-	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, 0, nil)
+	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, nil, 0, nil)
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -231,7 +231,7 @@ func TestUpsertGlobalProfile_LiveMode_CreatesWhenAbsent(t *testing.T) {
 	_, cleanup := newAgentFakeClient()
 	defer cleanup()
 
-	spec := buildGlobalProfileSpec(boolPtr(true), nil, nil, nil, nil, 4096, nil)
+	spec := buildGlobalProfileSpec(boolPtr(true), nil, nil, nil, nil, nil, 4096, nil)
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -251,7 +251,7 @@ func TestUpsertGlobalProfile_LiveMode_UpdatesWhenPresent(t *testing.T) {
 	_, cleanup := newAgentFakeClient(existing)
 	defer cleanup()
 
-	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, 0, nil)
+	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, nil, 0, nil)
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}

@@ -7,6 +7,7 @@ interface GPOPolicy {
   microphoneEnabled: boolean;
   webcamEnabled: boolean;
   audioEnabled: boolean;
+  recordingEnabled: boolean;
   autoApproveMaxSizeBytes: number;
   sensitiveFilePatterns: string[];
   policyHash: string;
@@ -92,6 +93,9 @@ export default function PolicyConfig() {
   const [microphoneEnabled, setMicrophoneEnabled] = useState(false);
   const [webcamEnabled, setWebcamEnabled] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
+  // Chantier 3: the backend field is the GPO recordingEnabled policy; the
+  // built-in default is true (an unconfigured deployment records).
+  const [recordingEnabled, setRecordingEnabled] = useState(true);
   const [thresholdMiB, setThresholdMiB] = useState('');
   const [patterns, setPatterns] = useState<string[]>([]);
   const [newPattern, setNewPattern] = useState('');
@@ -109,6 +113,7 @@ export default function PolicyConfig() {
     setMicrophoneEnabled(Boolean(data.microphoneEnabled));
     setWebcamEnabled(Boolean(data.webcamEnabled));
     setAudioEnabled(Boolean(data.audioEnabled));
+    setRecordingEnabled(Boolean(data.recordingEnabled));
     setThresholdMiB(bytesToMiB(data.autoApproveMaxSizeBytes));
     setPatterns(data.sensitiveFilePatterns ?? []);
   };
@@ -189,6 +194,7 @@ export default function PolicyConfig() {
           microphoneEnabled,
           webcamEnabled,
           audioEnabled,
+          recordingEnabled,
           autoApproveMaxSizeBytes: bytes,
           sensitiveFilePatterns: patterns,
         }),
@@ -274,6 +280,16 @@ export default function PolicyConfig() {
                 onChange={(e) => setAudioEnabled(e.target.checked)}
               />
               Activer l'audio
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.9rem' }}>
+              <input
+                id="policy-recording"
+                type="checkbox"
+                checked={recordingEnabled}
+                onChange={(e) => setRecordingEnabled(e.target.checked)}
+              />
+              Enregistrement des sessions
             </label>
 
             <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', margin: 0 }}>

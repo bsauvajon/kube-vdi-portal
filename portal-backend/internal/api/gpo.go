@@ -25,11 +25,16 @@ const GlobalProfileName = "global"
 // walking the image-profile -> global-profile -> built-in-default chain
 // (Story 7.5, AC2).
 type EffectivePolicy struct {
-	ClipboardEnabled        bool
-	PrintingEnabled         bool
-	MicrophoneEnabled       bool
-	WebcamEnabled           bool
-	AudioEnabled            bool
+	ClipboardEnabled  bool
+	PrintingEnabled   bool
+	MicrophoneEnabled bool
+	WebcamEnabled     bool
+	AudioEnabled      bool
+	// RecordingEnabled drives the Selkies session recorder on the guest agent
+	// (chantier 3). The built-in default is TRUE: an unconfigured deployment
+	// records its sessions (SNDS traceability) and an operator opts out
+	// explicitly. KasmVNC has no recorder, so this field is a no-op there.
+	RecordingEnabled        bool
 	AutoApproveMaxSizeBytes int64
 	SensitiveFilePatterns   []string
 }
@@ -42,6 +47,7 @@ var builtInDefaultPolicy = EffectivePolicy{
 	MicrophoneEnabled:       false,
 	WebcamEnabled:           false,
 	AudioEnabled:            false,
+	RecordingEnabled:        true,
 	AutoApproveMaxSizeBytes: DefaultAutoApproveMaxSizeBytes,
 	SensitiveFilePatterns:   nil,
 }
@@ -56,6 +62,7 @@ type policyOverride struct {
 	MicrophoneEnabled       *bool
 	WebcamEnabled           *bool
 	AudioEnabled            *bool
+	RecordingEnabled        *bool
 	AutoApproveMaxSizeBytes *int64
 	SensitiveFilePatterns   []string
 	HasPatterns             bool
@@ -91,6 +98,9 @@ func getProfileOverride(ctx context.Context, profileName string) (policyOverride
 		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "audioEnabled"); found {
 			ov.AudioEnabled = &enabled
 		}
+		if enabled, found, _ := unstructured.NestedBool(profile.Object, "spec", "recordingEnabled"); found {
+			ov.RecordingEnabled = &enabled
+		}
 		if maxSize, found, _ := unstructured.NestedInt64(profile.Object, "spec", "autoApproveMaxSizeBytes"); found {
 			ov.AutoApproveMaxSizeBytes = &maxSize
 		}
@@ -123,6 +133,9 @@ func getProfileOverride(ctx context.Context, profileName string) (policyOverride
 	}
 	if enabled, ok := profile["audioEnabled"].(bool); ok {
 		ov.AudioEnabled = &enabled
+	}
+	if enabled, ok := profile["recordingEnabled"].(bool); ok {
+		ov.RecordingEnabled = &enabled
 	}
 	if val, found := profile["autoApproveMaxSizeBytes"]; found {
 		switch v := val.(type) {
@@ -175,6 +188,9 @@ func applyOverride(base EffectivePolicy, ov policyOverride) EffectivePolicy {
 	if ov.AudioEnabled != nil {
 		base.AudioEnabled = *ov.AudioEnabled
 	}
+	if ov.RecordingEnabled != nil {
+		base.RecordingEnabled = *ov.RecordingEnabled
+	}
 	if ov.AutoApproveMaxSizeBytes != nil {
 		base.AutoApproveMaxSizeBytes = *ov.AutoApproveMaxSizeBytes
 	}
@@ -221,20 +237,20 @@ func hashPolicy(p EffectivePolicy) string {
 	sort.Strings(patterns)
 
 	h := sha256.New()
-	fmt.Fprintf(h, "clipboardEnabled=%v;printingEnabled=%v;microphoneEnabled=%v;webcamEnabled=%v;audioEnabled=%v;autoApproveMaxSizeBytes=%d;sensitiveFilePatterns=%s",
-		p.ClipboardEnabled, p.PrintingEnabled, p.MicrophoneEnabled, p.WebcamEnabled, p.AudioEnabled,
+	fmt.Fprintf(h, "clipboardEnabled=%v;printingEnabled=%v;microphoneEnabled=%v;webcamEnabled=%v;audioEnabled=%v;recordingEnabled=%v;autoApproveMaxSizeBytes=%d;sensitiveFilePatterns=%s",
+		p.ClipboardEnabled, p.PrintingEnabled, p.MicrophoneEnabled, p.WebcamEnabled, p.AudioEnabled, p.RecordingEnabled,
 		p.AutoApproveMaxSizeBytes, strings.Join(patterns, ","))
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 // buildGlobalProfileSpec assembles the VdiProfile.spec payload for the
 // reserved global profile from operator-console input (Story 7.5, Task 6).
-// A nil boolean session option (clipboardEnabled or the four Selkies options)
-// or a non-positive/empty field is omitted entirely rather than written as an
-// explicit zero value, preserving the *bool / "unset" semantics the
-// resolution chain depends on.
+// A nil boolean session option (clipboardEnabled, the four Selkies options or
+// recordingEnabled) or a non-positive/empty field is omitted entirely rather
+// than written as an explicit zero value, preserving the *bool / "unset"
+// semantics the resolution chain depends on.
 func buildGlobalProfileSpec(
-	clipboardEnabled, printingEnabled, microphoneEnabled, webcamEnabled, audioEnabled *bool,
+	clipboardEnabled, printingEnabled, microphoneEnabled, webcamEnabled, audioEnabled, recordingEnabled *bool,
 	autoApproveMaxSizeBytes int64,
 	sensitiveFilePatterns []string,
 ) map[string]interface{} {
@@ -261,6 +277,7 @@ func buildGlobalProfileSpec(
 	writeBool("microphoneEnabled", microphoneEnabled)
 	writeBool("webcamEnabled", webcamEnabled)
 	writeBool("audioEnabled", audioEnabled)
+	writeBool("recordingEnabled", recordingEnabled)
 	if autoApproveMaxSizeBytes >= 0 {
 		spec["autoApproveMaxSizeBytes"] = autoApproveMaxSizeBytes
 	}

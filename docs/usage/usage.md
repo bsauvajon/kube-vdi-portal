@@ -149,9 +149,12 @@ La console opérateur (chemin `/operator/`) est réservée aux rôles
 administratifs et sert à gérer :
 
 - les images de base et profils de ressources (`VdiProfile`, `VdiSizeProfile`) ;
-- les GPO (ex. blocage clipboard) ;
+- les GPO (ex. blocage clipboard, enregistrement des sessions) ;
 - les snippets approuvés (`VdiSnippet`) ;
-- la consultation des logs de session.
+- la consultation des logs de session ;
+- les enregistrements de session : liste filtrable (utilisateur, session,
+  période), lecture vidéo HTML5 via URL signée et téléchargement — chaque
+  accès est journalisé (SNDS §7).
 
 L'accès est contrôlé par allowlist (groupe OIDC, emails ou subjects) et
 fail-closed : sans configuration, la console est verrouillée pour tout le monde.

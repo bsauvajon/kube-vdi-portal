@@ -44,6 +44,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	// Chantier 3: recordings object storage (S3-compatible) + 180-day SNDS
+	// retention purge. A missing/incomplete configuration disables uploads
+	// (503) and logs, it never blocks startup: recording on the VM disk keeps
+	// working.
+	api.InitRecordingsStore(ctx)
+
 	quarantineInterval := api.QuarantineSweepInterval()
 	go api.StartMockQuarantineSweeper(ctx, quarantineInterval)
 	log.Println("Mock Quarantine Sweeper started.")

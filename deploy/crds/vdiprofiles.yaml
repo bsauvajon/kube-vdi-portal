@@ -57,6 +57,11 @@ spec:
                   type: boolean
                 audioEnabled:
                   type: boolean
+                # Chantier 3 : pilote le recorder de session Selkies côté agent
+                # (défaut intégré true). Doit être déclaré ici, sinon l'API
+                # server élague le champ et la GPO retombe sur le défaut.
+                recordingEnabled:
+                  type: boolean
   scope: Cluster
   names:
     plural: vdiprofiles

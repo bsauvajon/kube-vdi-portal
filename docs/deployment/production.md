@@ -66,12 +66,58 @@ substitution.
 | `__NFS_STORAGE_CLASS__`, `__NFS_HOME_SIZE__` | `storage.yaml` | Classe/volume de stockage des répertoires home |
 | `__DOMAIN__`, `__INGRESS_CLASS__`, `__TLS_SECRET_NAME__` | `ingress.yaml` | Ingress/domaine/TLS |
 | `__PORT_PROXY_DOMAIN__`, `__PORT_PROXY_TLS_SECRET_NAME__` | `ingress.yaml`, `configmap.yaml` | Proxy de port applicatif (CAP-14) : domaine wildcard + certificat TLS |
+| `__RECORDINGS_S3_ENDPOINT__` | `configmap.yaml` | Endpoint S3-compatible (Ceph RGW) des enregistrements de session, avec schéma (`https://rgw…`) — voir § Enregistrements de session |
 | comptes de réplicas | `backend-deployment.yaml`, `frontend-deployment.yaml`, `operator-deployment.yaml` | Dimensionnement des réplicas |
 
 Les secrets (s'il en faut au-delà de l'URL JWKS OIDC, qui est basée sur des clés
 publiques et n'est pas un secret) passent par `secret.yaml.example` — copiez-le,
 remplissez-le via votre gestionnaire de secrets, et appliquez-le hors bande. Il
 n'est volontairement **pas** inclus dans `resources:` de `kustomization.yaml`.
+
+## Enregistrements de session (S3 / Ceph RGW)
+
+Chantier 3 : le backend stocke les segments MP4 des sessions Selkies dans un
+bucket S3-compatible contrôlé (Ceph RGW en production, MinIO en local-k3s),
+sous `recordings/<namespace>/<session>/<session>-<unix>.mp4`.
+
+1. **Bucket** : créer le bucket `recordings` sur le RGW (en dehors du dépôt),
+   avec un compte disposant de `PutObject`, `GetObject`, `HeadObject`,
+   `DeleteObject`, `ListBucket` sur ce préfixe. Exemple :
+   ```bash
+   radosgw-admin bucket create --bucket=recordings
+   # ou via un client S3 :
+   mc mb --ignore-existing myrgw/recordings
+   ```
+   **Ne pas poser de lifecycle policy sur ce bucket** : la rétention SNDS §7.2
+   est de 180 jours exactement (ni plus, ni moins) et est appliquée par le
+   backend (`internal/recordings.Purger`, au démarrage puis toutes les 24 h,
+   constante `recordingsRetentionDays = 180`), avec un événement d'audit
+   `recording.purge` par suppression. Une lifecycle policy divergerait de cette
+   durée.
+2. **Configuration** : renseigner `VDI_RECORDINGS_S3_ENDPOINT` dans
+   `configmap.yaml` (ex. `https://rgw.corp.internal:7480`, bucket `recordings`,
+   région et path-style déjà posés). Renseigner dans le Secret (copie de
+   `secret.yaml.example`, appliquée hors bande) :
+   - `VDI_RECORDINGS_S3_ACCESS_KEY` / `VDI_RECORDINGS_S3_SECRET_KEY` ;
+   - `RECORDINGS_URL_SIGNING_KEY` : clé HMAC partagée entre **tous** les
+     réplicas backend (les URL de lecture opérateur sont signées par un
+     réplica et vérifiées par n'importe lequel, TTL 300 s). Utiliser une
+     valeur aléatoire longue, rotée avec le Secret.
+   Si la configuration est absente ou incomplète (placeholder
+   `__RECORDINGS_S3_ENDPOINT__` non substitué), l'upload renvoie `503`, une
+   erreur est loguée au démarrage, et l'enregistrement local dans la VM
+   continue (aucune perte tant que le disque éphémère de la VM tient).
+3. **Egress réseau** : la `NetworkPolicy`/`CiliumNetworkPolicy` par défaut
+   refuse tout l'egress du pod `portal-backend`. Ajouter une règle d'egress
+   vers le RGW (pod/serveur RGW et port 7480 ou 443 selon le déploiement) dans
+   l'overlay de production ; sans elle, les uploads et la purge en boucle
+   échouent silencieusement en timeout.
+4. **Accès opérateur** : la console opérateur (`/operator/`, onglet
+   Enregistrements) liste les segments, lit la vidéo via une URL signée
+   (300 s) et permet le téléchargement (`Content-Disposition: attachment`).
+   Aucun accès n'existe dans le portail utilisateur. Les événements d'audit
+   `recording.upload`, `recording.view`, `recording.download` et
+   `recording.purge` sont décrits dans `docs/audit.md`.
 
 ## Étapes de déploiement
 

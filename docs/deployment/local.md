@@ -90,3 +90,24 @@ make validate-production-packaging   # kustomize render + kubeconform
                                      # (STRICT_NO_PLACEHOLDERS=1 pour échouer
                                      #  sur tout placeholder non substitué)
 ```
+
+## Enregistrements de session (chantier 3)
+
+En stack `k3s` complète, le stockage objet utilise le **MinIO local** déjà
+déployé pour JuiceFS (`deploy/local-k3s/juicefs-backends.yaml`) :
+
+- `deploy/local-k3s/recordings-bucket-job.yaml` crée le bucket `recordings`
+  (idempotent) au déploiement ;
+- `deploy/local-k3s/recordings-secret.yaml` fournit le Secret
+  `portal-backend-secrets` (credentials MinIO `minioadmin` et clé HMAC de
+  développement pour les URL opérateur) ;
+- `deploy/local-k3s/kustomization.yaml` patche la ConfigMap backend
+  (`VDI_RECORDINGS_S3_ENDPOINT=http://minio.kube-vdi.svc.cluster.local:9000`,
+  bucket `recordings`, `us-east-1`, path-style) et
+  `networkpolicy-juicefs.yaml` autorise l'egress backend/job vers MinIO:9000.
+
+La rétention 180 jours est appliquée par le backend (au démarrage puis toutes
+les 24 h) — aucune lifecycle policy de bucket. En mode mock pur (sans
+cluster), `VDI_RECORDINGS_S3_*` est absent : les uploads répondent `503` mais le
+backend démarre normalement et la console opérateur affiche l'onglet
+Enregistrements avec une erreur de stockage indisponible.

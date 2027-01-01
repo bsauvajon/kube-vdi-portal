@@ -69,3 +69,15 @@ data:
   AUDIT_BUFFER_SIZE: "1024"
   AUDIT_EXPORT_PATH: ""
   AUDIT_EXPORT_BUFFER_SIZE: "1024"
+  # Enregistrements de session (chantier 3) — stockage objet S3-compatible
+  # (Ceph RGW en production, MinIO en local). Le bucket `recordings` doit
+  # exister côté stockage SANS lifecycle policy : la purge SNDS 180 jours est
+  # faite par le backend (au démarrage puis toutes les 24 h). Voir
+  # docs/deployment/production.md § Enregistrements de session.
+  # Les credentials (VDI_RECORDINGS_S3_ACCESS_KEY,
+  # VDI_RECORDINGS_S3_SECRET_KEY) et la clé HMAC des URL signées
+  # (RECORDINGS_URL_SIGNING_KEY) vivent dans secret.yaml.example.
+  VDI_RECORDINGS_S3_ENDPOINT: "__RECORDINGS_S3_ENDPOINT__"
+  VDI_RECORDINGS_S3_BUCKET: "recordings"
+  VDI_RECORDINGS_S3_REGION: "us-east-1"
+  VDI_RECORDINGS_S3_PATH_STYLE: "true"

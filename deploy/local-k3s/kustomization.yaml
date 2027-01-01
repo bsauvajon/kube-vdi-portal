@@ -27,6 +27,8 @@ resources:
   - juicefs-backends.yaml
   - networkpolicy-juicefs.yaml
   - nfs-server.yaml
+  - recordings-secret.yaml
+  - recordings-bucket-job.yaml
   - profiles-snippets.yaml
   - ingressroute.yaml
 
@@ -125,6 +127,22 @@ patches:
       - op: add
         path: /data/PORT_PROXY_ALLOWED_PORTS
         value: "3000,8000,8080,8888"
+      # Chantier 3 : stockage objet des enregistrements sur le MinIO local
+      # (bucket créé par recordings-bucket-job.yaml ; credentials et clé de
+      # signature dans recordings-secret.yaml). Pas de lifecycle policy : la
+      # purge 180 j est faite par le backend.
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_ENDPOINT
+        value: "http://minio.kube-vdi.svc.cluster.local:9000"
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_BUCKET
+        value: "recordings"
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_REGION
+        value: "us-east-1"
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_PATH_STYLE
+        value: "true"
   # Keycloak tourne in-cluster (namespace keycloak, port 8080) : la règle
   # toFQDNs de production visait un IdP externe joignable en HTTPS. On la
   # remplace par une règle toEndpoints ciblant directement le pod Keycloak.

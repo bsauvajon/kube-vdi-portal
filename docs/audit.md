@@ -67,6 +67,32 @@ internes (`/internal/*`). Les routes non trouvées (`FullPath() == ""`) et les
 > périmètre doit modifier cette table et ce document conjointement, puis
 > être validée RSSI/DPO via l'AARR.
 
+### Enregistrements de session (chantier 3) — événements dédiés
+
+Les opérations sur les enregistrements de session émettent des événements
+`type: "audit"` hors table de routes (le handler porte l'identité et la clé
+d'objet, jamais de contenu vidéo) :
+
+| Action | Cat. | Émis par | `userId` | `resource` | `detail` |
+|--------|------|----------|----------|------------|----------|
+| `recording.upload` | A | `POST /api/v1/internal/agent/recordings` (succès 201, ou 200 sur ré-upload idempotent) | `userId` résolu serveur depuis la session | `recordings/<ns>/<session>/<fichier>.mp4` | `filename=… size=… sha256=… [durationSeconds=…]` |
+| `recording.view` | A | `GET /api/v1/operator/recordings/*id/url?action=view` (émission d'URL signée 300 s) | identité opérateur (`sub`) | clé d'objet | — |
+| `recording.download` | A | `GET /api/v1/operator/recordings/*id/url?action=download` (émission d'URL) | identité opérateur (`sub`) | clé d'objet | — |
+| `recording.purge` | D | purge de rétention backend (toutes les 24 h + démarrage) | `system` | clé d'objet supprimée | `ageDays=<n>` |
+
+- Aucun événement `recording.*` ne contient de contenu vidéo, de jeton
+  (`token=` de l'URL signée) ni de header d'autorisation : uniquement des
+  métadonnées (`filename`, `size`, `sha256`, `durationSeconds`, `ageDays`).
+- Le flux de contenu `GET /api/v1/operator-recordings/content?token=…` n'émet
+  pas d'événement supplémentaire : l'autorisation est le jeton HMAC émis (et
+  audité) par `recording.view`/`recording.download`, valable 300 s.
+- Le listing `GET /api/v1/operator/recordings` est une lecture de métadonnées
+  hors périmètre (même traitement que les autres listes opérateur). En cas de
+  succès il n'émet pas d'événement de route, mais ses **échecs
+  d'autorisation** (401/403) sont audités via `auditAuthorizationFailureRoutes`
+  (`internal/api/audit_middleware.go`), conformément à la spec §7 — de même
+  que ceux de `GET /api/v1/operator/recordings/*id/url`.
+
 ## Schéma d'événement
 
 Chaque ligne du journal est un objet JSON (JSON Lines, une ligne = un événement)
@@ -100,7 +126,10 @@ Chaque ligne du journal est un objet JSON (JSON Lines, une ligne = un événemen
 
 **Garanties** : aucun header `Authorization` / `Cookie`, aucun query `?token=`,
 aucun body (secrets, contenu de fichiers) n'est journalisé. Le flux contient
-uniquement des métadonnées d'accès.
+uniquement des métadonnées d'accès. Le jeton HMAC des URL d'enregistrement
+(`/api/v1/operator-recordings/content?token=…`) est retiré de la requête par
+un middleware de rédaction monté avant `gin.Logger`, et n'apparaît donc pas
+dans le log d'accès du backend (le handler le lit depuis le contexte).
 
 Exemple route opérateur :
 

@@ -255,6 +255,8 @@ kubectl rollout restart deployment/portal-operator -n kube-vdi
 
 kubectl rollout status deployment/redis -n kube-vdi --timeout=5m
 kubectl rollout status deployment/minio -n kube-vdi --timeout=5m
+# Bucket `recordings` (chantier 3) créé par le Job idempotent de l'overlay.
+kubectl wait --for=condition=complete job/minio-recordings-bucket -n kube-vdi --timeout=2m
 
 echo "  Formatage du volume JuiceFS..."
 kubectl delete job juicefs-format -n kube-vdi 2>/dev/null || true

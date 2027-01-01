@@ -44,6 +44,11 @@ type VdiProfileSpec struct {
 	MicrophoneEnabled *bool `json:"microphoneEnabled,omitempty"`
 	WebcamEnabled     *bool `json:"webcamEnabled,omitempty"`
 	AudioEnabled      *bool `json:"audioEnabled,omitempty"`
+	// RecordingEnabled drives the Selkies session recorder on the guest agent
+	// (chantier 3). Same *bool semantics as above: nil falls through to the
+	// next link in the resolution chain, whose built-in default is true.
+	// KasmVNC has no recorder, so the field is a no-op on that stack.
+	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 }
 
 type VdiProfile struct {

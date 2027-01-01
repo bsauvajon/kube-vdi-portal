@@ -47,6 +47,58 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: allow-backend-egress-recordings-minio
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: portal-backend
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: minio
+      ports:
+        - protocol: TCP
+          port: 9000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-recordings-bucket
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  podSelector:
+    matchLabels:
+      job-name: minio-recordings-bucket
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: minio
+      ports:
+        - protocol: TCP
+          port: 9000
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: allow-egress-juicefs-format
   labels:
     app.kubernetes.io/part-of: kube-vdi
