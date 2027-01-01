@@ -436,8 +436,8 @@ func TestReconcileBatchJob_CommandIsNotShellInterpolated(t *testing.T) {
 func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	_ = unstructured.SetNestedField(batchJob.Object, int64(1500), "spec", "posixUid")
-	_ = unstructured.SetNestedField(batchJob.Object, int64(1600), "spec", "posixGid")
+	_ = unstructured.SetNestedField(batchJob.Object, int64(1001), "spec", "posixUid")
+	_ = unstructured.SetNestedField(batchJob.Object, int64(1001), "spec", "posixGid")
 	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
@@ -448,11 +448,49 @@ func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
 
 	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
 
-	if !strings.Contains(userData, "runuser -u #1500") || !strings.Contains(userData, "ExecStartPost=/bin/systemctl poweroff") {
-		t.Errorf("Expected the job's systemd unit to run via runuser -u #1500 with ExecStartPost poweroff, got:\n%s", userData)
+	// Chantier 1: the account carries the spec's uid, its primary group is
+	// created with the spec's gid in bootcmd (cloud-init's users/groups
+	// modules cannot pin a gid), and the unit runs the entrypoint as the
+	// login name (runuser -u <username>).
+	if !strings.Contains(userData, "uid: 1001") || !strings.Contains(userData, "groupadd --gid 1001 brice") {
+		t.Errorf("Expected the guest account to carry the spec's uid/gid (1001), got:\n%s", userData)
 	}
-	if strings.Contains(userData, "\nUser=1500") || strings.Contains(userData, "\nGroup=1600") {
+	if !strings.Contains(userData, "runuser -u brice") || !strings.Contains(userData, "ExecStartPost=/bin/systemctl poweroff") {
+		t.Errorf("Expected the job's systemd unit to run via runuser -u brice with ExecStartPost poweroff, got:\n%s", userData)
+	}
+	if strings.Contains(userData, "\nUser=1001") || strings.Contains(userData, "\nGroup=1001") {
 		t.Errorf("Did not expect User=/Group= at service level (should be via runuser), got:\n%s", userData)
+	}
+}
+
+func TestReconcileBatchJob_ReservedIdentityRejected(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "vdi-selkies", "spec", "username")
+	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	// The VMI must never be created; the job moves to Failed with an explicit summary.
+	_, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("Expected no VMI for a reserved username, got err=%v", err)
+	}
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+	status, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if status != "Failed" {
+		t.Errorf("Expected status 'Failed' for reserved username, got %q", status)
+	}
+	logSummary, _, _ := unstructured.NestedString(updated.Object, "status", "logSummary")
+	if !strings.Contains(logSummary, "Identité invalide") {
+		t.Errorf("Expected an explicit identity logSummary, got %q", logSummary)
 	}
 }
 

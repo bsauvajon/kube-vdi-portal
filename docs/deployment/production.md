@@ -131,6 +131,28 @@ Résultat attendu : tous les pods `Running`/`Ready`, les deux Services avec des
 endpoints non vides, le health check renvoie `200`, et la racine du frontend
 renvoie `200`.
 
+### Compte invité nommé (chantier 1) — dépannage
+
+En pile Selkies (défaut), le compte invité `<username>` est créé par le
+cloud-init de la VM, pas par l'image : `bootcmd` crée le groupe primaire
+`<username>` avec son gid IdP explicite, puis le module `users_groups` crée le
+compte. L'identité est **immuable** pour la durée de vie de la VM : changer
+d'uid/gid ou de nom impose de recréer la session, jamais un `usermod` à chaud.
+
+Symptômes côté VM et cause probable :
+
+| Symptôme | Cause | Correction |
+|---|---|---|
+| `cloud-init status` en `error`, log `kube-vdi: group <username> already exists with gid <n>, expected <m>` | le groupe existe déjà avec un autre gid (dérive hors bande) | recréer la session ; ne pas « réparer » le gid à la main |
+| `selkiesconfig: identity mismatch: account "<username>" does not exist` | le `groupadd`/`useradd` du boot n'a pas abouti (bootcmd en échec) | lire `/var/log/cloud-init-output.log`, corriger, recréer la session |
+| secrets `secret-key-type: env` invisibles dans un shell | le shell n'est pas un shell de **login** ni un bash interactif | `/etc/profile.d/vdi-env.sh` (sourcé par `/etc/profile` et par le hook `/etc/bash.bashrc`) ne charge `/etc/vdi-env` que pour le compte **propriétaire** du fichier — `sudo -i` / `su -` en root ne chargent rien |
+| `echo $API_TOKEN` vide alors que le shell est bien celui de `<username>` | le snippet exige `id -u` = `stat -c %u /etc/vdi-env` ; un `/etc/vdi-env` chowné ailleurs (dérive) n'est plus chargé | recréer la session (l'identité invitée est immuable) |
+
+En rollback KasmVNC (`VDI_DESKTOP_STACK=kasmvnc`), le cloud-init ne crée
+**aucun** compte : c'est l'agent (`kasmconfig`, ensure-account) qui crée puis
+remappe `kasm-user`. Un `groupadd -g 1000 kasm-user` en échec signale une
+image hors contrat (un autre groupe occupe déjà gid 1000).
+
 ## DNS et TLS wildcard (CAP-14)
 
 Le proxy de port applicatif expose les applications des VM sous

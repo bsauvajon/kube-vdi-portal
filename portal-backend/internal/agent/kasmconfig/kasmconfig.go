@@ -49,6 +49,10 @@ var (
 	unitPath          = "/etc/systemd/system/kasmvnc.service"
 	appliedHashPath   = "/etc/kasmvnc/applied-config.hash"
 	systemKasmVncYAML = "/etc/kasmvnc/kasmvnc.yaml"
+	// userEnvPath / secretsDir are the user-facing secret files cloud-init
+	// writes. Overridable so tests never touch the real /etc or /run.
+	userEnvPath = "/etc/vdi-env"
+	secretsDir  = "/run/secrets"
 )
 
 // chown is os.Chown behind a package var so tests (running unprivileged) can
@@ -60,6 +64,15 @@ var chown = posixuser.Chown
 // real systemd/usermod/kasmvncpasswd is available in CI. Defaults to the
 // shared posixuser runner.
 var runCmd = posixuser.RunCmd
+
+// kasmUserExists/kasmGroupExists are package vars (test seams): the base image
+// no longer ships kasm-user (chantier 1 removed provision.sh's useradd), so the
+// KasmVNC rollback path creates the account on the fly before remapping it.
+// Overridable so tests never shell out to the real getent.
+var (
+	kasmUserExists  = func() bool { return exec.Command("getent", "passwd", "kasm-user").Run() == nil }
+	kasmGroupExists = func() bool { return exec.Command("getent", "group", "kasm-user").Run() == nil }
+)
 
 // Apply reconciles the guest's KasmVNC config to cfg (AC4), only writing
 // anything or restarting the service when cfg differs (by hash) from what
@@ -84,6 +97,28 @@ func Apply(cfg Config) error {
 		return nil
 	}
 
+	// Chantier 1: provision.sh no longer creates kasm-user, so the KasmVNC
+	// rollback path recreates the account idempotently before remapping it.
+	//
+	// Ordering (chantier 1 review M4, arbitrated): ensureAccount stays AFTER
+	// the hash short-circuit on purpose. An already-applied config must stay a
+	// true no-op - no account probing, no groupadd/useradd, no service
+	// restart - otherwise every heartbeat would risk interrupting a live VNC
+	// session. The accepted trade-off is that an account deleted out-of-band
+	// after a successful apply is NOT recreated until the config drifts again;
+	// in that case remapUser fails loudly on the next drift rather than
+	// silently re-adding an account.
+	//
+	// Chantier 1 re-review (C7): this leg is the ONLY creator of an account
+	// on the KasmVNC stack. buildCloudInitUserData now gates the named guest
+	// account on the Selkies stack, so nothing here can collide with a
+	// cloud-init-created group at gid 1000 (local fallback) or at the IdP
+	// gid (which used to break both `groupadd -g 1000 kasm-user` and
+	// `groupmod -g <gid> kasm-user`).
+	if err := ensureAccount(); err != nil {
+		return fmt.Errorf("kasmconfig: ensure account: %w", err)
+	}
+
 	if err := remapUser(cfg.PosixUID, cfg.PosixGID, cfg.HomeDir); err != nil {
 		return fmt.Errorf("kasmconfig: remap: %w", err)
 	}
@@ -94,6 +129,16 @@ func Apply(cfg Config) error {
 	// root, and the export has no_root_squash, so it can chown across NFS.
 	if err := chown(cfg.HomeDir, int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
 		return fmt.Errorf("kasmconfig: home dir ownership: %w", err)
+	}
+	// Chantier 1 re-review (I5): on the KasmVNC rollback stack cloud-init
+	// creates no <username> account (C7), so its write_files entries for
+	// /etc/vdi-env and /run/secrets/* fall back to root:root - unreadable by
+	// the KasmVNC desktop, which runs as kasm-user now remapped to
+	// PosixUID:PosixGID above. Hand them back to that identity so the
+	// rollback keeps the user's env vars and file secrets (pre-chantier
+	// cloud-init chowned them to kasm-user via runcmd).
+	if err := chownUserSecrets(int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
+		return fmt.Errorf("kasmconfig: user secrets ownership: %w", err)
 	}
 	if err := writeVncDir(cfg); err != nil {
 		return fmt.Errorf("kasmconfig: .vnc setup: %w", err)
@@ -108,6 +153,39 @@ func Apply(cfg Config) error {
 	return writeAtomic(appliedHashPath, []byte(desired), 0o600)
 }
 
+// chownUserSecrets chowns the user-facing secret files (/etc/vdi-env when
+// present, and every entry of /run/secrets) to uid:gid. Best-effort on
+// absence: a session with no env/file secrets has neither path, and that is
+// not an error. Modes stay whatever cloud-init wrote (0600 / 0400).
+func chownUserSecrets(uid, gid int) error {
+	if err := chownIfExists(userEnvPath, uid, gid); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(secretsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := chownIfExists(filepath.Join(secretsDir, entry.Name()), uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func chownIfExists(path string, uid, gid int) error {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return chown(path, uid, gid)
+}
+
 func desiredHash(cfg Config) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s:%s:%s", cfg.PosixUID, cfg.PosixGID, cfg.VncPassword, cfg.Resolution, cfg.HomeDir)))
 	return hex.EncodeToString(sum[:])
@@ -120,6 +198,36 @@ func desiredHash(cfg Config) string {
 // home, not the local default).
 func remapUser(uid, gid int64, home string) error {
 	return posixuser.RemapUser(runCmd, uid, gid, home)
+}
+
+// ensureAccount creates the kasm-user group + account when the base image no
+// longer ships it (chantier 1 removed provision.sh's useradd -m kasm-user).
+// Idempotent: a present account is a no-op. Only the KasmVNC stack reaches
+// this path; the Selkies stack creates its <username> account via cloud-init's
+// users module instead.
+//
+// uid/gid 1000 are pinned because the KasmVNC units and the remap that
+// follows assume them. A gid-1000 collision (another group already holding
+// it) is not expected on an image built by provision.sh, so groupadd's raw
+// exit status is contextualized rather than handled: the operator needs to
+// know the image is off-contract, not just that a command failed.
+func ensureAccount() error {
+	if kasmUserExists() {
+		return nil
+	}
+	if !kasmGroupExists() {
+		if err := runCmd("groupadd", "-g", "1000", "kasm-user"); err != nil {
+			return fmt.Errorf("groupadd -g 1000 kasm-user: %w (gid 1000 is probably already taken by another group - the base image must not ship any account or group at uid/gid 1000)", err)
+		}
+	}
+	if err := runCmd("useradd", "-m", "-s", "/bin/bash", "-u", "1000", "-g", "1000", "-d", "/home/kasm-user", "kasm-user"); err != nil {
+		return fmt.Errorf("useradd -u 1000 -g 1000 kasm-user: %w (uid 1000 is probably already taken - the base image must not ship any account at uid/gid 1000)", err)
+	}
+	// ssl-cert membership mirrors provision.sh's removed usermod -aG.
+	if err := runCmd("usermod", "-aG", "ssl-cert", "kasm-user"); err != nil {
+		return fmt.Errorf("usermod -aG ssl-cert kasm-user: %w (the base image must ship the ssl-cert group)", err)
+	}
+	return nil
 }
 
 // writeVncDir ports configure-kasmvnc.sh's file setup into Go. kasmvncserver

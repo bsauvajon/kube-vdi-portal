@@ -136,6 +136,7 @@ export interface VdiBuildJobList {
 
 export interface VdiSessionSpec {
   user: string;
+  username?: string;
   displayName: string;
   profileName: string;
   customImageName?: string;

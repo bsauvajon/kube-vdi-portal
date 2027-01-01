@@ -148,7 +148,12 @@ type VdiBuildJobList struct {
 // ==========================================
 
 type VdiSessionSpec struct {
-	User                     string             `json:"user"`
+	User string `json:"user"`
+	// Username is the sanitized, filesystem-safe login name (Claims.Username())
+	// the guest account is created under. spec.user is the opaque OIDC sub
+	// claim and is never usable as a POSIX login/path segment - same split as
+	// VdiBatchJobSpec.
+	Username                 string             `json:"username,omitempty"`
 	DisplayName              string             `json:"displayName"`
 	ProfileName              string             `json:"profileName"`
 	CustomImageName          string             `json:"customImageName,omitempty"`

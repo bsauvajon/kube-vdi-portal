@@ -66,6 +66,20 @@ type Config struct {
 	APIBase string
 	UserID  string
 	Name    string
+	// Username is the guest login the desktop/terminal legs run under
+	// (chantier 1). Empty falls back to "kasm-user" (KasmVNC stack / legacy
+	// sessions whose cloud-init predates VDI_USERNAME). It also drives the
+	// default XAUTHORITY (/home/<Username>/.Xauthority).
+	Username string
+
+	// SudoAccount is the account the terminal detectors must `sudo -u` to
+	// list tmux/screen panes - i.e. the account the desktop session actually
+	// runs as. Empty means "same as Username". It differs from Username on
+	// the KasmVNC rollback stack, where no <username> account exists on the
+	// guest (chantier 1 re-review C7): the desktop runs as kasm-user while
+	// the home is /home/<username>, so probing Username there would silently
+	// disable the terminal signal.
+	SudoAccount string
 
 	// VisualIdle reports X11 idle time; below visualIdleThreshold == active.
 	VisualIdle func(context.Context) (time.Duration, error)
@@ -94,9 +108,19 @@ func Run(ctx context.Context, cfg Config) {
 	if interval == 0 {
 		interval = Interval
 	}
+	username := cfg.Username
+	if username == "" {
+		username = "kasm-user"
+	}
+	sudoAccount := cfg.SudoAccount
+	if sudoAccount == "" {
+		sudoAccount = username
+	}
 	visualIdle := cfg.VisualIdle
 	if visualIdle == nil {
-		visualIdle = detectVisualIdle
+		visualIdle = func(ctx context.Context) (time.Duration, error) {
+			return detectVisualIdle(ctx, username)
+		}
 	}
 	compute := cfg.Compute
 	if compute == nil {
@@ -104,7 +128,9 @@ func Run(ctx context.Context, cfg Config) {
 	}
 	terminalActive := cfg.TerminalActive
 	if terminalActive == nil {
-		terminalActive = detectTerminalActive
+		terminalActive = func(ctx context.Context) (bool, error) {
+			return detectTerminalActive(ctx, sudoAccount)
+		}
 	}
 
 	backoff := minBackoff

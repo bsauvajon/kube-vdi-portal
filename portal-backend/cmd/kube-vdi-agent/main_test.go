@@ -59,6 +59,7 @@ func TestLoadConfig_CustomAPIBase(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "https://portal.internal")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -78,6 +79,7 @@ func TestLoadConfig_DesktopPopulatesActivity(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "https://portal.internal")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -190,6 +192,7 @@ func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 
 	cfg, err := loadConfig()
@@ -209,6 +212,7 @@ func TestLoadConfig_SelkiesStackWiresSelkiesConfig(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
@@ -266,6 +270,7 @@ func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "selkies")
 
@@ -301,6 +306,7 @@ func TestLoadConfig_DefaultStackIsSelkies(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 	t.Setenv("VDI_DESKTOP_STACK", "")
 
@@ -419,5 +425,146 @@ func TestMain_GitCredentialDispatch_RoutingPredicate(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("args=%v: routes to git-credential helper = %v, want %v", tc.args, got, tc.want)
 		}
+	}
+}
+
+// Chantier 1: on the Selkies stack VDI_USERNAME is mandatory - the guest
+// account is named after it and there is no kasm-user fallback.
+func TestLoadConfig_SelkiesRequiresUsername(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error when VDI_USERNAME is missing on the Selkies stack")
+	}
+}
+
+// Chantier 1: on the KasmVNC rollback stack (or legacy sessions) VDI_USERNAME
+// is not mandatory and falls back to kasm-user. Chantier 4A made Selkies the
+// default stack, so the rollback stack must be selected explicitly.
+func TestLoadConfig_KasmVNCUsernameFallsBackToKasmUser(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "kasm-user" {
+		t.Errorf("Activity.Username = %q, want kasm-user fallback", cfg.Activity.Username)
+	}
+}
+
+// Chantier 1 re-review (C7): on the KasmVNC stack the backend creates NO
+// named account (buildCloudInitUserData gates it on the Selkies stack), but
+// VDI_USERNAME is still projected. It must therefore stay the HOME identity
+// (kasm-user is remapped to /home/<username>) while the detectors keep
+// probing kasm-user - the account kasmvnc.service actually runs as. Probing
+// <username> there would silently disable the terminal signal.
+func TestLoadConfig_KasmVNCSudoAccountIsKasmUser(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "kasmvnc")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "thomas" {
+		t.Errorf("Activity.Username = %q, want thomas (the home identity)", cfg.Activity.Username)
+	}
+	if cfg.Activity.SudoAccount != "kasm-user" {
+		t.Errorf("Activity.SudoAccount = %q, want kasm-user (the account kasmvnc.service runs as)", cfg.Activity.SudoAccount)
+	}
+}
+
+// Chantier 1: the agent propagates VDI_USERNAME to the activity leg.
+func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "thomas" {
+		t.Errorf("Activity.Username = %q, want thomas", cfg.Activity.Username)
+	}
+	// Selkies: vdi-desktop.service is User=<username>, so the detectors sudo
+	// as the same account they read the X cookie of.
+	if cfg.Activity.SudoAccount != "thomas" {
+		t.Errorf("Activity.SudoAccount = %q, want thomas", cfg.Activity.SudoAccount)
+	}
+}
+
+// Chantier 1 review M2: the binary must hand the guest login to
+// selkiesconfig.Apply. Without this the Selkies leg would verify (and run the
+// desktop as) the wrong account. The apply seam is stubbed so nothing touches
+// /etc or a real getent; the heartbeat payload carries a master token because
+// ApplyKasmConfig short-circuits without one.
+func TestLoadConfig_PropagatesUsernameToSelkiesConfig(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+	t.Setenv("VDI_DESKTOP_STACK", "selkies")
+
+	orig := applySelkiesConfig
+	t.Cleanup(func() { applySelkiesConfig = orig })
+
+	var got selkiesconfig.Config
+	var calls int
+	applySelkiesConfig = func(c selkiesconfig.Config) error {
+		calls++
+		got = c
+		return nil
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Heartbeat.ApplyKasmConfig == nil {
+		t.Fatal("expected ApplyKasmConfig to be wired on the selkies stack")
+	}
+	if err := cfg.Heartbeat.ApplyKasmConfig(heartbeat.KasmConfig{
+		PosixUID: 1001, PosixGID: 1001, Resolution: "1920x1080",
+		SelkiesMasterToken: "master-token",
+	}); err != nil {
+		t.Fatalf("ApplyKasmConfig: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("expected exactly one selkiesconfig.Apply call, got %d", calls)
+	}
+	if got.Username != "thomas" {
+		t.Errorf("selkiesconfig.Config.Username = %q, want thomas", got.Username)
+	}
+	if got.HomeDir != "/home/thomas" {
+		t.Errorf("selkiesconfig.Config.HomeDir = %q, want /home/thomas", got.HomeDir)
+	}
+	if got.PosixUID != 1001 || got.PosixGID != 1001 {
+		t.Errorf("selkiesconfig.Config uid/gid = %d/%d, want 1001/1001", got.PosixUID, got.PosixGID)
 	}
 }

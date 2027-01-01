@@ -1,6 +1,12 @@
 package activity
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"os/exec"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -155,6 +161,120 @@ func TestParseScreenList(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := parseScreenList(tc.out); got != tc.want {
 				t.Errorf("parseScreenList(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+// Chantier 1: the visual-idle detector's default XAUTHORITY points at the
+// guest login's own home, not the retired kasm-user.
+func TestXauthPath(t *testing.T) {
+	if got := xauthPath("alice"); got != "/home/alice/.Xauthority" {
+		t.Errorf("xauthPath(alice) = %q, want /home/alice/.Xauthority", got)
+	}
+}
+
+// Chantier 1 re-review (C7): the terminal detectors take the account to sudo
+// as, so on the KasmVNC rollback stack they can keep probing kasm-user (the
+// account kasmvnc.service runs as) even though Username names a login that
+// does not exist on the guest. The exec seam records the argv and returns
+// canned output so no sudo/tmux/screen is spawned.
+func TestDetectTerminalActive_RunsAsGivenAccount(t *testing.T) {
+	orig := execCommandContext
+	t.Cleanup(func() { execCommandContext = orig })
+
+	var argvs [][]string
+	execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		argvs = append(argvs, append([]string{name}, args...))
+		// `true` stands in for sudo/tmux/screen: exit 0, empty stdout, so
+		// both detectors report "no activity" and both argv are recorded.
+		return exec.CommandContext(ctx, "true")
+	}
+
+	if _, err := detectTerminalActive(context.Background(), "alice"); err != nil {
+		t.Fatalf("detectTerminalActive: %v", err)
+	}
+
+	if len(argvs) != 2 {
+		t.Fatalf("expected one tmux and one screen invocation, got %v", argvs)
+	}
+	wantTmux := []string{"sudo", "-u", "alice", "tmux", "list-panes", "-a", "-F", "#{pane_current_command}"}
+	if !reflect.DeepEqual(argvs[0], wantTmux) {
+		t.Errorf("tmux argv = %v, want %v", argvs[0], wantTmux)
+	}
+	wantScreen := []string{"sudo", "-u", "alice", "screen", "-ls"}
+	if !reflect.DeepEqual(argvs[1], wantScreen) {
+		t.Errorf("screen argv = %v, want %v", argvs[1], wantScreen)
+	}
+
+	// Same call, KasmVNC-style: the home identity and the account the
+	// desktop runs as differ.
+	argvs = nil
+	if _, err := detectTerminalActive(context.Background(), "kasm-user"); err != nil {
+		t.Fatalf("detectTerminalActive: %v", err)
+	}
+	if len(argvs) != 2 || !reflect.DeepEqual(argvs[0], []string{"sudo", "-u", "kasm-user", "tmux", "list-panes", "-a", "-F", "#{pane_current_command}"}) {
+		t.Errorf("tmux argv = %v, want sudo -u kasm-user tmux list-panes -a -F #{pane_current_command}", argvs)
+	}
+}
+
+// Chantier 1 re-review (C7): Run() must wire SudoAccount - not Username -
+// into the default terminal detector, falling back to Username and then to
+// kasm-user. The exec seam records the argv so nothing real is spawned, and
+// the compute leg cancels the context after one iteration so Run returns.
+func TestRun_DefaultTerminalDetectorUsesSudoAccount(t *testing.T) {
+	cases := map[string]struct {
+		username    string
+		sudoAccount string
+		want        string
+	}{
+		"selkies: both the same":                   {username: "thomas", sudoAccount: "thomas", want: "thomas"},
+		"kasmvnc: split identities":                {username: "thomas", sudoAccount: "kasm-user", want: "kasm-user"},
+		"empty sudoAccount falls back to username": {username: "thomas", want: "thomas"},
+		"both empty fall back to kasm-user":        {want: "kasm-user"},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			orig := execCommandContext
+			t.Cleanup(func() { execCommandContext = orig })
+
+			var argvs [][]string
+			execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				argvs = append(argvs, append([]string{name}, args...))
+				return exec.CommandContext(ctx, "true")
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			Run(ctx, Config{
+				APIBase:     "http://127.0.0.1:1",
+				UserID:      "brice",
+				Name:        "session-test",
+				Username:    tc.username,
+				SudoAccount: tc.sudoAccount,
+				// TerminalActive left nil: the default must be built from
+				// SudoAccount. The visual leg is unavailable and the compute
+				// leg cancels the loop after the first pass, so only the
+				// terminal detector's argv is observed and no heartbeat is
+				// ever posted.
+				VisualIdle: func(context.Context) (time.Duration, error) {
+					return 0, errors.New("no X server")
+				},
+				Compute: func(context.Context) (bool, bool, error) {
+					cancel()
+					return false, false, nil
+				},
+				Client:   &http.Client{Timeout: time.Millisecond},
+				interval: time.Millisecond,
+			})
+
+			if len(argvs) == 0 {
+				t.Fatalf("the default terminal detector never ran")
+			}
+			want := "sudo -u " + tc.want + " tmux"
+			if got := strings.Join(argvs[0], " "); !strings.HasPrefix(got, want) {
+				t.Errorf("first detector argv = %q, want it to start with %q", got, want)
 			}
 		})
 	}

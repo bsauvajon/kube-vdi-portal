@@ -49,12 +49,26 @@ type CreateBatchJobRequest struct {
 // CreateVdiBatchJob handles POST /api/v1/batch-jobs
 func CreateVdiBatchJob(c *gin.Context) {
 	userId := ResolveUserID(c)
+	username := ResolveUsername(c)
 	namespace := HashUserNamespace(userId)
 
 	if !isValidUserID(userId) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
 			"code":    "INVALID_USER_ID",
 			"message": "L'identifiant utilisateur fourni est invalide.",
+		}})
+		return
+	}
+
+	// Chantier 1: fail-closed guest identity validation (same rule as session
+	// creation). The headless batch VMI creates the same <username> account
+	// with the same uid/gid, so a reserved name or out-of-range uid/gid is
+	// refused before the job is created.
+	uid, gid := security.UserPosixIDs(c)
+	if err := security.ValidateGuestIdentity(username, uid, gid); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+			"code":    "INVALID_IDENTITY",
+			"message": err.Error(),
 		}})
 		return
 	}
@@ -232,7 +246,7 @@ func CreateVdiBatchJob(c *gin.Context) {
 					uid, gid := security.UserPosixIDs(c)
 					m := map[string]interface{}{
 						"user":            userId,
-						"username":        ResolveUsername(c),
+						"username":        username,
 						"displayName":     displayName,
 						"customImageName": req.CustomImageName,
 						"profileName":     req.ProfileName,
@@ -326,7 +340,7 @@ func CreateVdiBatchJob(c *gin.Context) {
 		job := map[string]interface{}{
 			"id":              req.Name,
 			"user":            userId,
-			"username":        ResolveUsername(c),
+			"username":        username,
 			"displayName":     displayName,
 			"customImageName": req.CustomImageName,
 			"profileName":     req.ProfileName,

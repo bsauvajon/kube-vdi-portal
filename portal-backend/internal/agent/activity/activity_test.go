@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,6 +250,99 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after context cancel")
+	}
+}
+
+// Chantier 1 review M3: Run must fall back to kasm-user when Config.Username
+// is empty (KasmVNC stack / legacy sessions whose cloud-init predates
+// VDI_USERNAME). VisualIdle and TerminalActive are left nil so Run wires the
+// real detectors, which are observed through the exec seam.
+func TestRun_EmptyUsernameFallsBackToKasmUser(t *testing.T) {
+	orig := execCommandContext
+	t.Cleanup(func() { execCommandContext = orig })
+
+	var sudoArgvs [][]string
+	execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name == "sudo" {
+			sudoArgvs = append(sudoArgvs, append([]string{name}, args...))
+		}
+		// `true` exits 0 with empty stdout: xprintidle then fails to parse
+		// (visual signal inactive) and tmux/screen report no activity, so no
+		// heartbeat is posted - but every argv is still recorded.
+		return exec.CommandContext(ctx, "true")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, Config{
+			APIBase:  "http://127.0.0.1:1",
+			UserID:   "brice",
+			Name:     "session-test",
+			Username: "", // no VDI_USERNAME -> kasm-user fallback
+			Client:   &http.Client{Timeout: 50 * time.Millisecond},
+			interval: 5 * time.Millisecond,
+		})
+		close(done)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	<-done
+
+	if len(sudoArgvs) == 0 {
+		t.Fatal("expected the terminal detectors to run at least once")
+	}
+	for _, argv := range sudoArgvs {
+		if len(argv) < 3 || argv[1] != "-u" || argv[2] != "kasm-user" {
+			t.Errorf("expected sudo -u kasm-user fallback, got %v", argv)
+		}
+	}
+}
+
+// Chantier 1 review M3: with a guest login set, the detectors must target it
+// instead of kasm-user.
+func TestRun_UsesConfiguredUsername(t *testing.T) {
+	orig := execCommandContext
+	t.Cleanup(func() { execCommandContext = orig })
+
+	var sudoArgvs [][]string
+	execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name == "sudo" {
+			sudoArgvs = append(sudoArgvs, append([]string{name}, args...))
+		}
+		return exec.CommandContext(ctx, "true")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, Config{
+			APIBase:  "http://127.0.0.1:1",
+			UserID:   "brice",
+			Name:     "session-test",
+			Username: "alice",
+			Client:   &http.Client{Timeout: 50 * time.Millisecond},
+			interval: 5 * time.Millisecond,
+		})
+		close(done)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	<-done
+
+	if len(sudoArgvs) == 0 {
+		t.Fatal("expected the terminal detectors to run at least once")
+	}
+	for _, argv := range sudoArgvs {
+		if len(argv) < 3 || argv[1] != "-u" || argv[2] != "alice" {
+			t.Errorf("expected sudo -u alice, got %v", argv)
+		}
 	}
 }
 

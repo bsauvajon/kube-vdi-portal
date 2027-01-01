@@ -270,6 +270,21 @@ func CreateVdiSession(c *gin.Context) {
 		return
 	}
 
+	// Chantier 1: fail-closed guest identity validation. The VM account is
+	// named after the real login (username) with the IdP's uid/gid; a
+	// reserved name or an out-of-range uid/gid is refused before any CRD is
+	// created.
+	uid, gid := security.UserPosixIDs(c)
+	if err := security.ValidateGuestIdentity(username, uid, gid); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"code":    "INVALID_IDENTITY",
+				"message": err.Error(),
+			},
+		})
+		return
+	}
+
 	// Validate name structure
 	if !isValidK8sName(req.Name) {
 		c.JSON(http.StatusBadRequest, gin.H{

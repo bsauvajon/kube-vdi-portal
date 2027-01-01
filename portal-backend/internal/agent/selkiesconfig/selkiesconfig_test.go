@@ -8,19 +8,26 @@ import (
 )
 
 // stubPaths redirects every package-level path/exec seam under dir so tests
-// never touch the real /etc or invoke real systemd/usermod.
+// never touch the real /etc or invoke real systemd/usermod/getent.
 func stubPaths(t *testing.T, dir string) *[]string {
 	t.Helper()
 
 	origEnv, origHash := envPath, hashPath
 	origXserver, origDesktop, origUnit := xserverUnitPath, desktopUnitPath, unitPath
 	origRunCmd, origChown := runCmd, chown
+	origIdentity := identityInfo
 
 	envPath = filepath.Join(dir, "selkies.env")
 	hashPath = filepath.Join(dir, "selkies.applied.hash")
 	xserverUnitPath = filepath.Join(dir, "vdi-xserver.service")
 	desktopUnitPath = filepath.Join(dir, "vdi-desktop.service")
 	unitPath = filepath.Join(dir, "selkies.service")
+
+	// Default identity stub matches the Config fixtures below (uid/gid 1000,
+	// home = dir/home), so the nominal Apply path passes verifyIdentity.
+	identityInfo = func(username string) (int64, int64, string, bool) {
+		return 1000, 1000, filepath.Join(dir, "home"), true
+	}
 
 	var recorded []string
 	runCmd = func(name string, args ...string) error {
@@ -33,6 +40,7 @@ func stubPaths(t *testing.T, dir string) *[]string {
 		envPath, hashPath = origEnv, origHash
 		xserverUnitPath, desktopUnitPath, unitPath = origXserver, origDesktop, origUnit
 		runCmd, chown = origRunCmd, origChown
+		identityInfo = origIdentity
 	})
 	return &recorded
 }
@@ -50,7 +58,7 @@ func TestApply_WritesEnvAndUnits_NoMasterInArgv(t *testing.T) {
 	dir := t.TempDir()
 	stubPaths(t, dir)
 	err := Apply(Config{
-		PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080",
+		PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080",
 		MasterToken: "master-secret-123", ClipboardEnabled: true,
 		Subfolder: "/api/v1/vdi-sessions/s1/vnc", HomeDir: filepath.Join(dir, "home"),
 		SessionName: "s1",
@@ -103,17 +111,23 @@ func TestApply_WritesEnvAndUnits_NoMasterInArgv(t *testing.T) {
 	if !strings.Contains(xunit, "User=vdi-selkies") {
 		t.Error("xserver unit must run as vdi-selkies")
 	}
-	// desktop unit runs the interactive desktop as kasm-user.
+	// desktop unit runs the interactive desktop as the guest login (chantier 1).
 	dunit := string(mustRead(t, desktopUnitPath))
-	if !strings.Contains(dunit, "User=kasm-user") || !strings.Contains(dunit, "ExecStart=/usr/bin/startxfce4") {
+	if !strings.Contains(dunit, "User=dev") || !strings.Contains(dunit, "ExecStart=/usr/bin/startxfce4") {
 		t.Errorf("desktop unit unexpected: %s", dunit)
+	}
+	if !strings.Contains(dunit, "Description=VDI Xfce desktop (dev)") {
+		t.Errorf("desktop unit description should name the login: %s", dunit)
+	}
+	if !strings.Contains(dunit, "XDG_RUNTIME_DIR=/run/vdi-desktop") || !strings.Contains(dunit, "RuntimeDirectory=vdi-desktop") {
+		t.Errorf("desktop unit should use /run/vdi-desktop runtime dir: %s", dunit)
 	}
 }
 
 func TestApply_ClipboardToggleChangesHashAndFlag(t *testing.T) {
 	dir := t.TempDir()
 	calls := stubPaths(t, dir)
-	base := Config{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080", MasterToken: "m", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
+	base := Config{PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080", MasterToken: "m", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
 	if err := Apply(base); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +160,7 @@ func TestAuditToken_Deterministic(t *testing.T) {
 func TestApply_UpdatesCurrentMasterToken(t *testing.T) {
 	dir := t.TempDir()
 	calls := stubPaths(t, dir)
-	cfg := Config{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080", MasterToken: "master-secret-123", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
+	cfg := Config{PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080", MasterToken: "master-secret-123", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
 	if err := Apply(cfg); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
@@ -187,7 +201,7 @@ func TestApply_RejectsInvalidConfig(t *testing.T) {
 	dir := t.TempDir()
 	calls := stubPaths(t, dir)
 	valid := func() Config {
-		return Config{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080", MasterToken: "m", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
+		return Config{PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080", MasterToken: "m", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
 	}
 	cases := []struct {
 		name string
@@ -201,6 +215,7 @@ func TestApply_RejectsInvalidConfig(t *testing.T) {
 		{"empty resolution", func(c *Config) { c.Resolution = "" }},
 		{"malformed resolution", func(c *Config) { c.Resolution = "1920" }},
 		{"empty home", func(c *Config) { c.HomeDir = "" }},
+		{"empty username", func(c *Config) { c.Username = "" }},
 		{"empty session", func(c *Config) { c.SessionName = "" }},
 		{"bad session", func(c *Config) { c.SessionName = "Bad Name" }},
 	}
@@ -344,7 +359,7 @@ func TestApply_PolicyChangeRestartsSelkiesNotDesktop(t *testing.T) {
 	dir := t.TempDir()
 	calls := stubPaths(t, dir)
 	cfg := Config{
-		PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080",
+		PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080",
 		MasterToken: "m", ClipboardEnabled: true,
 		Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1",
 	}
@@ -374,5 +389,48 @@ func TestApply_PolicyChangeRestartsSelkiesNotDesktop(t *testing.T) {
 	}
 	if env := string(mustRead(t, envPath)); !strings.Contains(env, "SELKIES_PRINTING_ENABLED=true\n") {
 		t.Error("env was not rewritten with the new printing option")
+	}
+}
+
+// Chantier 1: a missing or divergent account must fail Apply without writing
+// selkies.env, the units or the hash marker - the last good config stays
+// applied (no usermod at runtime).
+func TestApply_IdentityMismatchWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	calls := stubPaths(t, dir)
+
+	// Account absent.
+	identityInfo = func(string) (int64, int64, string, bool) { return 0, 0, "", false }
+	cfg := Config{PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080", MasterToken: "m", Subfolder: "/s", HomeDir: filepath.Join(dir, "home"), SessionName: "s1"}
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to fail when the account is missing")
+	}
+	for _, p := range []string{envPath, hashPath, xserverUnitPath, desktopUnitPath, unitPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expected %s to remain unwritten on identity mismatch, stat err=%v", p, err)
+		}
+	}
+
+	// Account exists but with a divergent uid.
+	identityInfo = func(string) (int64, int64, string, bool) { return 999, 1000, filepath.Join(dir, "home"), true }
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to fail when the account uid diverges")
+	}
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands on identity mismatch, got %v", *calls)
+	}
+}
+
+// desiredHash must change when Username changes (chantier 1): a login rename
+// must not be mistaken for the already-applied config.
+func TestDesiredHash_ChangesWithUsername(t *testing.T) {
+	base := Config{PosixUID: 1000, PosixGID: 1000, Username: "dev", Resolution: "1920x1080", MasterToken: "m", Subfolder: "/s", HomeDir: "/home/dev", SessionName: "s1"}
+	a := desiredHash(base)
+	if b := desiredHash(base); a != b {
+		t.Fatalf("desiredHash must be deterministic: %q vs %q", a, b)
+	}
+	base.Username = "alice"
+	if desiredHash(base) == a {
+		t.Fatalf("desiredHash must change when Username changes")
 	}
 }

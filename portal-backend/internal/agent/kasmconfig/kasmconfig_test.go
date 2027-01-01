@@ -2,6 +2,7 @@ package kasmconfig
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,14 +16,23 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 
 	tmp := t.TempDir()
 	origUnitPath, origHashPath, origYAMLPath := unitPath, appliedHashPath, systemKasmVncYAML
+	origUserEnvPath, origSecretsDir := userEnvPath, secretsDir
 	origRunCmd, origPasswd, origChown := runCmd, runKasmvncpasswd, chown
+	origUserExists, origGroupExists := kasmUserExists, kasmGroupExists
 
 	unitPath = filepath.Join(tmp, "kasmvnc.service")
 	appliedHashPath = filepath.Join(tmp, "applied-config.hash")
 	systemKasmVncYAML = filepath.Join(tmp, "system-kasmvnc.yaml") // absent by default
+	userEnvPath = filepath.Join(tmp, "vdi-env")                   // absent by default
+	secretsDir = filepath.Join(tmp, "secrets")                    // absent by default
 	if err := os.WriteFile(systemKasmVncYAML, []byte("desktop:\n  resolution: \"1280x720\"\n"), 0o644); err != nil {
 		t.Fatalf("failed to seed system kasmvnc yaml: %v", err)
 	}
+
+	// Default: kasm-user already exists, so the remap-only tests stay
+	// unchanged by chantier 1's ensure-account step.
+	kasmUserExists = func() bool { return true }
+	kasmGroupExists = func() bool { return true }
 
 	var recorded []string
 	runCmd = func(name string, args ...string) error {
@@ -34,11 +44,18 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 		return os.WriteFile(tmp, []byte("kasm-user:dummy-hash:rw"), 0o600)
 	}
 	// The test process isn't root, so it can't chown to an arbitrary uid/gid.
-	chown = func(string, int, int) error { return nil }
+	// Record the chown calls (path, uid, gid) alongside the exec calls so
+	// tests can assert ownership without touching real files.
+	chown = func(path string, uid, gid int) error {
+		recorded = append(recorded, fmt.Sprintf("chown %s %d %d", path, uid, gid))
+		return nil
+	}
 
 	t.Cleanup(func() {
 		unitPath, appliedHashPath, systemKasmVncYAML = origUnitPath, origHashPath, origYAMLPath
+		userEnvPath, secretsDir = origUserEnvPath, origSecretsDir
 		runCmd, runKasmvncpasswd, chown = origRunCmd, origPasswd, origChown
+		kasmUserExists, kasmGroupExists = origUserExists, origGroupExists
 	})
 
 	home := filepath.Join(t.TempDir(), "home", "brice")
@@ -244,6 +261,85 @@ func TestApply_RejectsMalformedResolution(t *testing.T) {
 	}
 }
 
+// TestApply_ChownsUserSecrets covers re-review I5: on the KasmVNC rollback
+// stack cloud-init writes /etc/vdi-env and /run/secrets/* as root:root
+// (no <username> account), while the desktop runs as kasm-user remapped to
+// PosixUID:PosixGID. Apply must chown those files to that identity so the
+// user's env vars and file secrets stay readable.
+func TestApply_ChownsUserSecrets(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := os.WriteFile(userEnvPath, []byte("API_TOKEN=\"x\"\n"), 0o600); err != nil {
+		t.Fatalf("seed %s: %v", userEnvPath, err)
+	}
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		t.Fatalf("seed secrets dir: %v", err)
+	}
+	secretPath := filepath.Join(secretsDir, "git-ssh-key")
+	if err := os.WriteFile(secretPath, []byte("ssh-rsa data"), 0o400); err != nil {
+		t.Fatalf("seed secret: %v", err)
+	}
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		fmt.Sprintf("chown %s %d %d", userEnvPath, cfg.PosixUID, cfg.PosixGID),
+		fmt.Sprintf("chown %s %d %d", secretPath, cfg.PosixUID, cfg.PosixGID),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected chown %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+// TestApply_MissingUserSecretsIsNotAnError: a session with no env or file
+// secrets has neither /etc/vdi-env nor /run/secrets - that must not fail the
+// apply nor emit a chown for the absent paths.
+func TestApply_MissingUserSecretsIsNotAnError(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply must tolerate absent user secret paths: %v", err)
+	}
+	joined := strings.Join(*calls, "\n")
+	if strings.Contains(joined, "chown "+userEnvPath) || strings.Contains(joined, "chown "+secretsDir) {
+		t.Errorf("expected no chown for absent secret paths, got:\n%s", joined)
+	}
+	if _, err := os.Stat(appliedHashPath); err != nil {
+		t.Errorf("expected the hash marker after a successful apply: %v", err)
+	}
+}
+
+// TestApply_UserSecretsChownFailurePropagates: an unwritable secret path must
+// fail the apply (marker left unwritten) rather than silently leaving the
+// secrets root-owned.
+func TestApply_UserSecretsChownFailurePropagates(t *testing.T) {
+	home, _ := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := os.WriteFile(userEnvPath, []byte("API_TOKEN=\"x\"\n"), 0o600); err != nil {
+		t.Fatalf("seed %s: %v", userEnvPath, err)
+	}
+	chown = func(path string, uid, gid int) error {
+		if path == userEnvPath {
+			return errors.New("chown denied")
+		}
+		return nil
+	}
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to fail when chowning /etc/vdi-env fails")
+	}
+	if _, err := os.Stat(appliedHashPath); !os.IsNotExist(err) {
+		t.Errorf("expected no hash marker after a failed secret chown, stat err=%v", err)
+	}
+}
+
 var errRestartFailed = errors.New("systemctl restart kasmvnc failed")
 
 // --- SNDS §7 phase 2 (#23): DLP logging activation ---
@@ -308,5 +404,150 @@ func TestRenderKasmVncYAML_ContainsDLPLogging(t *testing.T) {
 	}
 	if !strings.Contains(string(out), `level: "info"`) {
 		t.Fatalf("rendered YAML lacks DLP info level:\n%s", out)
+	}
+}
+
+// --- Chantier 1: ensure-account (KasmVNC rollback path) ---
+
+// TestEnsureAccount_CreatesWhenAbsent covers the KasmVNC rollback: with the
+// base image no longer shipping kasm-user, ensureAccount recreates the group
+// and account (uid/gid 1000, /bin/bash, home /home/kasm-user, ssl-cert).
+func TestEnsureAccount_CreatesWhenAbsent(t *testing.T) {
+	_, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+
+	if err := ensureAccount(); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		"groupadd -g 1000 kasm-user",
+		"useradd -m -s /bin/bash -u 1000 -g 1000 -d /home/kasm-user kasm-user",
+		"usermod -aG ssl-cert kasm-user",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+// TestEnsureAccount_NoopWhenPresent: an already-created account is left alone.
+func TestEnsureAccount_NoopWhenPresent(t *testing.T) {
+	_, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return true }
+	kasmGroupExists = func() bool { return false }
+
+	if err := ensureAccount(); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("expected no commands when kasm-user exists, got %v", *calls)
+	}
+}
+
+// TestEnsureAccount_SkipsGroupaddWhenGroupPresent: a pre-existing group is
+// not recreated (only the user + ssl-cert membership are added).
+func TestEnsureAccount_SkipsGroupaddWhenGroupPresent(t *testing.T) {
+	_, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return true }
+
+	if err := ensureAccount(); err != nil {
+		t.Fatalf("ensureAccount: %v", err)
+	}
+	joined := strings.Join(*calls, "\n")
+	if strings.Contains(joined, "groupadd") {
+		t.Errorf("expected no groupadd when the group already exists, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "useradd -m -s /bin/bash -u 1000 -g 1000 -d /home/kasm-user kasm-user") {
+		t.Errorf("expected useradd, got:\n%s", joined)
+	}
+}
+
+// TestEnsureAccount_ContextualizesGidCollision covers review M4: a gid-1000
+// collision (another group already holding 1000) must surface an explicit,
+// actionable message instead of a bare command failure.
+func TestEnsureAccount_ContextualizesGidCollision(t *testing.T) {
+	_, _ = withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+	runCmd = func(name string, args ...string) error {
+		if name == "groupadd" {
+			return errors.New("groupadd: GID '1000' already exists")
+		}
+		return nil
+	}
+
+	err := ensureAccount()
+	if err == nil {
+		t.Fatal("expected ensureAccount to fail on a gid 1000 collision")
+	}
+	if !strings.Contains(err.Error(), "gid 1000") {
+		t.Errorf("error must name the colliding gid, got %q", err)
+	}
+	if !strings.Contains(err.Error(), "groupadd -g 1000 kasm-user") {
+		t.Errorf("error must name the failing command, got %q", err)
+	}
+	// The underlying failure must stay wrapped, not swallowed.
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("error must wrap the underlying groupadd failure, got %q", err)
+	}
+}
+
+// TestApply_CreatesAccountBeforeRemap: on a fresh image the account creation
+// runs before the remap (groupmod/usermod), so the remap always has a
+// kasm-user to operate on.
+func TestApply_CreatesAccountBeforeRemap(t *testing.T) {
+	home, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+	cfg := testConfig(home)
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	createIdx := strings.Index(joined, "groupadd -g 1000 kasm-user")
+	remapIdx := strings.Index(joined, "groupmod -g 2000 kasm-user")
+	if createIdx == -1 || remapIdx == -1 || createIdx > remapIdx {
+		t.Errorf("expected ensure-account to run before the remap, got:\n%s", joined)
+	}
+}
+
+// TestApply_IdpGidRemapIsUncontested pins the chantier-1 re-review C7
+// contract from this leg's side: with the guest account creation gated on the
+// Selkies stack, nothing else can hold the IdP gid, so the whole
+// ensure-account + remap sequence succeeds at the real IdP identity (1001)
+// instead of failing on a gid already taken by a cloud-init-created group.
+//
+// It fails on the pre-fix backend, where buildCloudInitUserData created a
+// `brice` group at gid 1001 in the same VM and made `groupmod -g 1001
+// kasm-user` (and its currentPrimaryGroup fallback) fail.
+func TestApply_IdpGidRemapIsUncontested(t *testing.T) {
+	home, calls := withTestPaths(t)
+	kasmUserExists = func() bool { return false }
+	kasmGroupExists = func() bool { return false }
+	// The IdP publishes uid/gid 1001, which is what the guest account would
+	// have taken on the Selkies stack.
+	cfg := testConfig(home)
+	cfg.PosixUID = 1001
+	cfg.PosixGID = 1001
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply at the IdP identity must succeed (no cloud-init group may hold gid 1001): %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		"groupadd -g 1000 kasm-user",
+		"groupmod -g 1001 kasm-user",
+		"usermod -u 1001 -g 1001 -d " + home + " kasm-user",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected call %q, got:\n%s", want, joined)
+		}
 	}
 }

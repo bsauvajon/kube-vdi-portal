@@ -1,7 +1,8 @@
 // kube-vdi-agent is the per-VM guest daemon specified by Story 2.6 and
 // packaged by Story 9.1. Its first leg is an outbound-only heartbeat/GPO
 // poll against the portal backend, authenticated with the per-VM secret
-// cloud-init projects into /etc/vdi-env. It makes no Kubernetes API calls
+// cloud-init projects into /etc/vdi/agent.env (the unit's EnvironmentFile).
+// It makes no Kubernetes API calls
 // and holds no inbound listener for this leg.
 //
 // Story 9.2 adds a second, independent leg: a passive stdout/stderr log
@@ -48,6 +49,11 @@ const defaultAPIBase = "http://portal-backend.kube-vdi.svc.cluster.local:8080"
 // expected to redirect the batch process's combined stdout/stderr.
 const defaultBatchLogPath = "/var/log/vdi-batch/output.log"
 const defaultKasmResolution = "1920x1080"
+
+// applySelkiesConfig is the seam over selkiesconfig.Apply, so a test can
+// observe the Config the binary actually hands to the Selkies leg (chantier 1
+// review M2) without touching /etc or a real getent.
+var applySelkiesConfig = selkiesconfig.Apply
 
 // Config is the agent's full runtime configuration: the heartbeat leg (always
 // on), the activity-tracking leg (desktop VMIs only, Story 6.1), plus the
@@ -232,9 +238,9 @@ func run(ctx context.Context, cfg Config) {
 }
 
 // loadConfig reads the identity/credential cloud-init projects into
-// /etc/vdi-env (session_controller.go's buildCloudInitUserData) via the
-// systemd unit's EnvironmentFile, plus the backend base URL and, for
-// headless batch VMIs, the log-listener leg's settings.
+// /etc/vdi/agent.env (session_controller.go's buildCloudInitUserData), loaded
+// via the systemd unit's EnvironmentFile=/etc/vdi/agent.env, plus the backend
+// base URL and, for headless batch VMIs, the log-listener leg's settings.
 func loadConfig() (Config, error) {
 	namespace := os.Getenv("VDI_SESSION_NAMESPACE")
 	name := os.Getenv("VDI_SESSION_NAME")
@@ -245,13 +251,31 @@ func loadConfig() (Config, error) {
 	// "kasmvnc" selects the KasmVNC rollback stack.
 	stack := desktop.Current()
 	// VDI_USERNAME is the sanitized, filesystem-safe name (session_controller.
-	// go's Username()-derived value) - VDI_USER_ID/userID is the opaque OIDC
-	// sub claim, which for Dex's local connector is a base64-encoded protobuf
-	// blob, not something usable as a directory name. Falls back to userID
-	// for sessions whose cloud-init predates this field.
+	// go's Username()-derived value) the guest account is created under.
+	// Chantier 1: on the Selkies stack it is mandatory - the account is named
+	// <username> and there is no fallback. The kasm-user fallback is reserved
+	// for the KasmVNC path (the account the kasmconfig leg remaps) and legacy
+	// sessions whose cloud-init predates this field.
+	//
+	// Chantier 1 re-review (C7): on the KasmVNC stack the backend creates NO
+	// named account (buildCloudInitUserData gates it on the Selkies stack so
+	// kasmconfig's ensure-account/remap never collides with it), yet
+	// VDI_USERNAME is still projected. It is therefore the HOME identity
+	// there (kasm-user is remapped to /home/<username>), never the account to
+	// run things as - see detectAccount below.
 	username := os.Getenv("VDI_USERNAME")
-	if username == "" {
-		username = userID
+	if username == "" && stack != desktop.StackSelkies {
+		username = "kasm-user"
+	}
+	// detectAccount is the account the desktop actually runs as, i.e. the one
+	// the activity detectors must `sudo -u` (and whose processes they look
+	// at). Selkies: the named guest account (vdi-desktop.service is
+	// User=<username>). KasmVNC: kasm-user, because kasmvnc.service is
+	// User=kasm-user and no <username> account exists on the guest at all -
+	// probing VDI_USERNAME there would silently disable the terminal signal.
+	detectAccount := username
+	if stack != desktop.StackSelkies {
+		detectAccount = "kasm-user"
 	}
 	// VDI_VNC_TOKEN is status.vncToken (session_controller.go), the value the
 	// backend's VNC reverse-proxy always sends as Basic Auth. Without it, the
@@ -280,6 +304,12 @@ func loadConfig() (Config, error) {
 	// need it.
 	if userID == "" && !batchMode {
 		missing = append(missing, "VDI_USER_ID")
+	}
+	// Chantier 1: the Selkies stack needs VDI_USERNAME to name the guest
+	// account and verify its identity - a legacy session without the account
+	// must fail explicitly rather than fall back to kasm-user.
+	if username == "" && !batchMode && stack == desktop.StackSelkies {
+		missing = append(missing, "VDI_USERNAME")
 	}
 	if len(missing) > 0 {
 		return Config{}, fmt.Errorf("required environment variables are missing: %s", strings.Join(missing, ", "))
@@ -326,10 +356,12 @@ func loadConfig() (Config, error) {
 			Client:    httpClient,
 		},
 		Activity: activity.Config{
-			APIBase: apiBase,
-			UserID:  userID,
-			Name:    name,
-			Client:  httpClient,
+			APIBase:     apiBase,
+			UserID:      userID,
+			Name:        name,
+			Username:    username,
+			SudoAccount: detectAccount,
+			Client:      httpClient,
 		},
 		Stack: stack,
 	}
@@ -374,9 +406,10 @@ func loadConfig() (Config, error) {
 					return fmt.Errorf("selkies: waiting for master token from heartbeat")
 				}
 				appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
-				return selkiesconfig.Apply(selkiesconfig.Config{
+				return applySelkiesConfig(selkiesconfig.Config{
 					PosixUID:          kc.PosixUID,
 					PosixGID:          kc.PosixGID,
+					Username:          username,
 					Resolution:        kc.Resolution,
 					MasterToken:       kc.SelkiesMasterToken,
 					ClipboardEnabled:  kc.ClipboardEnabled,
