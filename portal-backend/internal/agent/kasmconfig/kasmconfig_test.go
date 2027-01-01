@@ -2,6 +2,7 @@ package kasmconfig
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,12 +16,15 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 
 	tmp := t.TempDir()
 	origUnitPath, origHashPath, origYAMLPath := unitPath, appliedHashPath, systemKasmVncYAML
+	origUserEnvPath, origSecretsDir := userEnvPath, secretsDir
 	origRunCmd, origPasswd, origChown := runCmd, runKasmvncpasswd, chown
 	origUserExists, origGroupExists := kasmUserExists, kasmGroupExists
 
 	unitPath = filepath.Join(tmp, "kasmvnc.service")
 	appliedHashPath = filepath.Join(tmp, "applied-config.hash")
 	systemKasmVncYAML = filepath.Join(tmp, "system-kasmvnc.yaml") // absent by default
+	userEnvPath = filepath.Join(tmp, "vdi-env")                   // absent by default
+	secretsDir = filepath.Join(tmp, "secrets")                    // absent by default
 	if err := os.WriteFile(systemKasmVncYAML, []byte("desktop:\n  resolution: \"1280x720\"\n"), 0o644); err != nil {
 		t.Fatalf("failed to seed system kasmvnc yaml: %v", err)
 	}
@@ -40,10 +44,16 @@ func withTestPaths(t *testing.T) (homeDir string, calls *[]string) {
 		return os.WriteFile(tmp, []byte("kasm-user:dummy-hash:rw"), 0o600)
 	}
 	// The test process isn't root, so it can't chown to an arbitrary uid/gid.
-	chown = func(string, int, int) error { return nil }
+	// Record the chown calls (path, uid, gid) alongside the exec calls so
+	// tests can assert ownership without touching real files.
+	chown = func(path string, uid, gid int) error {
+		recorded = append(recorded, fmt.Sprintf("chown %s %d %d", path, uid, gid))
+		return nil
+	}
 
 	t.Cleanup(func() {
 		unitPath, appliedHashPath, systemKasmVncYAML = origUnitPath, origHashPath, origYAMLPath
+		userEnvPath, secretsDir = origUserEnvPath, origSecretsDir
 		runCmd, runKasmvncpasswd, chown = origRunCmd, origPasswd, origChown
 		kasmUserExists, kasmGroupExists = origUserExists, origGroupExists
 	})
@@ -248,6 +258,85 @@ func TestApply_RejectsMalformedResolution(t *testing.T) {
 	}
 	if _, err := os.Stat(appliedHashPath); !os.IsNotExist(err) {
 		t.Errorf("expected no hash marker to be written when Resolution is malformed, stat err=%v", err)
+	}
+}
+
+// TestApply_ChownsUserSecrets covers re-review I5: on the KasmVNC rollback
+// stack cloud-init writes /etc/vdi-env and /run/secrets/* as root:root
+// (no <username> account), while the desktop runs as kasm-user remapped to
+// PosixUID:PosixGID. Apply must chown those files to that identity so the
+// user's env vars and file secrets stay readable.
+func TestApply_ChownsUserSecrets(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := os.WriteFile(userEnvPath, []byte("API_TOKEN=\"x\"\n"), 0o600); err != nil {
+		t.Fatalf("seed %s: %v", userEnvPath, err)
+	}
+	if err := os.MkdirAll(secretsDir, 0o700); err != nil {
+		t.Fatalf("seed secrets dir: %v", err)
+	}
+	secretPath := filepath.Join(secretsDir, "git-ssh-key")
+	if err := os.WriteFile(secretPath, []byte("ssh-rsa data"), 0o400); err != nil {
+		t.Fatalf("seed secret: %v", err)
+	}
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	joined := strings.Join(*calls, "\n")
+	for _, want := range []string{
+		fmt.Sprintf("chown %s %d %d", userEnvPath, cfg.PosixUID, cfg.PosixGID),
+		fmt.Sprintf("chown %s %d %d", secretPath, cfg.PosixUID, cfg.PosixGID),
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected chown %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+// TestApply_MissingUserSecretsIsNotAnError: a session with no env or file
+// secrets has neither /etc/vdi-env nor /run/secrets - that must not fail the
+// apply nor emit a chown for the absent paths.
+func TestApply_MissingUserSecretsIsNotAnError(t *testing.T) {
+	home, calls := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := Apply(cfg); err != nil {
+		t.Fatalf("Apply must tolerate absent user secret paths: %v", err)
+	}
+	joined := strings.Join(*calls, "\n")
+	if strings.Contains(joined, "chown "+userEnvPath) || strings.Contains(joined, "chown "+secretsDir) {
+		t.Errorf("expected no chown for absent secret paths, got:\n%s", joined)
+	}
+	if _, err := os.Stat(appliedHashPath); err != nil {
+		t.Errorf("expected the hash marker after a successful apply: %v", err)
+	}
+}
+
+// TestApply_UserSecretsChownFailurePropagates: an unwritable secret path must
+// fail the apply (marker left unwritten) rather than silently leaving the
+// secrets root-owned.
+func TestApply_UserSecretsChownFailurePropagates(t *testing.T) {
+	home, _ := withTestPaths(t)
+	cfg := testConfig(home)
+
+	if err := os.WriteFile(userEnvPath, []byte("API_TOKEN=\"x\"\n"), 0o600); err != nil {
+		t.Fatalf("seed %s: %v", userEnvPath, err)
+	}
+	chown = func(path string, uid, gid int) error {
+		if path == userEnvPath {
+			return errors.New("chown denied")
+		}
+		return nil
+	}
+
+	if err := Apply(cfg); err == nil {
+		t.Fatalf("expected Apply to fail when chowning /etc/vdi-env fails")
+	}
+	if _, err := os.Stat(appliedHashPath); !os.IsNotExist(err) {
+		t.Errorf("expected no hash marker after a failed secret chown, stat err=%v", err)
 	}
 }
 

@@ -149,7 +149,8 @@ unique issus de l'IdP, pour toute la vie de la VM.
   (`VDI_DESKTOP_STACK=kasmvnc`), le cloud-init desktop ne crée **aucun**
   compte — ni `bootcmd` `groupadd`, ni section `users` — et aucune entrée
   `write_files` n'est owned par `<username>` (elles retombent sur
-  `root:root` sans `defer`). `kasmconfig` crée et remappe `kasm-user`
+  `root:root` sans `defer`, puis sont rechownées `PosixUID:PosixGID` par
+  `kasmconfig.Apply`, voir §3.4). `kasmconfig` crée et remappe `kasm-user`
   lui-même ; un compte cloud-init à uid/gid 1000 (fallback local) ou au gid
   IdP rendrait `groupadd -g 1000 kasm-user` / `groupmod -g <gid> kasm-user`
   impossibles et casserait le rollback.
@@ -212,6 +213,16 @@ unique issus de l'IdP, pour toute la vie de la VM.
   - Une collision uid/gid 1000 (un autre groupe ou compte occupe déjà l'id)
     produit une erreur contextualisée nommant la commande, l'id en cause et
     le contrat de l'image, plutôt qu'un code de retour brut.
+  - **Ownership des secrets utilisateur** : sur le rollback, en l'absence de
+    compte `<username>` (§3.2), cloud-init écrit `/etc/vdi-env` et
+    `/run/secrets/*` en `root:root`. Après le remap, `kasmconfig.Apply`
+    chowne `/etc/vdi-env` (s'il existe) et chaque entrée de `/run/secrets/*`
+    vers `PosixUID:PosixGID` (les modes `0600`/`0400` posés par cloud-init
+    sont conservés) — best-effort sur absence, erreur propagée sinon, avant
+    l'écriture du marqueur de hash. Sans cela, `kasm-user` (remappé sur
+    l'identité IdP) ne pourrait lire ni les variables d'environnement ni les
+    secrets fichiers de l'utilisateur, régression par rapport à la base où
+    `runcmd` les chownait à `kasm-user`.
 
 ### 3.5 Agent et unités systemd (pile Selkies)
 

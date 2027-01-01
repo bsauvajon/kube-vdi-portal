@@ -49,6 +49,10 @@ var (
 	unitPath          = "/etc/systemd/system/kasmvnc.service"
 	appliedHashPath   = "/etc/kasmvnc/applied-config.hash"
 	systemKasmVncYAML = "/etc/kasmvnc/kasmvnc.yaml"
+	// userEnvPath / secretsDir are the user-facing secret files cloud-init
+	// writes. Overridable so tests never touch the real /etc or /run.
+	userEnvPath = "/etc/vdi-env"
+	secretsDir  = "/run/secrets"
 )
 
 // chown is os.Chown behind a package var so tests (running unprivileged) can
@@ -126,6 +130,16 @@ func Apply(cfg Config) error {
 	if err := chown(cfg.HomeDir, int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
 		return fmt.Errorf("kasmconfig: home dir ownership: %w", err)
 	}
+	// Chantier 1 re-review (I5): on the KasmVNC rollback stack cloud-init
+	// creates no <username> account (C7), so its write_files entries for
+	// /etc/vdi-env and /run/secrets/* fall back to root:root - unreadable by
+	// the KasmVNC desktop, which runs as kasm-user now remapped to
+	// PosixUID:PosixGID above. Hand them back to that identity so the
+	// rollback keeps the user's env vars and file secrets (pre-chantier
+	// cloud-init chowned them to kasm-user via runcmd).
+	if err := chownUserSecrets(int(cfg.PosixUID), int(cfg.PosixGID)); err != nil {
+		return fmt.Errorf("kasmconfig: user secrets ownership: %w", err)
+	}
 	if err := writeVncDir(cfg); err != nil {
 		return fmt.Errorf("kasmconfig: .vnc setup: %w", err)
 	}
@@ -137,6 +151,39 @@ func Apply(cfg Config) error {
 	}
 
 	return writeAtomic(appliedHashPath, []byte(desired), 0o600)
+}
+
+// chownUserSecrets chowns the user-facing secret files (/etc/vdi-env when
+// present, and every entry of /run/secrets) to uid:gid. Best-effort on
+// absence: a session with no env/file secrets has neither path, and that is
+// not an error. Modes stay whatever cloud-init wrote (0600 / 0400).
+func chownUserSecrets(uid, gid int) error {
+	if err := chownIfExists(userEnvPath, uid, gid); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(secretsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := chownIfExists(filepath.Join(secretsDir, entry.Name()), uid, gid); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func chownIfExists(path string, uid, gid int) error {
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return chown(path, uid, gid)
 }
 
 func desiredHash(cfg Config) string {
