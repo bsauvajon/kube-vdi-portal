@@ -27,6 +27,11 @@ const recordingsDir = "/var/lib/vdi/recordings"
 // tests can shorten it without waiting the real budget.
 var shutdownBudget = 15 * time.Second
 
+// finalHeartbeatBudget bounds the final heartbeat when shutdownBudget expired
+// before the recorder finalized the segment: the events (recording.stop) must
+// still reach the backend even though the upload leg is abandoned.
+var finalHeartbeatBudget = 2 * time.Second
+
 // recordingsLeg wires the Selkies recorder (GPO-driven), the segment uploader
 // and the shutdown flush into the agent. It is a no-op on the KasmVNC stack
 // and on headless batch VMIs: KasmVNC has no recorder, so nothing must
@@ -97,8 +102,11 @@ func startRecordingsLeg(ctx context.Context, cfg *Config) *recordingsLeg {
 				Token:             runner.Token,
 				RecoverCredential: runner.RecoverCredential,
 				// The uploader must never touch the segment Selkies is still
-				// writing.
-				ActiveName: func() (string, bool) { return recorder.ActiveName() },
+				// writing — including one started by a previous agent life,
+				// whose name this process only knows through the on-disk mark
+				// the recorder adopts at startup.
+				ActiveName:      func() (string, bool) { return recorder.ActiveName() },
+				RecordingActive: func() bool { return recorder.IsRecordingActive() },
 			}
 			recorder = &selkiesconfig.Recorder{
 				Client: &selkies.Client{
@@ -173,14 +181,19 @@ func (l *recordingsLeg) flushFinal(ctx context.Context) {
 
 	done := make(chan struct{})
 	go func() { l.recorderWG.Wait(); close(done) }()
+	finalized := true
 	select {
 	case <-done:
 	case <-budgetCtx.Done():
+		// Spec §3 allows forcing the stop past the budget, but never at the
+		// cost of the accumulated audit events: the upload and the recorder
+		// wait are skipped, the final heartbeat still goes out below on its
+		// own short budget.
+		finalized = false
 		slog.Error("recordings: final flush exceeded its budget before the segment was finalized; the file stays readable and is picked up at the next start")
-		return
 	}
 
-	if l.uploader != nil {
+	if finalized && l.uploader != nil {
 		if res := l.uploader.RunOnce(budgetCtx); res.Failed > 0 {
 			slog.Error("recordings: the final segment could not be uploaded; it stays on the VM disk and is retried at the next start",
 				"failed", res.Failed, "retryIn", res.RetryAfter)
@@ -188,7 +201,16 @@ func (l *recordingsLeg) flushFinal(ctx context.Context) {
 	}
 
 	if l.runner != nil {
-		if err := l.runner.FinalFlush(budgetCtx); err != nil {
+		hbCtx := budgetCtx
+		if !finalized {
+			// The flush budget is already spent: give the final heartbeat a
+			// fresh, short budget so recording.stop and the other buffered
+			// events are still delivered before the agent exits.
+			var hbCancel context.CancelFunc
+			hbCtx, hbCancel = context.WithTimeout(context.WithoutCancel(ctx), finalHeartbeatBudget)
+			defer hbCancel()
+		}
+		if err := l.runner.FinalFlush(hbCtx); err != nil {
 			slog.Error("recordings: the final heartbeat failed, recording.stop may not have reached the backend", "error", err)
 		}
 	}

@@ -81,6 +81,14 @@ type Uploader struct {
 	// ActiveName reports the segment currently being written by Selkies so
 	// it is never uploaded nor deleted. Optional.
 	ActiveName func() (string, bool)
+	// RecordingActive reports whether Selkies has (or may have) a recording
+	// in progress, whether or not THIS process started it. While it answers
+	// true, the sweep skips every candidate that was not explicitly notified
+	// as finalized: after an agent restart ActiveName() cannot name the
+	// segment of a previous life, and the mtime grace period alone would let
+	// a static-screen segment be uploaded truncated and then deleted.
+	// Optional; nil keeps the name-guard + grace-period behaviour.
+	RecordingActive func() bool
 	// Interval overrides DefaultInterval.
 	Interval time.Duration
 	// GracePeriod overrides DefaultGracePeriod.
@@ -285,6 +293,12 @@ func (u *Uploader) RunOnce(ctx context.Context) Result {
 // candidate when it matches the strict segment shape for this session, is not
 // the segment Selkies is writing, is not permanently skipped, and is either
 // known-finalized (Notify) or idle for longer than the grace period.
+//
+// While Selkies declares an active recording (RecordingActive), ONLY
+// explicitly notified segments are candidates: the name guard cannot cover a
+// segment started by a previous agent life, and the grace period cannot cover
+// a segment whose screen is static, so uploading one would ship a truncated
+// file and then delete it.
 func (u *Uploader) candidates() ([]string, error) {
 	entries, err := os.ReadDir(u.Dir)
 	if err != nil {
@@ -293,6 +307,10 @@ func (u *Uploader) candidates() ([]string, error) {
 	active, hasActive := "", false
 	if u.ActiveName != nil {
 		active, hasActive = u.ActiveName()
+	}
+	recordingActive := false
+	if u.RecordingActive != nil {
+		recordingActive = u.RecordingActive()
 	}
 
 	u.mu.Lock()
@@ -317,6 +335,11 @@ func (u *Uploader) candidates() ([]string, error) {
 			continue
 		}
 		if _, finalized := pending[name]; !finalized {
+			if recordingActive {
+				// Selkies may be writing this very file (previous agent
+				// life): never touch it until it is explicitly finalized.
+				continue
+			}
 			info, statErr := entry.Info()
 			if statErr != nil {
 				continue

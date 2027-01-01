@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -502,5 +501,4 @@ func TestUploadPathIsTheDocumentedEndpoint(t *testing.T) {
 	if !strings.HasSuffix(uploadPath, "/api/v1/internal/agent/recordings") {
 		t.Fatalf("uploadPath = %q", uploadPath)
 	}
-	_ = fmt.Sprint()
 }

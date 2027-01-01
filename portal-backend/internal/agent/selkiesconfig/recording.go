@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,8 +59,24 @@ type Recorder struct {
 	desired atomic.Pointer[bool]
 
 	mu         sync.Mutex
-	activeName string // basename of the segment this recorder started
+	activeName string // basename of the segment this recorder supervises
+	// activeState is what Selkies last reported about a running recording.
+	// It is a tri-state encoded as a pointer: nil means "never observed",
+	// which IsRecordingActive treats conservatively as active.
+	activeState atomic.Pointer[bool]
 }
+
+// activeMarkName is the file the recorder writes inside Dir to remember which
+// segment is currently being written. It survives an agent restart, which is
+// the ONLY way the uploader can protect a segment started by a previous agent
+// life: without it, ActiveName() would return ("", false) and the guard would
+// be inoperative, leaving the mtime grace period as the sole protection (a
+// static screen writes nothing for 30 s, so the segment would be uploaded
+// truncated and then deleted after the ack).
+//
+// The name deliberately does not end in .mp4 so the uploader's strict segment
+// pattern never treats the mark as a segment to ship.
+const activeMarkName = ".active-segment"
 
 // SetDesired applies the GPO recordingEnabled state delivered by the
 // heartbeat. It is safe to call concurrently with Run.
@@ -84,6 +103,93 @@ func (r *Recorder) ActiveName() (string, bool) {
 	return r.activeName, r.activeName != ""
 }
 
+// IsRecordingActive reports whether Selkies has (or may have) a recording in
+// progress, whether or not this process started it. The uploader must leave
+// every non-notified candidate alone while this is true: the mtime grace
+// period alone cannot protect a segment whose screen is static.
+//
+// It is deliberately conservative: an unobserved or failed status query
+// answers true, because the cost of a false "inactive" is a truncated upload
+// followed by the deletion of the segment, while the cost of a false "active"
+// is one sweep skipped.
+func (r *Recorder) IsRecordingActive() bool {
+	if v := r.activeState.Load(); v != nil {
+		return *v
+	}
+	return true
+}
+
+// observeActive records what Selkies reported about a running recording.
+func (r *Recorder) observeActive(active bool) {
+	v := active
+	r.activeState.Store(&v)
+}
+
+// markPath is the on-disk mark naming the segment being written.
+func (r *Recorder) markPath() string { return filepath.Join(r.Dir, activeMarkName) }
+
+// adoptActiveMark re-derives the active segment from the mark a previous agent
+// life left in Dir. The name is only adopted when it is a segment of THIS
+// session AND its file is still on disk (a stale mark whose segment was
+// finalized and removed must not protect anything). A missing or unusable
+// mark leaves the state unnamed, which the uploader treats as "protect every
+// non-notified candidate".
+func (r *Recorder) adoptActiveMark() {
+	raw, err := os.ReadFile(r.markPath())
+	if err != nil {
+		return
+	}
+	name := strings.TrimSpace(string(raw))
+	if !isOwnSegment(r.Session, name) {
+		return
+	}
+	// name is validated by isOwnSegment: a plain basename of this session's
+	// <session>-<digits>.mp4 shape, with no separator or traversal.
+	segmentPath := filepath.Join(r.Dir, name) //nolint:gosec // G703: name is validated by isOwnSegment
+	if _, err := os.Stat(segmentPath); err != nil {
+		return
+	}
+	r.setActiveName(name)
+}
+
+// writeActiveMark persists the name of the segment Selkies started so a
+// restarted agent can adopt it. A write failure is logged and ignored: the
+// in-memory guard still works for this life.
+func (r *Recorder) writeActiveMark(name string) {
+	if r.Dir == "" || name == "" {
+		return
+	}
+	if err := os.WriteFile(r.markPath(), []byte(name), 0o600); err != nil {
+		slog.Warn("selkies recording: could not persist the active segment mark", "path", r.markPath(), "error", err)
+	}
+}
+
+// clearActiveMark removes the mark once the segment is finalized.
+func (r *Recorder) clearActiveMark() {
+	if r.Dir == "" {
+		return
+	}
+	if err := os.Remove(r.markPath()); err != nil && !os.IsNotExist(err) {
+		slog.Warn("selkies recording: could not clear the active segment mark", "path", r.markPath(), "error", err)
+	}
+}
+
+// isOwnSegment reports whether name is a segment basename of session:
+// <session>-<10+ digits>.mp4, with no separator. Mirrors the uploader's own
+// pattern so the two can never disagree on what a segment is.
+func isOwnSegment(session, name string) bool {
+	if session == "" || name == "" || name != filepath.Base(name) {
+		return false
+	}
+	rest, ok := strings.CutPrefix(name, session+"-")
+	if !ok {
+		return false
+	}
+	return segmentSuffixPattern.MatchString(rest)
+}
+
+var segmentSuffixPattern = regexp.MustCompile(`^[0-9]{10,}\.mp4$`)
+
 func (r *Recorder) setActiveName(name string) {
 	r.mu.Lock()
 	r.activeName = name
@@ -107,6 +213,10 @@ func (r *Recorder) Run(ctx context.Context) error {
 	if interval == 0 {
 		interval = 2 * time.Second
 	}
+	// A segment Selkies is still writing may have been started by a previous
+	// agent life: adopt its name from the on-disk mark before the first tick,
+	// so the uploader's guard covers it from the very first sweep.
+	r.adoptActiveMark()
 	tick := func() {
 		hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
 		defer hcancel()
@@ -119,6 +229,7 @@ func (r *Recorder) Run(ctx context.Context) error {
 			slog.Debug("selkies recording status failed", "error", err)
 			return
 		}
+		r.observeActive(active)
 		if !r.Desired() {
 			// Policy disabled: finalize the running segment (so it can be
 			// uploaded) and start nothing new.
@@ -128,6 +239,11 @@ func (r *Recorder) Run(ctx context.Context) error {
 			return
 		}
 		if active {
+			// Already recording: adopt the name from the mark if this process
+			// does not know it yet (Selkies restarted, or the agent did).
+			if _, known := r.ActiveName(); !known {
+				r.adoptActiveMark()
+			}
 			return
 		}
 		// Le nom est relatif au répertoire file-manager de Selkies
@@ -139,6 +255,8 @@ func (r *Recorder) Run(ctx context.Context) error {
 			return
 		}
 		r.setActiveName(name)
+		r.writeActiveMark(name)
+		r.observeActive(true)
 		slog.Info("selkies recording started", "path", abs)
 	}
 
@@ -170,8 +288,12 @@ func (r *Recorder) shutdownFlush(ctx context.Context) {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	active, err := r.Client.RecordingActive(sctx)
 	cancel()
+	if err == nil {
+		r.observeActive(active)
+	}
 	if err == nil && !active {
 		r.setActiveName("")
+		r.clearActiveMark()
 		return
 	}
 	if err != nil {
@@ -193,12 +315,15 @@ func (r *Recorder) stopAndAwait(ctx context.Context, reason string) {
 		slog.Warn("selkies recording stop failed", "reason", reason, "error", err)
 		return
 	}
+	// The DELETE succeeded: Selkies is finalizing the segment, nothing is
+	// being written any more.
+	r.observeActive(false)
 	name, _ := r.ActiveName()
 
 	if r.Events == nil {
 		// Without the webhook buffer there is nothing to wait for: the
 		// segment is finalized as soon as DELETE returns.
-		r.setActiveName("")
+		r.finalized(name)
 		r.reportFinalized(name, 0)
 		return
 	}
@@ -206,14 +331,14 @@ func (r *Recorder) stopAndAwait(ctx context.Context, reason string) {
 	deadline := time.Now().Add(r.flushWait())
 	for {
 		if ev, ok := findStopEvent(r.Events.Peek(), name); ok {
-			r.setActiveName("")
+			r.finalized(name)
 			r.reportFinalized(ev.Filename, ev.DurationS)
 			return
 		}
 		if time.Now().After(deadline) {
 			slog.Warn("selkies recording.stop not observed within the flush budget; the segment stays readable and is picked up by the next upload pass",
 				"reason", reason, "segment", name, "budget", r.flushWait())
-			r.setActiveName("")
+			r.finalized(name)
 			r.reportFinalized(name, 0)
 			return
 		}
@@ -222,6 +347,15 @@ func (r *Recorder) stopAndAwait(ctx context.Context, reason string) {
 			return
 		case <-time.After(50 * time.Millisecond):
 		}
+	}
+}
+
+// finalized clears both the in-memory name and the on-disk mark: the segment
+// is complete, so a restarted agent must not re-adopt it as in-progress.
+func (r *Recorder) finalized(name string) {
+	r.setActiveName("")
+	if name != "" {
+		r.clearActiveMark()
 	}
 }
 
