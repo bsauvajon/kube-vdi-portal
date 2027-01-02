@@ -168,7 +168,10 @@ résoudre, et ces checks requis avant tout merge — GitHub les affiche par leur
 - `Operator Console Lint & Build`
 - `Production Packaging Validation`
 - `E2E Port Proxy (mock)`
-- `Issue linked` (PR liée à une issue, cf. `CONTRIBUTING.md`)
+- `Issue linked` (PR liée à une issue, cf. `CONTRIBUTING.md`) — les PR
+  Dependabot/Renovate sont exemptées (job sauté) et mergées automatiquement
+  (squash) par le workflow `Dependabot Auto-Merge` dès que les checks requis
+  sont verts (`allow_auto_merge` activé côté dépôt)
 - `CodeRabbit` (revue automatique, cf. `.coderabbit.yaml`)
 
 L'installation de l'application GitHub `coderabbitai` et l'activation du

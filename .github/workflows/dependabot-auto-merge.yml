@@ -1,0 +1,29 @@
+name: Dependabot Auto-Merge
+
+# Active l'auto-merge GitHub (squash) sur les PR Dependabot/Renovate : GitHub
+# merge la PR dès que tous les checks requis du ruleset `protect-main` sont
+# verts. Les PR de bots sont exemptées du check `Issue linked` (job sauté) et
+# ignorées par CodeRabbit (cf. .coderabbit.yaml `ignore_usernames`).
+# Prérequis dépôt : Settings → General → « Allow auto-merge » activé.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' ||
+      github.event.pull_request.user.login == 'renovate[bot]'
+    steps:
+      - name: Enable auto-merge (squash)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"

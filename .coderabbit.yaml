@@ -16,6 +16,11 @@ reviews:
     # Par défaut CodeRabbit met la revue automatique en pause après 5 pushes
     # revus ; 0 garde une revue à chaque push (cf. CONTRIBUTING.md).
     auto_pause_after_reviewed_commits: 0
+    # Les PR de bump de dépendances sont exemptées d'issue et mergées
+    # automatiquement quand la CI est verte : pas de revue CodeRabbit.
+    ignore_usernames:
+      - "dependabot[bot]"
+      - "renovate[bot]"
   path_filters:
     - "!**/node_modules/**"
     - "!**/dist/**"

@@ -21,7 +21,10 @@ contributeur humain.
 3. **Ouvrez la pull request** dont le corps contient `Closes #<numéro d'issue>`
    (le template de PR le rappelle). Le check CI **`Issue linked`** échoue si la
    PR ne lie aucune issue — exemptions : PR Dependabot/Renovate, ou label
-   `no-issue` posé explicitement.
+   `no-issue` posé explicitement. Les PR Dependabot/Renovate ne sont pas non
+   plus relues par CodeRabbit (`ignore_usernames`) : elles activent l'auto-merge
+   (workflow `Dependabot Auto-Merge`) et sont mergées en squash dès que les
+   checks requis sont verts.
    - l'agent de développement, s'il traite l'issue, crée la branche,
      implémente + teste, vérifie en local (tests backend, lint, build
      frontend/operator), ouvre la PR et commente l'issue pour le suivi.
