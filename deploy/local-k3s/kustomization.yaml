@@ -27,6 +27,8 @@ resources:
   - juicefs-backends.yaml
   - networkpolicy-juicefs.yaml
   - nfs-server.yaml
+  - recordings-secret.yaml
+  - recordings-bucket-job.yaml
   - profiles-snippets.yaml
   - ingressroute.yaml
 
@@ -66,16 +68,18 @@ patches:
     patch: |-
       - op: replace
         path: /data/PORTAL_ALLOWED_ORIGINS
-        # __LOCAL_HOST__ substitué par scripts/local-setup-k3s.sh (IP externe
-        # + sslip.io) — cohérent avec l'issuer Keycloak et le build arg frontend.
+        # __LOCAL_ORIGIN__ = https://<hôte> servi par nginx hôte (wildcard
+        # *.k3s.hermes.local.sauvajon.net, certificat Let's Encrypt) qui relaie
+        # vers Traefik en 8443. Substituté par scripts/local-setup-k3s.sh,
+        # cohérent avec l'issuer Keycloak et le build arg frontend.
         # La console d'exploitation est servie sous /operator/ sur ce même
         # host (routage par chemin, cf. ADR-05 / story 7.1) : même origine,
         # donc rien à ajouter ici. Les serveurs de dev (:5173 et :5174) sont
         # déjà autorisés en dur par parseAllowedOrigins (router.go).
-        value: "https://__LOCAL_HOST__"
+        value: "__LOCAL_ORIGIN__"
       - op: replace
         path: /data/OIDC_ISSUER
-        value: "https://__LOCAL_HOST__/keycloak/realms/vdi"
+        value: "__LOCAL_ORIGIN__/keycloak/realms/vdi"
       - op: replace
         path: /data/OIDC_AUDIENCE
         value: "vdi-portal"
@@ -112,26 +116,33 @@ patches:
       - op: add
         path: /data/KVM_ENABLED
         value: "true"
-      # CAP-14 (issue #13) : proxy de port applicatif. <port>-<slug>.<ip>.sslip.io
-      # résout vers l'IP du cluster via le DNS sauvage de sslip.io, donc aucune
-      # entrée DNS à créer ; la règle HostRegexp de ingressroute.yaml achemine
-      # ces hosts vers portal-backend. Le certificat auto-signé par défaut de
-      # Traefik ne couvre pas le wildcard : le navigateur affichera un
-      # avertissement (documenté dans docs/deployment/local.md).
-      # ⚠️ review fix : PORT_PROXY_DOMAIN ne doit PAS être __LOCAL_HOST__ - ce
-      # Host est exactement celui des règles Host() exactes d'ingressroute.yaml
-      # (portail), et hostBelongsToDomain répond 404 sur tout sous-domaine non
-      # conforme ; avec un domaine identique au host du portail, l'apex resterait
-      # joignable mais la sémantique serait ambiguë. Un sous-domaine dédié
-      # (apps.<ip>.sslip.io) sépare les deux espaces : le portail reste sur
-      # <ip>.sslip.io, les apps sur <port>-<slug>.apps.<ip>.sslip.io (sslip.io
-      # résout n'importe quel préfixe).
+      # CAP-14 (issue #13) : proxy de port applicatif. <port>-<slug>.<domaine>
+      # où <domaine> = __PORT_PROXY_DOMAIN__ (k3s.hermes.local.sauvajon.net) :
+      # un seul label sous le wildcard *.k3s… pour rester couvert par le
+      # certificat wildcard et par le vhost nginx (ingressroute.yaml route ces
+      # hosts vers portal-backend). Distinct du host du portail (vdi.k3s…).
       - op: add
         path: /data/PORT_PROXY_DOMAIN
-        value: "apps.__LOCAL_HOST__"
+        value: "__PORT_PROXY_DOMAIN__"
       - op: add
         path: /data/PORT_PROXY_ALLOWED_PORTS
         value: "3000,8000,8080,8888"
+      # Chantier 3 : stockage objet des enregistrements sur le MinIO local
+      # (bucket créé par recordings-bucket-job.yaml ; credentials et clé de
+      # signature dans recordings-secret.yaml). Pas de lifecycle policy : la
+      # purge 180 j est faite par le backend.
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_ENDPOINT
+        value: "http://minio.kube-vdi.svc.cluster.local:9000"
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_BUCKET
+        value: "recordings"
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_REGION
+        value: "us-east-1"
+      - op: add
+        path: /data/VDI_RECORDINGS_S3_PATH_STYLE
+        value: "true"
   # Keycloak tourne in-cluster (namespace keycloak, port 8080) : la règle
   # toFQDNs de production visait un IdP externe joignable en HTTPS. On la
   # remplace par une règle toEndpoints ciblant directement le pod Keycloak.

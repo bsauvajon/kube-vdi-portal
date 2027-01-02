@@ -9,14 +9,15 @@ cat > /etc/cloud/cloud.cfg.d/99-nocloud.cfg <<'EOF'
 datasource_list: [ NoCloud, None ]
 EOF
 
-useradd -m -s /bin/bash -u 1000 kasm-user || true
+# The guest account <username> is created at boot by cloud-init (users/groups
+# modules, uid/gid from the session spec). The base image ships no desktop
+# login account.
 
 apt-get update
 apt-get install -y \
   xfce4 \
   xfce4-terminal \
   xinit \
-  xserver-xorg-video-dummy \
   ssl-cert \
   curl \
   wget \
@@ -31,14 +32,17 @@ apt-get install -y \
 # errors out every tick and only CPU load or an active tmux/screen keeps a
 # session alive - a user reading a document gets swept as idle.
 
-usermod -aG ssl-cert kasm-user || true
 systemctl enable qemu-guest-agent || true
 
-curl -L "${KASMVNC_DEB_URL}" -o /tmp/kasmvnc.deb
-apt-get install -y /tmp/kasmvnc.deb
-rm -f /tmp/kasmvnc.deb
-
-# kasmvnc.service and its config script are no longer baked into the image —
-# kube-vdi-agent owns both, applying them continuously from the heartbeat
-# leg (AD-4, Story 9.3). The image's job stops at installing the
-# kasmvncserver package and creating kasm-user, above.
+# Selkies desktop stack: streaming server + Xvfb. The agent owns the guest
+# systemd units and configuration and applies them continuously from the
+# heartbeat leg (AD-4).
+apt-get install -y xvfb python3-venv python3-pip
+getent group vdi-selkies >/dev/null || groupadd --gid 1500 vdi-selkies
+getent passwd vdi-selkies >/dev/null || useradd --uid 1500 --gid 1500 \
+  --no-create-home --home-dir /var/lib/vdi --shell /usr/sbin/nologin vdi-selkies
+usermod -aG ssl-cert vdi-selkies || true
+install -d -m 0755 -o root -g root /var/lib/vdi
+install -d -m 0700 -o vdi-selkies -g vdi-selkies /var/lib/vdi/recordings
+python3 -m venv /opt/selkies/venv
+/opt/selkies/venv/bin/pip install --no-cache-dir "selkies==${SELKIES_VERSION}"

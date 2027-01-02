@@ -14,13 +14,10 @@ import (
 	"kube-vdi/backend/internal/agent/audit"
 )
 
-func TestRun_RecoversTokenSendsHeartbeatAndAppliesClipboardAndKasmConfig(t *testing.T) {
+func TestRun_RecoversTokenSendsHeartbeatAndAppliesDesktopConfig(t *testing.T) {
 	var tokenCalls, heartbeatCalls atomic.Int32
-	var clipboardMu sync.Mutex
-	var clipboardValues []bool
-	var clipboardUIDs, clipboardGIDs []int64
-	var kasmMu sync.Mutex
-	var kasmValues []KasmConfig
+	var desktopMu sync.Mutex
+	var desktopValues []DesktopConfig
 	var authMu sync.Mutex
 	var authHeaders []string
 
@@ -49,7 +46,6 @@ func TestRun_RecoversTokenSendsHeartbeatAndAppliesClipboardAndKasmConfig(t *test
 			hr.Data.ClipboardEnabled = true
 			hr.Data.PosixUID = 2000
 			hr.Data.PosixGID = 2000
-			hr.Data.VncPassword = "s3cret"
 			hr.Data.Resolution = "1920x1080"
 			hr.Data.PolicyHash = "hash-1"
 			_ = json.NewEncoder(w).Encode(hr)
@@ -69,18 +65,10 @@ func TestRun_RecoversTokenSendsHeartbeatAndAppliesClipboardAndKasmConfig(t *test
 		Namespace: "vdi-brice",
 		Name:      "session-test",
 		Secret:    "s3cr3t",
-		ApplyClipboard: func(enabled bool, uid, gid int64) error {
-			clipboardMu.Lock()
-			clipboardValues = append(clipboardValues, enabled)
-			clipboardUIDs = append(clipboardUIDs, uid)
-			clipboardGIDs = append(clipboardGIDs, gid)
-			clipboardMu.Unlock()
-			return nil
-		},
-		ApplyKasmConfig: func(kc KasmConfig) error {
-			kasmMu.Lock()
-			kasmValues = append(kasmValues, kc)
-			kasmMu.Unlock()
+		ApplyDesktopConfig: func(kc DesktopConfig) error {
+			desktopMu.Lock()
+			desktopValues = append(desktopValues, kc)
+			desktopMu.Unlock()
 			return nil
 		},
 		interval: 10 * time.Millisecond,
@@ -96,21 +84,12 @@ func TestRun_RecoversTokenSendsHeartbeatAndAppliesClipboardAndKasmConfig(t *test
 	cancel()
 	<-done
 
-	clipboardMu.Lock()
-	if len(clipboardValues) == 0 || !clipboardValues[0] {
-		t.Fatalf("expected clipboard applied with true, got %v", clipboardValues)
+	desktopMu.Lock()
+	want := DesktopConfig{PosixUID: 2000, PosixGID: 2000, Resolution: "1920x1080", ClipboardEnabled: true}
+	if len(desktopValues) == 0 || desktopValues[0] != want {
+		t.Fatalf("expected desktop config applied with %+v, got %v", want, desktopValues)
 	}
-	if len(clipboardUIDs) == 0 || clipboardUIDs[0] != 2000 || clipboardGIDs[0] != 2000 {
-		t.Fatalf("expected clipboard applied with uid/gid 2000/2000, got uids=%v gids=%v", clipboardUIDs, clipboardGIDs)
-	}
-	clipboardMu.Unlock()
-
-	kasmMu.Lock()
-	want := KasmConfig{PosixUID: 2000, PosixGID: 2000, VncPassword: "s3cret", Resolution: "1920x1080"}
-	if len(kasmValues) == 0 || kasmValues[0] != want {
-		t.Fatalf("expected KasmVNC config applied with %+v, got %v", want, kasmValues)
-	}
-	kasmMu.Unlock()
+	desktopMu.Unlock()
 
 	authMu.Lock()
 	defer authMu.Unlock()
@@ -176,14 +155,14 @@ func TestRun_FallsBackToRecoveryOn401(t *testing.T) {
 	<-done
 }
 
-// TestRun_PollFailureNeverAppliesKasmConfig covers AC6: a heartbeat poll that
+// TestRun_PollFailureNeverAppliesDesktopConfig covers AC6: a heartbeat poll that
 // fails (a transient non-200/non-401 response) must never invoke
-// ApplyKasmConfig - the last-known-good applied config is left untouched, no
+// ApplyDesktopConfig - the last-known-good applied config is left untouched, no
 // "revert to zero-value" path exists.
-func TestRun_PollFailureNeverAppliesKasmConfig(t *testing.T) {
+func TestRun_PollFailureNeverAppliesDesktopConfig(t *testing.T) {
 	var heartbeatCalls atomic.Int32
-	var kasmMu sync.Mutex
-	var kasmCallCount int
+	var desktopMu sync.Mutex
+	var desktopCallCount int
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -209,10 +188,10 @@ func TestRun_PollFailureNeverAppliesKasmConfig(t *testing.T) {
 		Namespace: "vdi-brice",
 		Name:      "session-test",
 		Secret:    "s3cr3t",
-		ApplyKasmConfig: func(KasmConfig) error {
-			kasmMu.Lock()
-			kasmCallCount++
-			kasmMu.Unlock()
+		ApplyDesktopConfig: func(DesktopConfig) error {
+			desktopMu.Lock()
+			desktopCallCount++
+			desktopMu.Unlock()
 			return nil
 		},
 		interval: 10 * time.Millisecond,
@@ -228,16 +207,16 @@ func TestRun_PollFailureNeverAppliesKasmConfig(t *testing.T) {
 	cancel()
 	<-done
 
-	kasmMu.Lock()
-	defer kasmMu.Unlock()
-	if kasmCallCount != 0 {
-		t.Fatalf("expected ApplyKasmConfig to never be called on a failed poll, got %d calls", kasmCallCount)
+	desktopMu.Lock()
+	defer desktopMu.Unlock()
+	if desktopCallCount != 0 {
+		t.Fatalf("expected ApplyDesktopConfig to never be called on a failed poll, got %d calls", desktopCallCount)
 	}
 }
 
 // TestRun_ReportsAppliedPolicyHashOnlyAfterSuccessfulApply covers Task 5:
 // the hash from a heartbeat response must only be echoed back on the next
-// request's body once ApplyClipboard has confirmed the policy is live; the
+// request's body once ApplyDesktopConfig has confirmed the policy is live; the
 // cold-start request must carry no body at all.
 func TestRun_ReportsAppliedPolicyHashOnlyAfterSuccessfulApply(t *testing.T) {
 	var heartbeatCalls atomic.Int32
@@ -282,7 +261,7 @@ func TestRun_ReportsAppliedPolicyHashOnlyAfterSuccessfulApply(t *testing.T) {
 		Namespace: "vdi-brice",
 		Name:      "session-test",
 		Secret:    "s3cr3t",
-		ApplyClipboard: func(enabled bool, uid, gid int64) error {
+		ApplyDesktopConfig: func(DesktopConfig) error {
 			return nil
 		},
 		interval: 10 * time.Millisecond,
@@ -311,10 +290,10 @@ func TestRun_ReportsAppliedPolicyHashOnlyAfterSuccessfulApply(t *testing.T) {
 	}
 }
 
-// TestRun_NeverReportsPolicyHashWhenApplyClipboardFails covers the story's
+// TestRun_NeverReportsPolicyHashWhenApplyFails covers the story's
 // explicit requirement: never report a hash for a policy that failed to
 // apply, since a false "Synchronise" is worse than none.
-func TestRun_NeverReportsPolicyHashWhenApplyClipboardFails(t *testing.T) {
+func TestRun_NeverReportsPolicyHashWhenApplyFails(t *testing.T) {
 	var heartbeatCalls atomic.Int32
 	var bodyMu sync.Mutex
 	var sawNonEmptyHash bool
@@ -355,8 +334,8 @@ func TestRun_NeverReportsPolicyHashWhenApplyClipboardFails(t *testing.T) {
 		Namespace: "vdi-brice",
 		Name:      "session-test",
 		Secret:    "s3cr3t",
-		ApplyClipboard: func(enabled bool, uid, gid int64) error {
-			return fmt.Errorf("kasmvncconfig unreachable")
+		ApplyDesktopConfig: func(DesktopConfig) error {
+			return fmt.Errorf("selkiesconfig apply failed")
 		},
 		interval: 10 * time.Millisecond,
 	}
@@ -374,7 +353,7 @@ func TestRun_NeverReportsPolicyHashWhenApplyClipboardFails(t *testing.T) {
 	bodyMu.Lock()
 	defer bodyMu.Unlock()
 	if sawNonEmptyHash {
-		t.Fatal("expected appliedPolicyHash to never be sent when ApplyClipboard always fails")
+		t.Fatal("expected appliedPolicyHash to never be sent when ApplyDesktopConfig always fails")
 	}
 }
 
@@ -450,7 +429,7 @@ func TestRun_DecodesAndAppliesGitAccess(t *testing.T) {
 }
 
 // TestRun_PollFailureNeverAppliesGitAccess mirrors
-// TestRun_PollFailureNeverAppliesKasmConfig: a transport/5xx failure must
+// TestRun_PollFailureNeverAppliesDesktopConfig: a transport/5xx failure must
 // never call ApplyGitAccess, or a network blip could erase a still-valid
 // cached credential (AC6-style resilience).
 func TestRun_PollFailureNeverAppliesGitAccess(t *testing.T) {
@@ -800,5 +779,208 @@ func TestHeartbeatCarriesBufferedAuditEvents(t *testing.T) {
 	}
 	if buf.Len() != 0 {
 		t.Fatalf("buffer not drained, len=%d", buf.Len())
+	}
+}
+
+// --- Chantier 2: sessionOptions transport and Selkies policy ack ---
+
+func TestHeartbeat_DecodesSessionOptionsIntoDesktopConfig(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var got DesktopConfig
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.ClipboardEnabled = false
+			hr.Data.PosixUID = 2000
+			hr.Data.PosixGID = 2001
+			hr.Data.Resolution = "1920x1080"
+			hr.Data.SelkiesMasterToken = "master"
+			hr.Data.PolicyHash = "hash-1"
+			hr.Data.SessionOptions.PrintingEnabled = true
+			hr.Data.SessionOptions.MicrophoneEnabled = false
+			hr.Data.SessionOptions.WebcamEnabled = true
+			hr.Data.SessionOptions.AudioEnabled = false
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:   srv.URL,
+		Namespace: "vdi-brice",
+		Name:      "session-test",
+		Secret:    "s3cr3t",
+		ApplyDesktopConfig: func(kc DesktopConfig) error {
+			mu.Lock()
+			got = kc
+			mu.Unlock()
+			return nil
+		},
+		interval: 10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 1 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := DesktopConfig{
+		PosixUID:           2000,
+		PosixGID:           2001,
+		Resolution:         "1920x1080",
+		SelkiesMasterToken: "master",
+		ClipboardEnabled:   false,
+		PrintingEnabled:    true,
+		MicrophoneEnabled:  false,
+		WebcamEnabled:      true,
+		AudioEnabled:       false,
+	}
+	if got != want {
+		t.Fatalf("ApplyDesktopConfig got %+v, want %+v", got, want)
+	}
+}
+
+func TestRun_AckPolicyHashAfterSuccessfulDesktopConfigApply(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var bodies []heartbeatRequest
+	var hadBody []bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			var req heartbeatRequest
+			mu.Lock()
+			if r.ContentLength == 0 {
+				hadBody = append(hadBody, false)
+			} else {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				hadBody = append(hadBody, true)
+			}
+			bodies = append(bodies, req)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.PolicyHash = "hash-1"
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:            srv.URL,
+		Namespace:          "vdi-brice",
+		Name:               "session-test",
+		Secret:             "s3cr3t",
+		ApplyDesktopConfig: func(DesktopConfig) error { return nil },
+		interval:           10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 3 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hadBody) < 3 {
+		t.Fatalf("expected at least 3 heartbeat requests, got %d", len(hadBody))
+	}
+	if hadBody[0] {
+		t.Fatalf("expected cold-start heartbeat to carry no body, got %+v", bodies[0])
+	}
+	if !hadBody[1] || bodies[1].AppliedPolicyHash != "hash-1" {
+		t.Fatalf("expected second heartbeat to report policyHash after successful ApplyDesktopConfig, got hadBody=%v body=%+v", hadBody[1], bodies[1])
+	}
+}
+
+func TestRun_NeverReportsPolicyHashWhenDesktopConfigApplyFails(t *testing.T) {
+	var hbCalls atomic.Int32
+	var mu sync.Mutex
+	var sawNonEmptyHash bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case tokenPath:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(tokenResponse{Data: struct {
+				Token string `json:"token"`
+			}{Token: "jwt-1"}})
+		case heartbeatPath:
+			hbCalls.Add(1)
+			var req heartbeatRequest
+			if r.ContentLength != 0 {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+			}
+			mu.Lock()
+			if req.AppliedPolicyHash != "" {
+				sawNonEmptyHash = true
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			var hr heartbeatResponse
+			hr.Data.PolicyHash = "hash-1"
+			_ = json.NewEncoder(w).Encode(hr)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{
+		APIBase:            srv.URL,
+		Namespace:          "vdi-brice",
+		Name:               "session-test",
+		Secret:             "s3cr3t",
+		ApplyDesktopConfig: func(DesktopConfig) error { return fmt.Errorf("selkiesconfig apply failed") },
+		interval:           10 * time.Millisecond,
+	}
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, cfg)
+		close(done)
+	}()
+	waitFor(t, func() bool { return hbCalls.Load() >= 3 })
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sawNonEmptyHash {
+		t.Fatal("expected appliedPolicyHash to never be sent when ApplyDesktopConfig always fails")
 	}
 }

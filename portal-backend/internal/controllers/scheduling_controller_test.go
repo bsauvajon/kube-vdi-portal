@@ -497,7 +497,7 @@ func TestReconcilePreemption_StopsSessionAfterDeadlinePasses(t *testing.T) {
 }
 
 func TestCurrentPriorityClassAt(t *testing.T) {
-	businessTime := time.Date(2026, 6, 22, 10, 0, 0, 0, time.UTC) // Monday 10:00 UTC
+	businessTime := time.Date(2026, 6, 22, 10, 0, 0, 0, time.UTC)    // Monday 10:00 UTC
 	nonBusinessTime := time.Date(2026, 6, 22, 20, 0, 0, 0, time.UTC) // Monday 20:00 UTC
 
 	if got := CurrentPriorityClassAt(businessTime); got != "vdi-batch-normal" {

@@ -295,4 +295,3 @@ func TestHandleTunnelToken_BootstrapAuth(t *testing.T) {
 	}
 	resp.Body.Close()
 }
-

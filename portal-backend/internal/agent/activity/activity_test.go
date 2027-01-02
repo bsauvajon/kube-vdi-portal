@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,6 +250,49 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after context cancel")
+	}
+}
+
+// Chantier 1 review M3: the detectors target the configured guest login.
+func TestRun_UsesConfiguredUsername(t *testing.T) {
+	orig := execCommandContext
+	t.Cleanup(func() { execCommandContext = orig })
+
+	var sudoArgvs [][]string
+	execCommandContext = func(ctx context.Context, name string, args ...string) *exec.Cmd {
+		if name == "sudo" {
+			sudoArgvs = append(sudoArgvs, append([]string{name}, args...))
+		}
+		return exec.CommandContext(ctx, "true")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		Run(ctx, Config{
+			APIBase:  "http://127.0.0.1:1",
+			UserID:   "brice",
+			Name:     "session-test",
+			Username: "alice",
+			Client:   &http.Client{Timeout: 50 * time.Millisecond},
+			interval: 5 * time.Millisecond,
+		})
+		close(done)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	<-done
+
+	if len(sudoArgvs) == 0 {
+		t.Fatal("expected the terminal detectors to run at least once")
+	}
+	for _, argv := range sudoArgvs {
+		if len(argv) < 3 || argv[1] != "-u" || argv[2] != "alice" {
+			t.Errorf("expected sudo -u alice, got %v", argv)
+		}
 	}
 }
 

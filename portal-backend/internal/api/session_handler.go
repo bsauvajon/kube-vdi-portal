@@ -16,12 +16,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/retry"
 
+	"kube-vdi/backend/internal/desktop/selkies"
 	"kube-vdi/backend/internal/security"
 	"kube-vdi/backend/pkg/apis/vdi/v1alpha1"
 	"kube-vdi/backend/pkg/gvr"
@@ -73,7 +75,7 @@ func generateMockAgentSecret() string {
 	return hex.EncodeToString(b)
 }
 
-// Helper to deep copy map structures to prevent concurrent read/write map panics
+// copyMap copies nested maps so callers can safely mutate a session snapshot.
 func copyMap(src map[string]interface{}) map[string]interface{} {
 	if src == nil {
 		return nil
@@ -86,6 +88,16 @@ func copyMap(src map[string]interface{}) map[string]interface{} {
 			dst[k] = v
 		}
 	}
+	return dst
+}
+
+// copyMockSessionForResponse snapshots a mock session for frontend responses.
+// selkiesMasterToken is stored on the mock session map for the heartbeat mock
+// path only and must never reach any frontend-facing response (same rule as
+// status.desktopStack never carrying the token in live mode).
+func copyMockSessionForResponse(src map[string]interface{}) map[string]interface{} {
+	dst := copyMap(src)
+	delete(dst, "selkiesMasterToken")
 	return dst
 }
 
@@ -122,7 +134,7 @@ var store = &mockStorage{
 	agentSecrets:  make(map[string]string),
 	profiles: map[string]map[string]interface{}{
 		"cuda-python-scientific": {
-			"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+			"image":       "registry.local/vdi/base-debian:latest",
 			"displayName": "Environnement Deep Learning GPU",
 			"description": "Ubuntu VDI with CUDA runtime, Python, and PyTorch",
 			"defaultResources": map[string]interface{}{
@@ -132,7 +144,7 @@ var store = &mockStorage{
 			},
 		},
 		"golang-dev-standard": {
-			"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+			"image":       "registry.local/vdi/base-debian:latest",
 			"displayName": "Base Go & Docker Dev Tools",
 			"description": "Ubuntu VDI with Go 1.22 compiler, git, and make",
 			"defaultResources": map[string]interface{}{
@@ -141,7 +153,7 @@ var store = &mockStorage{
 			},
 		},
 		"light-python-dev": {
-			"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+			"image":       "registry.local/vdi/base-debian:latest",
 			"displayName": "Lightweight Python Dev",
 			"description": "Standard base VM with Python 3.10",
 			"defaultResources": map[string]interface{}{
@@ -252,6 +264,21 @@ func CreateVdiSession(c *gin.Context) {
 			"error": gin.H{
 				"code":    "INVALID_USER_ID",
 				"message": "L'identifiant utilisateur fourni est invalide.",
+			},
+		})
+		return
+	}
+
+	// Chantier 1: fail-closed guest identity validation. The VM account is
+	// named after the real login (username) with the IdP's uid/gid; a
+	// reserved name or an out-of-range uid/gid is refused before any CRD is
+	// created.
+	uid, gid := security.UserPosixIDs(c)
+	if err := security.ValidateGuestIdentity(username, uid, gid); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": gin.H{
+				"code":    "INVALID_IDENTITY",
+				"message": err.Error(),
 			},
 		})
 		return
@@ -463,20 +490,23 @@ func CreateVdiSession(c *gin.Context) {
 		gpu := tierRes.GPU
 
 		store.mu.Lock()
-		store.sessions[namespace+"/"+req.Name] = map[string]interface{}{
+		mockSession := map[string]interface{}{
 			"id":           req.Name,
 			"user":         userId,
 			"username":     username,
 			"displayName":  req.Name,
 			"profileName":  req.ProfileName,
 			"resourceTier": canonicalTier,
+			"desktopStack": "selkies",
 			"resources": map[string]interface{}{
 				"cpu": cpu,
 				"ram": ram,
 				"gpu": gpu,
 			},
-			"status": v1alpha1.VdiSessionStatusPending,
+			"status":             v1alpha1.VdiSessionStatusPending,
+			"selkiesMasterToken": "mock-selkies-master-" + uuid.NewString(),
 		}
+		store.sessions[namespace+"/"+req.Name] = mockSession
 		store.agentSecrets[namespace+"/"+req.Name] = generateMockAgentSecret()
 		store.mu.Unlock()
 
@@ -586,7 +616,7 @@ func GetVdiSessions(c *gin.Context) {
 		for _, sess := range store.sessions {
 			// Align response: only return sessions belonging to the requesting user
 			if sessUser, ok := sess["user"].(string); ok && sessUser == userId {
-				sessions = append(sessions, copyMap(sess))
+				sessions = append(sessions, copyMockSessionForResponse(sess))
 			}
 		}
 		store.mu.RUnlock()
@@ -703,11 +733,9 @@ func setSessionRunningState(c *gin.Context, targetRunning bool, targetStatus str
 		if targetRunning {
 			newSess["ip"] = "127.0.0.1"
 			newSess["vncPort"] = int64(8443)
-			newSess["vncToken"] = "mock-vnc-token-12345"
 		} else {
 			delete(newSess, "ip")
 			delete(newSess, "vncPort")
-			delete(newSess, "vncToken")
 		}
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
@@ -837,7 +865,6 @@ func RestartVdiSession(c *gin.Context) {
 		newSess["running"] = true
 		newSess["ip"] = "127.0.0.1"
 		newSess["vncPort"] = int64(8443)
-		newSess["vncToken"] = "mock-vnc-token-12345"
 		store.sessions[namespace+"/"+name] = newSess
 		store.mu.Unlock()
 
@@ -1218,7 +1245,7 @@ func GetVdiSessionStatus(c *gin.Context) {
 			c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"code": "NOT_FOUND", "message": "Session introuvable."}})
 			return
 		}
-		result["session"] = sess
+		result["session"] = copyMockSessionForResponse(sess)
 		result["events"] = []gin.H{}
 		result["note"] = "Mode mock — aucune VM réelle en cours d'exécution."
 	}
@@ -1311,6 +1338,43 @@ func GenerateVncSessionToken(c *gin.Context) {
 			return
 		}
 
+		// Selkies only: provision a per-console session token before
+		// registering the visual token. Any failure must leave the visual
+		// token unregistered.
+		var selkiesToken string
+		ip, _, _ := unstructured.NestedString(session.Object, "status", "ip")
+		port, _, _ := unstructured.NestedInt64(session.Object, "status", "vncPort")
+		master, err := resolveSelkiesMasterToken(ctx, namespace, name)
+		if err != nil || ip == "" || port == 0 || master == "" {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{
+					"code":    "DESKTOP_NOT_READY",
+					"message": "Le bureau Selkies de la session n'est pas prêt.",
+				},
+			})
+			return
+		}
+		selkiesToken, err = generateSelkiesSessionToken()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "INTERNAL_ERROR",
+					"message": "Erreur lors de la génération du jeton de sécurité.",
+				},
+			})
+			return
+		}
+		if err := newSelkiesClient(ip, port, master, selkiesSubfolder(name)).SetTokens(ctx, map[string]selkies.Token{selkiesToken: {Role: "controller"}}); err != nil {
+			slog.Error("selkies token provisioning failed", "namespace", namespace, "session", name, "error", err)
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error": gin.H{
+					"code":    "DESKTOP_NOT_READY",
+					"message": "Le bureau Selkies de la session n'est pas prêt.",
+				},
+			})
+			return
+		}
+
 		// Generate secure random token
 		b := make([]byte, 16)
 		if _, err := rand.Read(b); err != nil {
@@ -1327,10 +1391,12 @@ func GenerateVncSessionToken(c *gin.Context) {
 		// Register in token verifier
 		TokenVerifier.RegisterVisualToken(token, userId, name, 60*time.Second)
 
+		data := gin.H{
+			"token":        token,
+			"selkiesToken": selkiesToken,
+		}
 		c.JSON(http.StatusOK, gin.H{
-			"data": gin.H{
-				"token": token,
-			},
+			"data": data,
 		})
 	} else {
 		// Mock Mode
@@ -1383,13 +1449,26 @@ func GenerateVncSessionToken(c *gin.Context) {
 		}
 		token := "mock-vnc-token-" + hex.EncodeToString(b)
 
+		selkiesToken, err := generateSelkiesSessionToken()
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": gin.H{
+					"code":    "INTERNAL_ERROR",
+					"message": "Erreur lors de la génération du jeton de sécurité.",
+				},
+			})
+			return
+		}
+
 		// Register in token verifier
 		TokenVerifier.RegisterVisualToken(token, userId, name, 60*time.Second)
 
+		data := gin.H{
+			"token":        token,
+			"selkiesToken": selkiesToken,
+		}
 		c.JSON(http.StatusOK, gin.H{
-			"data": gin.H{
-				"token": token,
-			},
+			"data": data,
 		})
 	}
 }

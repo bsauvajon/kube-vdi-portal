@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,14 +11,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/gorilla/websocket"
 	"k8s.io/client-go/dynamic"
 )
 
@@ -30,11 +25,14 @@ var (
 	crossClusterMode bool
 )
 
-// sharedVncTransport is reused across all same-cluster VNC proxy requests so
-// that HTTP keep-alive connections to a given VMI's KasmVNC port are pooled
+// sharedVncTransport is reused across all same-cluster desktop proxy requests
+// so that HTTP keep-alive connections to a given VMI's Selkies port are pooled
 // instead of each request opening a brand-new TCP+TLS connection per asset.
 var sharedVncTransport = &http.Transport{
 	TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	// Never negotiate compression on the proxy's own behalf: Selkies streams
+	// WebCodecs/JSON that must pass through byte-for-byte.
+	DisableCompression: true,
 }
 
 func SetDynamicClient(c dynamic.Interface) {
@@ -49,7 +47,7 @@ func SetGetMockSession(f func(namespace, name string) (map[string]interface{}, b
 	getMockSession = f
 }
 
-// SetCrossClusterMode toggles whether HijackVncConnection dials the VM
+// SetCrossClusterMode toggles whether the desktop proxy dials the VM
 // through the reverse tunnel (DialSession) instead of directly — set once
 // at startup from cmd/server/main.go, mirroring api.CrossClusterModeEnabled()
 // so both packages agree on whether cross-cluster mode is active (Task 7
@@ -91,8 +89,8 @@ func newTunnelSessionID(name string) string {
 // tunnelNetConn adapts the io.ReadWriteCloser returned by DialSession into a
 // net.Conn so a tunneled session can be used as the transport for both the
 // reverse-proxy's http.Transport.DialContext and the websocket dialer's
-// NetDialContext — letting both branches TLS-handshake and speak to KasmVNC
-// exactly as they would over a direct dial.
+// NetDialContext — letting the Selkies proxy TLS-handshake and talk to the
+// guest exactly as it would over a direct dial.
 //
 // Deadline methods are deliberately no-ops: the underlying tunnel stream has
 // no per-operation timeout support (a documented, accepted trade-off — see
@@ -113,15 +111,10 @@ type tunnelAddr struct{}
 func (tunnelAddr) Network() string { return "tunnel" }
 func (tunnelAddr) String() string  { return "tunnel" }
 
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
-}
-
-// HijackVncConnection handles WebSocket upgrading and raw proxying to VM KasmVNC.
+// HijackVncConnection handles the browser console requests (HTTP assets and
+// WebSocket) by proxying them to the VM's Selkies server. Selkies is the only
+// desktop stack: authentication is carried by the browser's selkies_token
+// cookie, which the Selkies proxy forwards untouched.
 func HijackVncConnection(c *gin.Context) {
 	userIdVal, exists := c.Get("userId")
 	if !exists {
@@ -145,8 +138,6 @@ func HijackVncConnection(c *gin.Context) {
 	}
 
 	name := c.Param("id")
-
-	liveClient := getDynamicClient()
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
 	defer cancel()
@@ -207,221 +198,5 @@ func HijackVncConnection(c *gin.Context) {
 		return
 	}
 
-	// Verify Token: status.vncToken exists. VNC-specific requirement, so it
-	// is enforced here rather than inside the shared resolver.
-	if target.VncToken == "" {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error": gin.H{
-				"code":    "VNC_TOKEN_NOT_FOUND",
-				"message": "VNC session token is not configured.",
-			},
-		})
-		return
-	}
-
-	ipAddress := target.IP
-	vncPort := target.VncPort
-	vncToken := target.VncToken
-
-	// Validate VNC Port ranges
-	if vncPort < 1 || vncPort > 65535 {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"error": gin.H{
-				"code":    "INVALID_VNC_PORT",
-				"message": fmt.Sprintf("VDI VNC port is out of range: %d.", vncPort),
-			},
-		})
-		return
-	}
-
-	// If it is a standard HTTP request (not a WebSocket upgrade), act as a secure reverse proxy
-	if !c.IsWebsocket() {
-		targetURLStr := fmt.Sprintf("https://%s:%d", ipAddress, vncPort)
-		target, err := url.Parse(targetURLStr)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": gin.H{
-					"code":    "PROXY_ERROR",
-					"message": "Failed to parse target VNC URL.",
-				},
-			})
-			return
-		}
-
-		prefix := fmt.Sprintf("/api/v1/vdi-sessions/%s/vnc", name)
-		originalPath := c.Request.URL.Path
-
-		// Redirect to path with trailing slash if requested without one to ensure correct relative path resolution of assets.
-		// Use StatusFound (302) instead of StatusMovedPermanently (301) to prevent the browser from caching the redirect URL,
-		// and preserve the full raw query parameter string.
-		if originalPath == prefix {
-			queryStr := c.Request.URL.RawQuery
-			if queryStr != "" {
-				queryStr = "?" + queryStr
-			}
-			c.Redirect(http.StatusFound, prefix+"/"+queryStr)
-			return
-		}
-
-		proxy := httputil.NewSingleHostReverseProxy(target)
-		if liveClient != nil && getCrossClusterMode() {
-			// Cross-cluster mode (AD-1..AD-3): the portal backend has no
-			// network route to the workload cluster, so dial through the
-			// kube-vdi-workload-agent's reverse tunnel instead of a direct
-			// TCP connection. Certificate verification is still skipped:
-			// KasmVNC presents the same self-signed certificate regardless
-			// of which network path reaches it.
-			tunnelSessionID := newTunnelSessionID(name)
-			proxy.Transport = &http.Transport{
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					stream, err := DialSession(tunnelSessionID, ipAddress, vncPort)
-					if err != nil {
-						return nil, err
-					}
-					return tunnelNetConn{stream}, nil
-				},
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			}
-		} else {
-			// Same-cluster mode: this proxy dials the VM's cluster-internal
-			// IP directly. Certificate verification is skipped because
-			// trust here comes from NetworkPolicy-enforced network position
-			// (only this namespace's own pods can reach the VM's IP at
-			// all), not from the TLS chain. Reuse the shared, pooled
-			// transport rather than a fresh one per request.
-			proxy.Transport = sharedVncTransport
-		}
-
-		proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-			slog.Error("kasmvnc-proxy: dial/transport error", "error", err, "path", r.URL.Path)
-			w.WriteHeader(http.StatusBadGateway)
-		}
-
-		// Adjust the request URL to match the target and add Authorization headers
-		c.Request.Header.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("kasm-user:%s", vncToken))))
-		c.Request.Host = target.Host
-
-		// KasmVNC rejects (401) any request whose Referer path isn't its own
-		// root: the browser's Referer on asset sub-requests is the portal's
-		// own /api/v1/vdi-sessions/{id}/vnc page, which KasmVNC treats as
-		// untrusted. Drop it so KasmVNC sees no Referer at all, matching the
-		// direct-navigation request (no Referer) that already succeeds.
-		c.Request.Header.Del("Referer")
-
-		// Strip the /api/v1/vdi-sessions/{name}/vnc prefix so KasmVNC receives clean paths.
-		if originalPath == prefix+"/" {
-			c.Request.URL.Path = "/"
-		} else if strings.HasPrefix(originalPath, prefix+"/") {
-			c.Request.URL.Path = strings.TrimPrefix(originalPath, prefix)
-		}
-
-		// Serve using the reverse proxy, wrapping c.Writer to avoid Gin's CloseNotify panic in unit tests
-		type plainResponseWriter struct {
-			http.ResponseWriter
-		}
-		proxy.ServeHTTP(plainResponseWriter{c.Writer}, c.Request)
-		return
-	}
-
-	// Upgrade the browser connection to WebSocket
-	upgrader.Subprotocols = websocket.Subprotocols(c.Request)
-	wsClient, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil {
-		slog.Error("VNC Proxy upgrade failed", "error", err)
-		return
-	}
-	defer wsClient.Close()
-
-	// Dial the target VM KasmVNC server; forward the original path so /websockify etc. reach the right endpoint
-	wsPath := strings.TrimPrefix(c.Request.URL.Path, fmt.Sprintf("/api/v1/vdi-sessions/%s/vnc", name))
-	if wsPath == "" {
-		wsPath = "/"
-	}
-	targetURL := fmt.Sprintf("wss://%s:%d%s", ipAddress, vncPort, wsPath)
-	dialer := websocket.Dialer{
-		TLSClientConfig:  &tls.Config{InsecureSkipVerify: true},
-		HandshakeTimeout: 5 * time.Second,
-	}
-
-	// Prepare basic authorization header for KasmVNC user authentication
-	auth := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("kasm-user:%s", vncToken)))
-	headers := http.Header{}
-	headers.Set("Authorization", "Basic "+auth)
-	// KasmVNC requires Sec-WebSocket-Origin to pass its websocket validation checks
-	headers.Set("Origin", fmt.Sprintf("https://%s:%d", ipAddress, vncPort))
-	if len(upgrader.Subprotocols) > 0 {
-		headers.Set("Sec-WebSocket-Protocol", strings.Join(upgrader.Subprotocols, ", "))
-	}
-
-	if liveClient != nil && getCrossClusterMode() {
-		// Cross-cluster mode: route the websocket dial through the tunnel
-		// (AD-1..AD-3). NetDialContext lets gorilla/websocket still perform
-		// its own TLS handshake and websocket upgrade exactly as it would
-		// over a direct dial, just over the tunneled net.Conn.
-		tunnelSessionID := newTunnelSessionID(name)
-		dialer.NetDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			stream, err := DialSession(tunnelSessionID, ipAddress, vncPort)
-			if err != nil {
-				return nil, err
-			}
-			return tunnelNetConn{stream}, nil
-		}
-	}
-
-	wsTarget, _, err := dialer.Dial(targetURL, headers)
-	if err != nil {
-		slog.Error("Failed to dial KasmVNC target", "url", targetURL, "error", err)
-		// Send error to client before closing connection
-		_ = wsClient.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "Failed to dial KasmVNC target"), time.Now().Add(1*time.Second))
-		return
-	}
-	defer wsTarget.Close()
-
-	// Proxy traffic bidirectionally
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	var closeOnce sync.Once
-	closeConns := func() {
-		closeOnce.Do(func() {
-			_ = wsClient.Close()
-			_ = wsTarget.Close()
-		})
-	}
-
-	// Browser -> VM KasmVNC
-	go func() {
-		defer wg.Done()
-		defer closeConns()
-		for {
-			mt, message, err := wsClient.ReadMessage()
-			if err != nil {
-				return
-			}
-			_ = wsTarget.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			err = wsTarget.WriteMessage(mt, message)
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	// VM KasmVNC -> Browser
-	go func() {
-		defer wg.Done()
-		defer closeConns()
-		for {
-			mt, message, err := wsTarget.ReadMessage()
-			if err != nil {
-				return
-			}
-			_ = wsClient.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			err = wsClient.WriteMessage(mt, message)
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	wg.Wait()
+	hijackSelkiesConnection(c, target)
 }

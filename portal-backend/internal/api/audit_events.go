@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,12 +27,17 @@ const (
 	inVmEventClipboard     = "clipboard"
 	inVmEventExec          = "exec"
 	inVmEventShellFallback = "shell_fallback"
+	inVmEventRecording     = "recording"
 
 	// maxInVmEventsPerHeartbeat caps how many guest events one heartbeat
 	// may carry; the rest are dropped (never queued server-side).
 	maxInVmEventsPerHeartbeat = 100
 	// maxInVmFieldLen truncates every guest text field.
 	maxInVmFieldLen = 512
+	// maxInVmMimeLen bounds the clipboard MIME type string.
+	maxInVmMimeLen = 128
+	// maxInVmDurationS bounds a recording's reported duration (7 days).
+	maxInVmDurationS = 7 * 24 * 3600
 	// maxInVmClockSkew bounds acceptable event timestamps around now;
 	// anything older/newer is dropped as forged or garbage.
 	maxInVmClockSkew = 24 * time.Hour
@@ -45,6 +51,10 @@ type ValidatedInVmEvent struct {
 	Direction string
 	Bytes     int64
 	Mimes     int
+	MimeType  string
+	Action    string
+	Filename  string
+	DurationS float64
 	Binary    string
 	Argv      string
 	UID       int64
@@ -65,6 +75,10 @@ type rawInVmEvent struct {
 	Direction string    `json:"direction"`
 	Bytes     int64     `json:"bytes"`
 	Mimes     int       `json:"mimes"`
+	MimeType  string    `json:"mimeType"`
+	Action    string    `json:"action"`
+	Filename  string    `json:"filename"`
+	DurationS float64   `json:"durationSeconds"`
 	Binary    string    `json:"binary"`
 	Argv      string    `json:"argv"`
 	UID       int64     `json:"uid"`
@@ -119,6 +133,24 @@ func sanitizeInVmEvent(r rawInVmEvent, namespace, name, userID string, now time.
 		if r.Direction != "in" && r.Direction != "out" {
 			return ValidatedInVmEvent{}, false
 		}
+		if len(r.MimeType) > maxInVmMimeLen {
+			return ValidatedInVmEvent{}, false
+		}
+	case inVmEventRecording:
+		if r.Action != "start" && r.Action != "stop" {
+			return ValidatedInVmEvent{}, false
+		}
+		base := filepath.Base(strings.TrimSpace(r.Filename))
+		if base == "" || base == "." || base == "/" || len(base) > maxInVmFieldLen {
+			return ValidatedInVmEvent{}, false
+		}
+		r.Filename = base
+		if r.DurationS < 0 || r.DurationS > maxInVmDurationS {
+			return ValidatedInVmEvent{}, false
+		}
+		if r.Bytes < 0 {
+			return ValidatedInVmEvent{}, false
+		}
 	case inVmEventExec:
 		if strings.TrimSpace(r.Binary) == "" {
 			return ValidatedInVmEvent{}, false
@@ -151,6 +183,10 @@ func sanitizeInVmEvent(r rawInVmEvent, namespace, name, userID string, now time.
 		Direction: truncInVm(r.Direction),
 		Bytes:     r.Bytes,
 		Mimes:     r.Mimes,
+		MimeType:  truncInVm(r.MimeType),
+		Action:    truncInVm(r.Action),
+		Filename:  truncInVm(r.Filename),
+		DurationS: r.DurationS,
 		Binary:    truncInVm(r.Binary),
 		Argv:      truncInVm(r.Argv),
 		UID:       r.UID,
@@ -211,6 +247,10 @@ func logInVmEvent(v ValidatedInVmEvent) {
 		"direction", v.Direction,
 		"bytes", v.Bytes,
 		"mimes", v.Mimes,
+		"mimeType", v.MimeType,
+		"action", v.Action,
+		"filename", v.Filename,
+		"durationSeconds", v.DurationS,
 		"binary", v.Binary,
 		"argv", v.Argv,
 		"uid", v.UID,

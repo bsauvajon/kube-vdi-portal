@@ -172,7 +172,14 @@ func generateProvisionerScript(envVariables map[string]string, aptPackages, pipP
 				return "", err
 			}
 		}
+		// The guest's /tmp is a tmpfs capped at half the VM's RAM (~1 GiB),
+		// too small for pip to stage multi-hundred-MB wheels (torch's CUDA
+		// stack alone is ~3.5 GiB): point TMPDIR at the resized root disk
+		// instead and remove the staging directory once install completes.
+		b.WriteString("export TMPDIR=/var/tmp/pip-tmp\n")
+		b.WriteString("mkdir -p \"$TMPDIR\"\n")
 		fmt.Fprintf(&b, "pip3 install --no-cache-dir --break-system-packages %s\n", strings.Join(pipPackages, " "))
+		b.WriteString("rm -rf \"$TMPDIR\"\n")
 	}
 
 	// Environment variables: persisted into the guest's /etc/environment so
@@ -229,8 +236,21 @@ users:
       - %s
 
 ssh_pwauth: false
+
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
 `, sshPublicKey)
 }
+
+// customDiskSize is the virtual disk size given to the customization guest.
+// The base image disk is 5 GiB, too small for realistic recipes (firefox-esr
+// plus a pip package such as torch and its CUDA wheels already exceed 4 GiB
+// installed). Packer resizes the extracted qcow2 to this size before boot,
+// then cloud-init's growpart/resize_rootfs (generateUserData) expands the
+// rootfs inside the guest before the provisioner runs.
+const customDiskSize = "20480M"
 
 // generateSSHKeyPair generates a fresh ed25519 keypair for a single
 // customization build's Packer SSH provisioner connection. Returns the
@@ -287,6 +307,7 @@ source "qemu" "customize" {
   iso_checksum   = "none"
   disk_image       = true
   format           = "qcow2"
+  disk_size        = %q
   disk_compression = true
   accelerator      = %q
   headless         = true
@@ -317,7 +338,7 @@ build {
     execute_command = "sudo -S -E sh -c '{{ .Vars }} bash {{ .Path }}'"
   }
 }
-`, diskPath, accelerator, outputDir, containerDiskFilename), nil
+`, diskPath, customDiskSize, accelerator, outputDir, containerDiskFilename), nil
 }
 
 func (c *ImageController) ReconcileBuildJob(ctx context.Context, namespace, name string) error {

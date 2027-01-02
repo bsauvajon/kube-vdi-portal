@@ -1,4 +1,4 @@
-# Builds the KasmVNC-enabled base image used by VdiProfile (base-debian).
+# Builds the Selkies-enabled base image used by VdiProfile (base-debian).
 # `packer build packer/base-image.pkr.hcl` produces a qcow2 artifact under
 # var.output_directory — identical in local dev and CI/prod. Pushing the
 # result into a registry is environment-specific and lives outside this
@@ -46,6 +46,8 @@ build {
   provisioner "shell" {
     script            = "scripts/provision.sh"
     execute_command   = "sudo -S -E sh -c '{{ .Vars }} bash {{ .Path }}'"
-    environment_vars  = ["KASMVNC_DEB_URL=${var.kasmvnc_deb_url}"]
+    environment_vars  = [
+      "SELKIES_VERSION=${var.selkies_version}",
+    ]
   }
 }

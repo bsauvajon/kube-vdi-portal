@@ -105,6 +105,14 @@ func (c *BatchController) reconcileBatchJobAt(ctx context.Context, namespace, na
 
 	spec := readBatchJobSpec(batchJob)
 
+	// Chantier 1: defense-in-depth re-validation of the guest identity (the
+	// API already rejects reserved names/ids, but the CRD can be edited
+	// out-of-band). On violation the VMI is never created and the job moves
+	// to Failed with an explicit summary.
+	if err := security.ValidateGuestIdentity(spec.Username, spec.UID, spec.GID); err != nil {
+		return c.markTerminal(ctx, namespace, batchJob, "Failed", fmt.Sprintf("Identité invalide : %v", err), now)
+	}
+
 	// Planification différée : si scheduledAt est dans le futur, ne pas
 	// créer le VMI et maintenir le statut Scheduled.
 	if spec.ScheduledAt != nil && now.Before(*spec.ScheduledAt) {
@@ -303,6 +311,7 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 
 	userData, err := buildBatchCloudInitUserData(batchCloudInitOptions{
 		JobName:       name,
+		Username:      spec.Username,
 		HomeMountPath: fmt.Sprintf("/home/%s", spec.Username),
 		NfsServerAddr: c.NfsServerAddr,
 		NfsExportPath: filepath.Join("/users", spec.Username),
@@ -310,7 +319,7 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 		UID:           spec.UID,
 		GID:           spec.GID,
 		LogPath:       DefaultBatchLogPath,
-		EnvLines:      c.batchEnvLines(ctx, namespace, name, spec, agentSecret),
+		AgentEnvLines: c.batchEnvLines(ctx, namespace, name, spec, agentSecret),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to build batch cloud-init userData: %w", err)
@@ -356,7 +365,7 @@ func (c *BatchController) createBatchVmi(ctx context.Context, namespace, name st
 // batchEnvLines are the /etc/vdi-env lines a headless batch VMI's agent
 // needs. AGENT_SECRET/VDI_SESSION_NAMESPACE/VDI_SESSION_NAME are mandatory -
 // cmd/kube-vdi-agent/main.go's loadConfig() errors out otherwise and the
-// logstream leg never starts. There is deliberately no VDI_VNC_TOKEN, no
+// logstream leg never starts. There is deliberately no desktop account token, no
 // DISPLAY/XAUTHORITY: none of that makes sense on a headless VMI.
 func (c *BatchController) batchEnvLines(ctx context.Context, namespace, name string, spec batchJobSpec, agentSecretValue string) []string {
 	return []string{
@@ -367,7 +376,7 @@ func (c *BatchController) batchEnvLines(ctx context.Context, namespace, name str
 		fmt.Sprintf("VDI_USER_ID=%q", spec.User),
 		fmt.Sprintf("VDI_USERNAME=%q", spec.Username),
 		// Switches the agent into headless mode (cmd/kube-vdi-agent/main.go):
-		// no KasmVNC, no activity leg, logstream leg active.
+		// no desktop, no activity leg, logstream leg active.
 		`VDI_BATCH_MODE="true"`,
 		fmt.Sprintf("VDI_BATCH_LOG_PATH=%q", DefaultBatchLogPath),
 	}

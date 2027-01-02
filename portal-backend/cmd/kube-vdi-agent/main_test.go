@@ -3,9 +3,14 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"kube-vdi/backend/internal/agent/audit"
+	"kube-vdi/backend/internal/agent/heartbeat"
 	"kube-vdi/backend/internal/agent/logstream"
+	"kube-vdi/backend/internal/agent/selkiesconfig"
 )
 
 func TestLoadConfig_RequiresIdentityEnv(t *testing.T) {
@@ -23,6 +28,7 @@ func TestLoadConfig_DefaultsAPIBase(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -36,11 +42,8 @@ func TestLoadConfig_DefaultsAPIBase(t *testing.T) {
 	if cfg.Heartbeat.Namespace != "vdi-brice" || cfg.Heartbeat.Name != "session-test" || cfg.Heartbeat.Secret != "s3cr3t" {
 		t.Errorf("unexpected identity in config: %+v", cfg.Heartbeat)
 	}
-	if cfg.Heartbeat.ApplyClipboard == nil {
-		t.Error("expected ApplyClipboard to be wired")
-	}
-	if cfg.Heartbeat.ApplyKasmConfig == nil {
-		t.Error("expected ApplyKasmConfig to be wired on a desktop VMI (AD-4)")
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Error("expected ApplyDesktopConfig to be wired on a desktop VMI (AD-4)")
 	}
 	if cfg.BatchMode {
 		t.Error("expected BatchMode false when VDI_BATCH_MODE is unset")
@@ -52,6 +55,7 @@ func TestLoadConfig_CustomAPIBase(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "https://portal.internal")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -71,6 +75,7 @@ func TestLoadConfig_DesktopPopulatesActivity(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_API_BASE", "https://portal.internal")
 	t.Setenv("VDI_BATCH_MODE", "")
 
@@ -114,8 +119,8 @@ func TestLoadConfig_BatchModeDoesNotRequireUserID(t *testing.T) {
 	if !cfg.BatchMode {
 		t.Fatal("expected BatchMode true")
 	}
-	if cfg.Heartbeat.ApplyKasmConfig != nil {
-		t.Error("expected ApplyKasmConfig to stay unwired on a headless batch VMI (AD-4) - it has no KasmVNC to configure")
+	if cfg.Heartbeat.ApplyDesktopConfig != nil {
+		t.Error("expected ApplyDesktopConfig to stay unwired on a headless batch VMI (AD-4) - it has no desktop to configure")
 	}
 }
 
@@ -183,6 +188,7 @@ func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
 	t.Setenv("VDI_SESSION_NAME", "session-test")
 	t.Setenv("AGENT_SECRET", "s3cr3t")
 	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
 	t.Setenv("VDI_BATCH_MODE", "")
 
 	cfg, err := loadConfig()
@@ -191,6 +197,91 @@ func TestLoadConfig_DesktopWiresApplyGitAccess(t *testing.T) {
 	}
 	if cfg.Heartbeat.ApplyGitAccess == nil {
 		t.Error("expected ApplyGitAccess to be wired on a desktop VMI (CAP-25)")
+	}
+}
+
+// The desktop stack wires selkiesconfig and leaves the bootstrap config without
+// any secret (the master token arrives on the heartbeat).
+func TestLoadConfig_WiresSelkiesConfig(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Error("expected ApplyDesktopConfig to be wired")
+	}
+	if cfg.AuditReceiver == nil {
+		t.Fatal("expected Selkies audit webhook receiver wired")
+	}
+	if cfg.AuditReceiver.Addr != selkiesconfig.DefaultAddr {
+		t.Errorf("receiver Addr = %q, want %q", cfg.AuditReceiver.Addr, selkiesconfig.DefaultAddr)
+	}
+	if cfg.AuditReceiver.Buffer == nil {
+		t.Error("expected receiver Buffer wired")
+	}
+	if cfg.Heartbeat.EventsSource == nil {
+		t.Fatal("expected EventsSource wired to the audit buffer")
+	}
+	if tok := cfg.AuditReceiver.TokenSource(); tok != "" {
+		t.Errorf("expected empty bearer token before master is applied, got %q", tok)
+	}
+	// The buffer is the EventsSource: an event added to it must drain out.
+	cfg.AuditReceiver.Buffer.Add(audit.InVmEvent{Type: audit.EventClipboard})
+	if got := cfg.Heartbeat.EventsSource(); len(got) != 1 || got[0].Type != audit.EventClipboard {
+		t.Errorf("EventsSource = %+v, want buffered clipboard event", got)
+	}
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{PosixUID: 1000, PosixGID: 1000, Resolution: "1920x1080"}); err == nil {
+		t.Error("expected selkies apply to refuse a heartbeat without a master token")
+	}
+}
+
+func TestLoadConfig_SelkiesEventsSourceMergesExecAndWebhook(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	record := "type=SYSCALL msg=audit(1725638400.123:45): syscall=59 success=yes auid=1000 uid=1000 comm=\"ls\" exe=\"/usr/bin/ls\" key=\"vdi-exec\"\n" +
+		"type=CWD msg=audit(1725638400.123:45): cwd=\"/tmp\"\n" +
+		"type=EXECVE msg=audit(1725638400.123:45): argc=2 a0=\"ls\" a1=\"-la\"\n"
+	if err := os.WriteFile(logPath, []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VDI_AUDIT_LOG_PATH", logPath)
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "brice")
+	t.Setenv("VDI_BATCH_MODE", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.AuditReceiver == nil {
+		t.Fatal("expected Selkies audit receiver wired")
+	}
+	cfg.AuditReceiver.Buffer.Add(audit.InVmEvent{Type: audit.EventClipboard, Direction: "out", Bytes: 7, MimeType: "text/plain"})
+	events := cfg.Heartbeat.EventsSource()
+	var sawExec, sawClipboard bool
+	for _, e := range events {
+		switch e.Type {
+		case audit.EventExec:
+			if e.Binary == "ls" && e.Argv == "ls -la" {
+				sawExec = true
+			}
+		case audit.EventClipboard:
+			if e.Bytes == 7 && e.Direction == "out" {
+				sawClipboard = true
+			}
+		}
+	}
+	if !sawExec || !sawClipboard {
+		t.Fatalf("EventsSource = %+v, want both exec (auditd) and webhook clipboard", events)
 	}
 }
 
@@ -207,6 +298,9 @@ func TestLoadConfig_BatchModeDoesNotWireApplyGitAccess(t *testing.T) {
 	}
 	if cfg.Heartbeat.ApplyGitAccess != nil {
 		t.Error("expected ApplyGitAccess to stay unwired on a headless batch VMI (CAP-25) - it has no interactive user")
+	}
+	if cfg.AuditReceiver != nil {
+		t.Error("expected no Selkies audit receiver on a headless batch VMI")
 	}
 }
 
@@ -268,5 +362,90 @@ func TestMain_GitCredentialDispatch_RoutingPredicate(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("args=%v: routes to git-credential helper = %v, want %v", tc.args, got, tc.want)
 		}
+	}
+}
+
+// Chantier 1: on the desktop stack VDI_USERNAME is mandatory - the guest
+// account is named after it and there is no fallback.
+func TestLoadConfig_DesktopRequiresUsername(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "")
+	t.Setenv("VDI_BATCH_MODE", "")
+
+	if _, err := loadConfig(); err == nil {
+		t.Fatal("expected error when VDI_USERNAME is missing on the desktop stack")
+	}
+}
+
+// Chantier 1: the agent propagates VDI_USERNAME to the activity leg.
+func TestLoadConfig_PropagatesUsernameToActivity(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Activity.Username != "thomas" {
+		t.Errorf("Activity.Username = %q, want thomas", cfg.Activity.Username)
+	}
+}
+
+// Chantier 1 review M2: the binary must hand the guest login to
+// selkiesconfig.Apply. Without this the Selkies leg would verify (and run the
+// desktop as) the wrong account. The apply seam is stubbed so nothing touches
+// /etc or a real getent; the heartbeat payload carries a master token because
+// ApplyDesktopConfig short-circuits without one.
+func TestLoadConfig_PropagatesUsernameToSelkiesConfig(t *testing.T) {
+	t.Setenv("VDI_SESSION_NAMESPACE", "vdi-brice")
+	t.Setenv("VDI_SESSION_NAME", "session-test")
+	t.Setenv("AGENT_SECRET", "s3cr3t")
+	t.Setenv("VDI_USER_ID", "brice")
+	t.Setenv("VDI_USERNAME", "thomas")
+	t.Setenv("VDI_BATCH_MODE", "")
+
+	orig := applySelkiesConfig
+	t.Cleanup(func() { applySelkiesConfig = orig })
+
+	var got selkiesconfig.Config
+	var calls int
+	applySelkiesConfig = func(c selkiesconfig.Config) error {
+		calls++
+		got = c
+		return nil
+	}
+
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.Heartbeat.ApplyDesktopConfig == nil {
+		t.Fatal("expected ApplyDesktopConfig to be wired")
+	}
+	if err := cfg.Heartbeat.ApplyDesktopConfig(heartbeat.DesktopConfig{
+		PosixUID: 1001, PosixGID: 1001, Resolution: "1920x1080",
+		SelkiesMasterToken: "master-token",
+	}); err != nil {
+		t.Fatalf("ApplyDesktopConfig: %v", err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("expected exactly one selkiesconfig.Apply call, got %d", calls)
+	}
+	if got.Username != "thomas" {
+		t.Errorf("selkiesconfig.Config.Username = %q, want thomas", got.Username)
+	}
+	if got.HomeDir != "/home/thomas" {
+		t.Errorf("selkiesconfig.Config.HomeDir = %q, want /home/thomas", got.HomeDir)
+	}
+	if got.PosixUID != 1001 || got.PosixGID != 1001 {
+		t.Errorf("selkiesconfig.Config uid/gid = %d/%d, want 1001/1001", got.PosixUID, got.PosixGID)
 	}
 }

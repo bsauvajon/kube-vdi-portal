@@ -429,6 +429,9 @@ func TestGenerateProvisionerScript(t *testing.T) {
 		if !strings.Contains(script, "pip3 install --no-cache-dir --break-system-packages numpy") {
 			t.Errorf("Expected pip3 install command in script, got %q", script)
 		}
+		if !strings.Contains(script, "export TMPDIR=/var/tmp/pip-tmp") {
+			t.Errorf("Expected pip staging directory on the root disk (TMPDIR), got %q", script)
+		}
 	})
 
 	t.Run("env variables", func(t *testing.T) {
@@ -489,6 +492,9 @@ func TestGenerateUserData(t *testing.T) {
 	if !strings.Contains(userData, "ssh_pwauth: false") {
 		t.Errorf("Expected password auth disabled in user-data, got %q", userData)
 	}
+	if !strings.Contains(userData, "growpart:") || !strings.Contains(userData, "resize_rootfs: true") {
+		t.Errorf("Expected cloud-init growpart/resize_rootfs in user-data, got %q", userData)
+	}
 }
 
 func TestGenerateSSHKeyPair(t *testing.T) {
@@ -523,6 +529,9 @@ func TestGeneratePackerTemplate(t *testing.T) {
 		}
 		if !strings.Contains(tmpl, "disk_image       = true") {
 			t.Errorf("Expected disk_image = true, got %q", tmpl)
+		}
+		if !strings.Contains(tmpl, `disk_size        = "20480M"`) {
+			t.Errorf("Expected the customization disk to be resized to %s, got %q", customDiskSize, tmpl)
 		}
 		if !strings.Contains(tmpl, `output_directory = "/workspace/packer-output"`) {
 			t.Errorf("Expected the given output_directory, got %q", tmpl)

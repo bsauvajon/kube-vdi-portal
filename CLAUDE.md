@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this project is
 
-Kube-VDI is a self-service portal for provisioning isolated virtual desktop environments (VDI) in a Kubernetes cluster. Users can create/start/stop KubeVirt-backed VMs (KasmWeb desktops), build custom container images via Kaniko, run batch GPU jobs, and manage user secrets. The backend connects to Kubernetes via `client-go` dynamic client; when no kubeconfig is available it falls back to an in-process mock store.
+Kube-VDI is a self-service portal for provisioning isolated virtual desktop environments (VDI) in a Kubernetes cluster. Users can create/start/stop KubeVirt-backed VMs (Selkies desktops), build custom container images via Kaniko, run batch GPU jobs, and manage user secrets. The backend connects to Kubernetes via `client-go` dynamic client; when no kubeconfig is available it falls back to an in-process mock store.
 
 ## Development workflow (mandatory)
 

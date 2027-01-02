@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	// EventClipboard is a clipboard operation observed via KasmVNC's DLP
-	// log. Carries direction + size only, never the pasted content.
+	// EventClipboard is a clipboard operation observed via the Selkies audit
+	// webhook. Carries direction + size only, never the pasted content.
 	EventClipboard = "clipboard"
 	// EventExec is an execve observed via auditd. Only collected when
 	// auditd is active; trustworthy against a non-root desktop user.
@@ -25,6 +25,9 @@ const (
 	// history when auditd is unavailable. Circumventable (HISTFILE,
 	// alternate shells) — always marked Source accordingly.
 	EventShellFallback = "shell_fallback"
+	// EventRecording is a Selkies session recording start/stop observation.
+	// Carries action, basename, size and duration only, never recording data.
+	EventRecording = "recording"
 )
 
 // Wire limits shared by the guest buffer and the heartbeat sender: at most
@@ -49,11 +52,16 @@ type InVmEvent struct {
 	// Clipboard (Type == EventClipboard).
 	// Direction "out" = server→client (copy out of the guest),
 	// "in" = client→server (paste into the guest). Bytes is the byte
-	// size for "out"; Mimes is the announced mimetype count for "in"
-	// (KasmVNC only logs sizes server→client).
+	// size; MimeType is the Selkies webhook mime_type metadata.
 	Direction string `json:"direction,omitempty"`
 	Bytes     int64  `json:"bytes,omitempty"`
 	Mimes     int    `json:"mimes,omitempty"`
+	MimeType  string `json:"mimeType,omitempty"` // Selkies webhook mime_type (metadata, never content)
+
+	// Recording (Type == EventRecording, Selkies).
+	Action    string  `json:"action,omitempty"`   // "start" | "stop"
+	Filename  string  `json:"filename,omitempty"` // basename
+	DurationS float64 `json:"durationSeconds,omitempty"`
 
 	// Exec (Type == EventExec).
 	Binary string `json:"binary,omitempty"` // basename of the executed image
@@ -70,6 +78,9 @@ type InVmEvent struct {
 // runaway producer cannot inflate the heartbeat body.
 func (e InVmEvent) TruncateFields() InVmEvent {
 	e.Direction = truncate(e.Direction)
+	e.MimeType = truncate(e.MimeType)
+	e.Action = truncate(e.Action)
+	e.Filename = truncate(e.Filename)
 	e.Binary = truncate(e.Binary)
 	e.Argv = truncate(e.Argv)
 	e.CWD = truncate(e.CWD)

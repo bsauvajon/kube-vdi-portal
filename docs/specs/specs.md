@@ -20,8 +20,8 @@ arrière-plan dans des namespaces Kubernetes isolés.
 | CAP-1 | L'utilisateur authentifié demande une session VDI (nom, profil d'image de base ou image personnalisée, tier de ressources) → une `VirtualMachine` KubeVirt est créée dans son namespace dédié, logs de provisionnement diffusés au dashboard |
 | CAP-2 | Transitions d'état (Start, Stop, Force Stop, Restart) → état reflété dans l'UI sous 2 s |
 | CAP-3 | Persistance des fichiers : le home NFS monte sur `/home` dans la VM ; les modifications survivent à l'arrêt/recréation de la VM |
-| CAP-4 | Bureau graphique dans le navigateur sans plugin : proxy WebSocket sécurisé navigateur → daemon KasmVNC de la VM |
-| CAP-5 | Boot automatique vers un bureau prêt à l'emploi (X11 + window manager + KasmVNC lancés au boot) |
+| CAP-4 | Bureau graphique dans le navigateur sans plugin : proxy WebSocket sécurisé navigateur → serveur Selkies de la VM (jeton de session par console dans le fragment d'URL) |
+| CAP-5 | Boot automatique vers un bureau prêt à l'emploi (Xvfb + XFCE + Selkies lancés au boot) |
 | CAP-6 | Accès visuel restreint au seul propriétaire authentifié (validation du token OIDC par le proxy d'ingress) |
 | CAP-7 | Recette déclarative de personnalisation (paquets système, libs, snippets approuvés, variables d'env non sensibles ; scripts bruts interdits) |
 | CAP-8 | Compilation d'images personnalisées en arrière-plan sans bloquer la session (job Kaniko asynchrone, logs en temps réel) |
@@ -74,9 +74,10 @@ arrière-plan dans des namespaces Kubernetes isolés.
   UID/GID utilisateur, scannés avant commit.
 - **UI opérateur isolée** : chemin URL et bundle frontend séparés.
 - **UI optimiste** : mises à jour d'état immédiates.
-- **Chemin VNC cross-cluster** (gouverne CAP-4) : si backend et cluster de
-  workload ne partagent pas de réseau routable, le proxy KasmVNC route via un
-  tunnel inversé initié par l'agent du cluster de workload (ADR-1 à AD-7).
+- **Chemin bureau Selkies cross-cluster** (gouverne CAP-4) : si backend et
+  cluster de workload ne partagent pas de réseau routable, le proxy Selkies
+  route via un tunnel inversé initié par l'agent du cluster de workload
+  (ADR-1 à AD-7).
 - **Unité d'exécution batch** : VMI headless réutilisant exactement le même
   artefact disque que la session interactive — jamais de chemin de build
   séparé, jamais de `batch/v1 Job`/Pod. Parité d'environnement structurelle.
@@ -95,7 +96,7 @@ arrière-plan dans des namespaces Kubernetes isolés.
 ## Signaux de succès
 
 - Latence de démarrage VDI : boot-à-bureau < 15 s (profils en cache).
-- Latence visuelle : réponse clavier/souris KasmVNC ≥ 4.0/5.0 (pilote).
+- Latence visuelle : réponse clavier/souris Selkies ≥ 4.0/5.0 (pilote).
 - Compilation d'image personnalisée (apt + pip) < 5 min.
 - Parité d'environnement : 100 % de correspondance des versions de paquets
   entre sessions actives et jobs batch.

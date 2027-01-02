@@ -49,6 +49,24 @@ func agentSecretObject(namespace, sessionName, value string) *unstructured.Unstr
 	}
 }
 
+func agentSelkiesMasterSecretObject(namespace, sessionName, value string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      sessionName + selkiesMasterSecretSuffix,
+				"namespace": namespace,
+				"labels": map[string]interface{}{
+					"vdi.corp.internal/secret-type": "selkies-master",
+				},
+			},
+			"stringData": map[string]interface{}{"value": value},
+			"type":       "Opaque",
+		},
+	}
+}
+
 func agentSessionObject(namespace, name, profileName string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
@@ -67,7 +85,7 @@ func agentSessionObject(namespace, name, profileName string) *unstructured.Unstr
 
 func agentProfileObject(name string, clipboardEnabled *bool) *unstructured.Unstructured {
 	spec := map[string]interface{}{
-		"image":       "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"image":       "base-debian:latest",
 		"displayName": name,
 		"description": "test profile",
 		"defaultResources": map[string]interface{}{
@@ -289,6 +307,7 @@ func TestHandleAgentHeartbeat_LiveMode_ValidTokenReturnsClipboardPolicy(t *testi
 		agentSessionObject(namespace, sessionName, "cuda-profile"),
 		agentProfileObject("cuda-profile", boolPtr(true)),
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
@@ -341,9 +360,9 @@ func TestHandleAgentHeartbeat_LiveMode_WrongSecretSignatureRejected(t *testing.T
 	}
 }
 
-// --- HandleAgentHeartbeat: KasmVNC config (AD-4, Story 9.3) ---
+// --- HandleAgentHeartbeat: desktop config (AD-4, Story 9.3) ---
 
-func TestHandleAgentHeartbeat_MockMode_KasmConfigDefaultsToUid1000(t *testing.T) {
+func TestHandleAgentHeartbeat_MockMode_DesktopConfigDefaultsToUid1000(t *testing.T) {
 	ClearMockStore()
 	r := SetupRouter()
 
@@ -353,7 +372,6 @@ func TestHandleAgentHeartbeat_MockMode_KasmConfigDefaultsToUid1000(t *testing.T)
 	store.mu.Lock()
 	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
 		"profileName": "golang-dev-standard",
-		"vncToken":    "mock-vnc-token-12345",
 	}
 	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
 	store.mu.Unlock()
@@ -377,12 +395,12 @@ func TestHandleAgentHeartbeat_MockMode_KasmConfigDefaultsToUid1000(t *testing.T)
 	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
 		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
 	}
-	if data["resolution"] != defaultKasmResolution {
-		t.Errorf("expected resolution %q, got %v", defaultKasmResolution, data["resolution"])
+	if data["resolution"] != defaultDesktopResolution {
+		t.Errorf("expected resolution %q, got %v", defaultDesktopResolution, data["resolution"])
 	}
 }
 
-func TestHandleAgentHeartbeat_LiveMode_ReturnsKasmConfigDefaults(t *testing.T) {
+func TestHandleAgentHeartbeat_LiveMode_ReturnsDesktopConfigDefaults(t *testing.T) {
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -390,6 +408,7 @@ func TestHandleAgentHeartbeat_LiveMode_ReturnsKasmConfigDefaults(t *testing.T) {
 		agentSessionObject(namespace, sessionName, "cuda-profile"),
 		agentProfileObject("cuda-profile", boolPtr(true)),
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
@@ -410,18 +429,18 @@ func TestHandleAgentHeartbeat_LiveMode_ReturnsKasmConfigDefaults(t *testing.T) {
 	var resp map[string]interface{}
 	_ = json.Unmarshal(w.Body.Bytes(), &resp)
 	data := resp["data"].(map[string]interface{})
-	// agentSessionObject sets no spec.posixUid/posixGid and no status.vncToken -
-	// resolveKasmConfig must fall back to the same 1000/1000 default
+	// agentSessionObject sets no spec.posixUid/posixGid -
+	// resolveDesktopConfig must fall back to the same 1000/1000 default
 	// session_controller.go itself uses (ReconcileSession).
 	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
 		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
 	}
-	if data["vncPassword"] != "" {
-		t.Errorf("expected empty vncPassword when status.vncToken is unset, got %v", data["vncPassword"])
+	if _, exists := data["vncPassword"]; exists {
+		t.Error("vncPassword must no longer be returned by the heartbeat response")
 	}
 }
 
-func TestHandleAgentHeartbeat_LiveMode_ReturnsExplicitUidGidAndVncToken(t *testing.T) {
+func TestHandleAgentHeartbeat_LiveMode_ReturnsExplicitUidGid(t *testing.T) {
 	namespace := "vdi-live123"
 	sessionName := "session-live"
 
@@ -434,6 +453,7 @@ func TestHandleAgentHeartbeat_LiveMode_ReturnsExplicitUidGidAndVncToken(t *testi
 		session,
 		agentProfileObject("cuda-profile", boolPtr(true)),
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
@@ -456,9 +476,6 @@ func TestHandleAgentHeartbeat_LiveMode_ReturnsExplicitUidGidAndVncToken(t *testi
 	data := resp["data"].(map[string]interface{})
 	if data["posixUid"] != float64(2000) || data["posixGid"] != float64(2001) {
 		t.Errorf("expected explicit posixUid/posixGid 2000/2001, got %v/%v", data["posixUid"], data["posixGid"])
-	}
-	if data["vncPassword"] != "live-vnc-token" {
-		t.Errorf("expected vncPassword to carry status.vncToken, got %v", data["vncPassword"])
 	}
 }
 
@@ -703,6 +720,7 @@ func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_WritesOnChange(t *testi
 		agentSessionObject(namespace, sessionName, "cuda-profile"),
 		agentProfileObject("cuda-profile", boolPtr(true)),
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
@@ -750,6 +768,7 @@ func TestHandleAgentHeartbeat_LiveMode_AppliedPolicyHash_NoWriteWhenUnchanged(t 
 		session,
 		agentProfileObject("cuda-profile", boolPtr(true)),
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
@@ -994,6 +1013,7 @@ func TestHandleAgentHeartbeat_LiveMode_MissingProfileDefaultsEnabled(t *testing.
 	_, restore := newAgentFakeClient(
 		agentSessionObject(namespace, sessionName, "missing-profile-name"),
 		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
 	)
 	defer restore()
 
@@ -1052,8 +1072,8 @@ func TestHandleAgentHeartbeat_LiveMode_BatchJobDefaultsInsteadOf500(t *testing.T
 	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
 		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
 	}
-	if data["resolution"] != defaultKasmResolution {
-		t.Errorf("expected resolution %q, got %v", defaultKasmResolution, data["resolution"])
+	if data["resolution"] != defaultDesktopResolution {
+		t.Errorf("expected resolution %q, got %v", defaultDesktopResolution, data["resolution"])
 	}
 	if w.Header().Get("X-Agent-Token") == "" {
 		t.Errorf("expected rotated token in X-Agent-Token response header")
@@ -1097,8 +1117,8 @@ func TestHandleAgentHeartbeat_MockMode_BatchJobDefaultsInsteadOf500(t *testing.T
 	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
 		t.Errorf("expected posixUid/posixGid to default to 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
 	}
-	if data["resolution"] != defaultKasmResolution {
-		t.Errorf("expected resolution %q, got %v", defaultKasmResolution, data["resolution"])
+	if data["resolution"] != defaultDesktopResolution {
+		t.Errorf("expected resolution %q, got %v", defaultDesktopResolution, data["resolution"])
 	}
 }
 
@@ -1519,5 +1539,273 @@ func TestHandleAgentHeartbeat_HostileEventsStill200(t *testing.T) {
 	w = heartbeatWithBody(t, r, token, `{"events":[{"type":"exec","binary":"ls","userId":"victim"}]}`)
 	if w.Code != http.StatusOK {
 		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// --- HandleAgentHeartbeat: Selkies master token delivery (Task 7) ---
+
+func TestHandleAgentHeartbeat_LiveMode_SelkiesDeliversMasterTokenAndStack(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	session := agentSessionObject(namespace, sessionName, "cuda-profile")
+	_ = unstructured.SetNestedField(session.Object, "live-vnc-token", "status", "vncToken")
+
+	_, restore := newAgentFakeClient(
+		session,
+		agentProfileObject("cuda-profile", boolPtr(true)),
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", data["desktopStack"])
+	}
+	if data["selkiesMasterToken"] != "live-selkies-master" {
+		t.Errorf("selkiesMasterToken = %v, want live-selkies-master", data["selkiesMasterToken"])
+	}
+	if data["vncPassword"] != nil {
+		t.Errorf("vncPassword must not be returned, got %v", data["vncPassword"])
+	}
+}
+
+func TestHandleAgentHeartbeat_MockMode_SelkiesDeliversMasterTokenAndStack(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-1"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName":        "golang-dev-standard",
+		"desktopStack":       "selkies",
+		"selkiesMasterToken": "mock-selkies-master-test",
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", data["desktopStack"])
+	}
+	if data["selkiesMasterToken"] != "mock-selkies-master-test" {
+		t.Errorf("selkiesMasterToken = %v, want mock-selkies-master-test", data["selkiesMasterToken"])
+	}
+	if data["vncPassword"] != nil {
+		t.Errorf("vncPassword must not be returned, got %v", data["vncPassword"])
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_BatchJobSelkiesEmptyToken(t *testing.T) {
+	namespace := "vdi-live123"
+	jobName := "train-job"
+
+	_, restore := newAgentFakeClient(
+		agentBatchJobObject(namespace, jobName),
+		agentSecretObject(namespace, jobName, "batch-secret-value"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, jobName, "batch-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200 for a headless batch VMI on selkies stack, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	if data["desktopStack"] != "selkies" {
+		t.Errorf("desktopStack = %v, want selkies", data["desktopStack"])
+	}
+	if val, exists := data["selkiesMasterToken"]; !exists || val != "" {
+		t.Errorf("selkiesMasterToken = %v (exists=%v), want present empty string for batch", val, exists)
+	}
+}
+
+// --- Chantier 2: heartbeat sessionOptions ---
+
+func TestHandleAgentHeartbeat_MockMode_ResponseIncludesSessionOptions(t *testing.T) {
+	ClearMockStore()
+	r := SetupRouter()
+
+	namespace := "vdi-test123"
+	sessionName := "session-options"
+
+	store.mu.Lock()
+	store.sessions[namespace+"/"+sessionName] = map[string]interface{}{
+		"profileName": "profile-session-options",
+	}
+	store.profiles["profile-session-options"] = map[string]interface{}{
+		"clipboardEnabled":  false,
+		"printingEnabled":   true,
+		"microphoneEnabled": true,
+		"webcamEnabled":     false,
+		"audioEnabled":      true,
+	}
+	store.agentSecrets[namespace+"/"+sessionName] = "mock-agent-secret"
+	store.mu.Unlock()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "mock-agent-secret", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	data, ok := resp["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'data' field: %s", w.Body.String())
+	}
+	opts, ok := data["sessionOptions"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'sessionOptions' object: %s", w.Body.String())
+	}
+	want := map[string]bool{
+		"printingEnabled":   true,
+		"microphoneEnabled": true,
+		"webcamEnabled":     false,
+		"audioEnabled":      true,
+		// Chantier 3: the profile above sets no recordingEnabled, so the
+		// built-in default (true) is resolved.
+		"recordingEnabled": true,
+	}
+	for field, wantVal := range want {
+		got, exists := opts[field]
+		if !exists {
+			t.Errorf("sessionOptions.%s missing", field)
+			continue
+		}
+		if got != wantVal {
+			t.Errorf("sessionOptions.%s = %v, want %v", field, got, wantVal)
+		}
+	}
+	if len(opts) != len(want) {
+		t.Errorf("sessionOptions has %d keys, want %d: %v", len(opts), len(want), opts)
+	}
+
+	// Non-regression of the existing heartbeat response fields.
+	if data["clipboardEnabled"] != false {
+		t.Errorf("clipboardEnabled = %v, want false", data["clipboardEnabled"])
+	}
+	if data["posixUid"] != float64(1000) || data["posixGid"] != float64(1000) {
+		t.Errorf("expected posixUid/posixGid 1000/1000, got %v/%v", data["posixUid"], data["posixGid"])
+	}
+	if data["vncPassword"] != nil {
+		t.Errorf("vncPassword must not be returned, got %v", data["vncPassword"])
+	}
+	if data["resolution"] != defaultDesktopResolution {
+		t.Errorf("resolution = %v, want %q", data["resolution"], defaultDesktopResolution)
+	}
+	if hash, _ := data["policyHash"].(string); len(hash) != 64 {
+		t.Errorf("policyHash = %q, want 64-char hash", hash)
+	}
+	if _, exists := data["desktopStack"]; !exists {
+		t.Error("desktopStack missing")
+	}
+	if _, exists := data["selkiesMasterToken"]; !exists {
+		t.Error("selkiesMasterToken missing")
+	}
+	if _, exists := data["gitAccess"]; !exists {
+		t.Error("gitAccess missing")
+	}
+}
+
+func TestHandleAgentHeartbeat_LiveMode_ResponseIncludesSessionOptions(t *testing.T) {
+	namespace := "vdi-live123"
+	sessionName := "session-live"
+
+	profile := agentProfileObject("cuda-profile", boolPtr(true))
+	_ = unstructured.SetNestedField(profile.Object, true, "spec", "printingEnabled")
+	_ = unstructured.SetNestedField(profile.Object, false, "spec", "microphoneEnabled")
+	_ = unstructured.SetNestedField(profile.Object, true, "spec", "webcamEnabled")
+	_ = unstructured.SetNestedField(profile.Object, false, "spec", "audioEnabled")
+
+	_, restore := newAgentFakeClient(
+		agentSessionObject(namespace, sessionName, "cuda-profile"),
+		profile,
+		agentSecretObject(namespace, sessionName, "live-secret-value"),
+		agentSelkiesMasterSecretObject(namespace, sessionName, "live-selkies-master"),
+	)
+	defer restore()
+
+	token, err := security.IssueAgentToken(namespace, sessionName, "live-secret-value", time.Minute)
+	if err != nil {
+		t.Fatalf("IssueAgentToken() error = %v", err)
+	}
+
+	r := SetupRouter()
+	req, _ := http.NewRequest("POST", "/api/v1/internal/agent/heartbeat", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("Expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	data := resp["data"].(map[string]interface{})
+	opts, ok := data["sessionOptions"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing 'sessionOptions' object: %s", w.Body.String())
+	}
+	if opts["printingEnabled"] != true || opts["microphoneEnabled"] != false ||
+		opts["webcamEnabled"] != true || opts["audioEnabled"] != false {
+		t.Errorf("sessionOptions = %v, want printing=true microphone=false webcam=true audio=false", opts)
+	}
+	if data["clipboardEnabled"] != true {
+		t.Errorf("clipboardEnabled = %v, want true", data["clipboardEnabled"])
 	}
 }

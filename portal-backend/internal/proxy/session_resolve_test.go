@@ -25,7 +25,7 @@ func newFakeSessionClient(objects ...*unstructured.Unstructured) *fake.FakeDynam
 	return fake.NewSimpleDynamicClientWithCustomListKinds(scheme, gvrToListKind, objs...)
 }
 
-func newFakeSession(namespace, name, user, status, ip string, vncPort int64, vncToken string) *unstructured.Unstructured {
+func newFakeSession(namespace, name, user, status, ip string, vncPort int64) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "vdi.corp.internal/v1alpha1",
 		"kind":       "VdiSession",
@@ -35,10 +35,9 @@ func newFakeSession(namespace, name, user, status, ip string, vncPort int64, vnc
 		},
 		"spec": map[string]interface{}{"user": user},
 		"status": map[string]interface{}{
-			"status":   status,
-			"ip":       ip,
-			"vncPort":  vncPort,
-			"vncToken": vncToken,
+			"status":  status,
+			"ip":      ip,
+			"vncPort": vncPort,
 		},
 	}}
 }
@@ -54,22 +53,22 @@ func TestResolveSessionTarget_Live(t *testing.T) {
 	}{
 		{
 			name:    "not found",
-			session: newFakeSession(namespace, "other-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.1", 8443, "tok"),
+			session: newFakeSession(namespace, "other-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.1", 8443),
 			wantErr: errSessionNotFound,
 		},
 		{
 			name:    "wrong owner",
-			session: newFakeSession(namespace, "test-session", "someone-else", v1alpha1.VdiSessionStatusRunning, "10.0.0.1", 8443, "tok"),
+			session: newFakeSession(namespace, "test-session", "someone-else", v1alpha1.VdiSessionStatusRunning, "10.0.0.1", 8443),
 			wantErr: errSessionForbidden,
 		},
 		{
 			name:    "not running",
-			session: newFakeSession(namespace, "test-session", userID, "Stopped", "10.0.0.1", 8443, "tok"),
+			session: newFakeSession(namespace, "test-session", userID, "Stopped", "10.0.0.1", 8443),
 			wantErr: errSessionNotRunning,
 		},
 		{
 			name:    "no ip",
-			session: newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "", 8443, "tok"),
+			session: newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "", 8443),
 			wantErr: errSessionNoIP,
 		},
 	}
@@ -91,7 +90,7 @@ func TestResolveSessionTarget_Live(t *testing.T) {
 func TestResolveSessionTarget_Live_OK(t *testing.T) {
 	userID := "brice"
 	namespace := security.HashUserNamespace(userID)
-	sess := newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.5", 8888, "vnctok")
+	sess := newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.5", 8888)
 	client := newFakeSessionClient(sess)
 	SetDynamicClient(client)
 	defer SetDynamicClient(nil)
@@ -105,9 +104,6 @@ func TestResolveSessionTarget_Live_OK(t *testing.T) {
 	}
 	if target.VncPort != 8888 {
 		t.Errorf("expected port 8888, got %d", target.VncPort)
-	}
-	if target.VncToken != "vnctok" {
-		t.Errorf("expected token vnctok, got %q", target.VncToken)
 	}
 	if target.Namespace != namespace {
 		t.Errorf("expected namespace %q, got %q", namespace, target.Namespace)
@@ -189,11 +185,10 @@ func TestResolveSessionTarget_Mock_OK(t *testing.T) {
 			return nil, false
 		}
 		return map[string]interface{}{
-			"user":     userID,
-			"status":   v1alpha1.VdiSessionStatusRunning,
-			"ip":       "127.0.0.1",
-			"vncPort":  int64(8080),
-			"vncToken": "tok",
+			"user":    userID,
+			"status":  v1alpha1.VdiSessionStatusRunning,
+			"ip":      "127.0.0.1",
+			"vncPort": int64(8080),
 		}, true
 	})
 	defer SetGetMockSession(nil)
@@ -202,7 +197,7 @@ func TestResolveSessionTarget_Mock_OK(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if target.IP != "127.0.0.1" || target.VncPort != 8080 || target.VncToken != "tok" {
+	if target.IP != "127.0.0.1" || target.VncPort != 8080 {
 		t.Errorf("unexpected target: %+v", target)
 	}
 }
@@ -214,6 +209,30 @@ func TestResolveSessionTarget_Mock_StoreMissing(t *testing.T) {
 	_, err := resolveSessionTarget(context.Background(), "alice", "test-session")
 	if !errors.Is(err, errMockStoreMissing) {
 		t.Fatalf("expected errMockStoreMissing, got %v", err)
+	}
+}
+
+func TestResolveSessionTarget_IgnoresStatusDesktopStack(t *testing.T) {
+	userID := "brice"
+	namespace := security.HashUserNamespace(userID)
+
+	// status.desktopStack is kept in the CRD for compatibility but no longer
+	// read: the resolver always returns the same target shape.
+	for _, stack := range []string{"selkies", ""} {
+		t.Run("stack="+stack, func(t *testing.T) {
+			sess := newFakeSession(namespace, "test-session", userID, v1alpha1.VdiSessionStatusRunning, "10.0.0.5", 8888)
+			_ = unstructured.SetNestedField(sess.Object, stack, "status", "desktopStack")
+			SetDynamicClient(newFakeSessionClient(sess))
+			defer SetDynamicClient(nil)
+
+			target, err := resolveSessionTarget(context.Background(), userID, "test-session")
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if target.IP != "10.0.0.5" || target.VncPort != 8888 {
+				t.Errorf("target = %+v, want ip 10.0.0.5 port 8888", target)
+			}
+		})
 	}
 }
 

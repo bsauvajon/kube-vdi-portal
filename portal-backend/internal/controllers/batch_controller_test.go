@@ -187,7 +187,7 @@ func TestReconcileBatchJob_NotFound(t *testing.T) {
 func TestReconcileBatchJob_CreatesHeadlessVMI(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
 
@@ -227,7 +227,7 @@ func TestReconcileBatchJob_CreatesHeadlessVMI(t *testing.T) {
 		t.Fatalf("Expected 2 volumes, got %d", len(volumes))
 	}
 	containerDiskImage, _, _ := unstructured.NestedString(volumes[0].(map[string]interface{}), "containerDisk", "image")
-	if containerDiskImage != "kasmweb/ubuntu-sharing-desktop:1.14.0" {
+	if containerDiskImage != "base-debian:latest" {
 		t.Errorf("Expected containerDisk.image to be the profile image, got %q", containerDiskImage)
 	}
 	cloudInitSecretName, _, _ := unstructured.NestedString(volumes[1].(map[string]interface{}), "cloudInitNoCloud", "secretRef", "name")
@@ -258,7 +258,7 @@ func TestReconcileBatchJob_IncBatchJobStartsOnce(t *testing.T) {
 	metrics.Reset()
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
 	ctx := context.Background()
@@ -283,7 +283,7 @@ func TestReconcileBatchJob_IncBatchJobStartsOnce(t *testing.T) {
 func TestReconcileBatchJob_CreatesNoK8sJob(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
 
@@ -303,7 +303,7 @@ func TestReconcileBatchJob_UsesBuiltImage(t *testing.T) {
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
 	_ = unstructured.SetNestedField(batchJob.Object, "custom-img", "spec", "customImageName")
 	customImage := newUnstructuredBuiltCustomImage("vdi-brice", "custom-img", "registry.local/custom:v1", "Built")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, customImage, profile)
 	ctrl := newTestBatchController(client, t)
 
@@ -342,8 +342,8 @@ func TestReconcileBatchJob_FallsBackToProfileImage(t *testing.T) {
 	if containerDiskImage != "registry.local/base:v2" {
 		t.Errorf("Expected the profile base image, got %q", containerDiskImage)
 	}
-	if strings.Contains(containerDiskImage, "kasmweb/") {
-		t.Errorf("D2: no hardcoded kasmweb/ fallback expected, got %q", containerDiskImage)
+	if strings.Contains(containerDiskImage, "base-debian") {
+		t.Errorf("D2: no hardcoded base image fallback expected, got %q", containerDiskImage)
 	}
 }
 
@@ -380,7 +380,7 @@ func TestReconcileBatchJob_FailsWithoutResolvableImage(t *testing.T) {
 func TestReconcileBatchJob_CloudInitIsHeadless(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
 
@@ -413,7 +413,7 @@ func TestReconcileBatchJob_CommandIsNotShellInterpolated(t *testing.T) {
 	scheme := runtime.NewScheme()
 	command := "echo 'a'; rm -rf /"
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", command)
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
 
@@ -436,9 +436,9 @@ func TestReconcileBatchJob_CommandIsNotShellInterpolated(t *testing.T) {
 func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
 	scheme := runtime.NewScheme()
 	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
-	_ = unstructured.SetNestedField(batchJob.Object, int64(1500), "spec", "posixUid")
-	_ = unstructured.SetNestedField(batchJob.Object, int64(1600), "spec", "posixGid")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	_ = unstructured.SetNestedField(batchJob.Object, int64(1001), "spec", "posixUid")
+	_ = unstructured.SetNestedField(batchJob.Object, int64(1001), "spec", "posixGid")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 	client := newBatchTestFakeClient(scheme, batchJob, profile)
 	ctrl := newTestBatchController(client, t)
 
@@ -448,11 +448,49 @@ func TestReconcileBatchJob_PosixIdsFromSpec(t *testing.T) {
 
 	userData := batchCloudInitUserData(t, client, "vdi-brice", "train-job")
 
-	if !strings.Contains(userData, "runuser -u #1500") || !strings.Contains(userData, "ExecStartPost=/bin/systemctl poweroff") {
-		t.Errorf("Expected the job's systemd unit to run via runuser -u #1500 with ExecStartPost poweroff, got:\n%s", userData)
+	// Chantier 1: the account carries the spec's uid, its primary group is
+	// created with the spec's gid in bootcmd (cloud-init's users/groups
+	// modules cannot pin a gid), and the unit runs the entrypoint as the
+	// login name (runuser -u <username>).
+	if !strings.Contains(userData, "uid: 1001") || !strings.Contains(userData, "groupadd --gid 1001 brice") {
+		t.Errorf("Expected the guest account to carry the spec's uid/gid (1001), got:\n%s", userData)
 	}
-	if strings.Contains(userData, "\nUser=1500") || strings.Contains(userData, "\nGroup=1600") {
+	if !strings.Contains(userData, "runuser -u brice") || !strings.Contains(userData, "ExecStartPost=/bin/systemctl poweroff") {
+		t.Errorf("Expected the job's systemd unit to run via runuser -u brice with ExecStartPost poweroff, got:\n%s", userData)
+	}
+	if strings.Contains(userData, "\nUser=1001") || strings.Contains(userData, "\nGroup=1001") {
 		t.Errorf("Did not expect User=/Group= at service level (should be via runuser), got:\n%s", userData)
+	}
+}
+
+func TestReconcileBatchJob_ReservedIdentityRejected(t *testing.T) {
+	scheme := runtime.NewScheme()
+	batchJob := newUnstructuredBatchJob("vdi-brice", "train-job", "brice", "python train.py")
+	_ = unstructured.SetNestedField(batchJob.Object, "vdi-selkies", "spec", "username")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
+	client := newBatchTestFakeClient(scheme, batchJob, profile)
+	ctrl := newTestBatchController(client, t)
+
+	if err := ctrl.ReconcileBatchJob(context.Background(), "vdi-brice", "train-job"); err != nil {
+		t.Fatalf("ReconcileBatchJob failed: %v", err)
+	}
+
+	// The VMI must never be created; the job moves to Failed with an explicit summary.
+	_, err := client.Resource(gvr.Vmi).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("Expected no VMI for a reserved username, got err=%v", err)
+	}
+	updated, err := client.Resource(BatchJobGVR).Namespace("vdi-brice").Get(context.Background(), "train-job", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("Failed to get VdiBatchJob after reconcile: %v", err)
+	}
+	status, _, _ := unstructured.NestedString(updated.Object, "status", "status")
+	if status != "Failed" {
+		t.Errorf("Expected status 'Failed' for reserved username, got %q", status)
+	}
+	logSummary, _, _ := unstructured.NestedString(updated.Object, "status", "logSummary")
+	if !strings.Contains(logSummary, "Identité invalide") {
+		t.Errorf("Expected an explicit identity logSummary, got %q", logSummary)
 	}
 }
 
@@ -480,7 +518,7 @@ func TestReconcileBatchJob_SyncsRunningToCompleted(t *testing.T) {
 	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
 	vmi := withPhase(newUnstructuredVmi("vdi-brice", "running-job"), "Succeeded")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
 	ctrl := newTestBatchController(client, t)
@@ -507,7 +545,7 @@ func TestReconcileBatchJob_SyncsPhaseFailed(t *testing.T) {
 	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
 	vmi := withPhase(newUnstructuredVmi("vdi-brice", "failing-job"), "Failed")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
 	ctrl := newTestBatchController(client, t)
@@ -550,7 +588,7 @@ func TestReconcileBatchJob_UnknownPhaseDoesNotTripAntiDoubleExecutionGuard(t *te
 	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
 	vmi := withPhase(newUnstructuredVmi("vdi-brice", "flaky-job"), "Unknown")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
 	ctrl := newTestBatchController(client, t)
@@ -604,7 +642,7 @@ func TestReconcileBatchJob_ExitCodeSentinelOverridesSucceeded(t *testing.T) {
 	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
 	vmi := withPhase(newUnstructuredVmi("vdi-brice", "train-job"), "Succeeded")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
 	ctrl := newTestBatchController(client, t)
@@ -642,7 +680,7 @@ func TestReconcileBatchJob_WritesStatusIPWhenVmiPresent(t *testing.T) {
 	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
 
 	vmi := withPhase(newUnstructuredVmiWithIP("vdi-brice", "vmi-job", "10.42.0.7"), "Running")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
 	ctrl := newTestBatchController(client, t)
@@ -670,7 +708,7 @@ func TestReconcileBatchJob_RemovesStatusIPWhenVmiHasNoIP(t *testing.T) {
 	_ = unstructured.SetNestedField(batchJob.Object, "10.42.0.9", "status", "ip") // stale IP from a prior VMI
 
 	vmi := withPhase(newUnstructuredVmi("vdi-brice", "job-job"), "Scheduled") // no interfaces yet
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	client := newBatchTestFakeClient(scheme, batchJob, vmi, profile)
 	ctrl := newTestBatchController(client, t)
@@ -694,7 +732,7 @@ func TestReconcileBatchJob_DoesNotRecreateDisappearedVMI(t *testing.T) {
 	batchJob := newUnstructuredBatchJob("vdi-brice", "vanished-job", "brice", "python train.py")
 	_ = unstructured.SetNestedField(batchJob.Object, "Pending", "status", "status")
 	_ = unstructured.SetNestedField(batchJob.Object, time.Now().Format(time.RFC3339), "status", "startTime")
-	profile := newUnstructuredProfile("default", "kasmweb/ubuntu-sharing-desktop:1.14.0")
+	profile := newUnstructuredProfile("default", "base-debian:latest")
 
 	// No VMI object registered - it "disappeared" after startTime was set.
 	client := newBatchTestFakeClient(scheme, batchJob, profile)

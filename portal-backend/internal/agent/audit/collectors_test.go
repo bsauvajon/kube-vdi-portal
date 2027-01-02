@@ -56,30 +56,3 @@ func TestTailFile_AppendsOnly(t *testing.T) {
 		t.Fatalf("incremental lines=%v err=%v", lines, err)
 	}
 }
-
-func TestFindKasmLog_Newest(t *testing.T) {
-	dir := t.TempDir()
-	vnc := filepath.Join(dir, ".vnc")
-	if err := os.MkdirAll(vnc, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	old := filepath.Join(vnc, "host:1.log")
-	newer := filepath.Join(vnc, "host:2.log")
-	if err := os.WriteFile(old, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(newer, []byte("y"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Force distinct mtimes.
-	past := time.Now().Add(-time.Hour)
-	if err := os.Chtimes(old, past, past); err != nil {
-		t.Fatal(err)
-	}
-	if got := FindKasmLog(dir); got != newer {
-		t.Fatalf("FindKasmLog = %q, want %q", got, newer)
-	}
-	if got := FindKasmLog(t.TempDir()); got != "" {
-		t.Fatalf("FindKasmLog empty dir = %q, want empty", got)
-	}
-}

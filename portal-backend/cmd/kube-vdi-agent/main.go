@@ -1,7 +1,8 @@
 // kube-vdi-agent is the per-VM guest daemon specified by Story 2.6 and
 // packaged by Story 9.1. Its first leg is an outbound-only heartbeat/GPO
 // poll against the portal backend, authenticated with the per-VM secret
-// cloud-init projects into /etc/vdi-env. It makes no Kubernetes API calls
+// cloud-init projects into /etc/vdi/agent.env (the unit's EnvironmentFile).
+// It makes no Kubernetes API calls
 // and holds no inbound listener for this leg.
 //
 // Story 9.2 adds a second, independent leg: a passive stdout/stderr log
@@ -27,11 +28,10 @@ import (
 
 	"kube-vdi/backend/internal/agent/activity"
 	"kube-vdi/backend/internal/agent/audit"
-	"kube-vdi/backend/internal/agent/clipboard"
 	"kube-vdi/backend/internal/agent/gitcred"
 	"kube-vdi/backend/internal/agent/heartbeat"
-	"kube-vdi/backend/internal/agent/kasmconfig"
 	"kube-vdi/backend/internal/agent/logstream"
+	"kube-vdi/backend/internal/agent/selkiesconfig"
 )
 
 // defaultAPIBase is the fallback when cloud-init did not project VDI_API_BASE.
@@ -44,24 +44,32 @@ const defaultAPIBase = "http://portal-backend.kube-vdi.svc.cluster.local:8080"
 // defaultBatchLogPath is where the headless batch entrypoint (Story 4.1) is
 // expected to redirect the batch process's combined stdout/stderr.
 const defaultBatchLogPath = "/var/log/vdi-batch/output.log"
-const defaultKasmResolution = "1920x1080"
+const defaultDesktopResolution = "1920x1080"
+
+// applySelkiesConfig is the seam over selkiesconfig.Apply, so a test can
+// observe the Config the binary actually hands to the Selkies leg (chantier 1
+// review M2) without touching /etc or a real getent.
+var applySelkiesConfig = selkiesconfig.Apply
 
 // Config is the agent's full runtime configuration: the heartbeat leg (always
 // on), the activity-tracking leg (desktop VMIs only, Story 6.1), plus the
 // optional log-listener leg (batch/headless VMIs only).
 type Config struct {
-	Heartbeat           heartbeat.Config
-	Activity            activity.Config
-	BootstrapKasmConfig *heartbeat.KasmConfig
+	Heartbeat heartbeat.Config
+	Activity  activity.Config
 
 	BatchMode bool
 	LogAddr   string
 	LogPath   string
+
+	// AuditReceiver is the Selkies audit webhook receiver, started as its own
+	// goroutine in run().
+	AuditReceiver *selkiesconfig.Receiver
 }
 
 // posixIdentity is a minimal mutex-guarded (uid, gid) pair holder: the
 // heartbeat loop is sequential, but ownership of the git-credential file
-// must never be observed torn across the ApplyKasmConfig/ApplyGitAccess
+// must never be observed torn across the ApplyDesktopConfig/ApplyGitAccess
 // hand-off (CAP-25 review fix). Falls back to (1000, 1000) - the same
 // bootstrap default as every other identity in this file - until the first
 // successful apply.
@@ -129,11 +137,9 @@ func runGitCredentialHelper(args []string, in io.Reader, out io.Writer) int {
 
 // run starts every leg of the agent and blocks until ctx is cancelled.
 func run(ctx context.Context, cfg Config) {
-	if cfg.BootstrapKasmConfig != nil && cfg.Heartbeat.ApplyKasmConfig != nil {
-		if err := cfg.Heartbeat.ApplyKasmConfig(*cfg.BootstrapKasmConfig); err != nil {
-			slog.Error("failed to apply initial KasmVNC config", "error", err)
-		}
-	}
+	// Chantier 3: GPO-driven recorder + segment uploader + bounded final
+	// flush. nil on batch VMIs (no recorder there).
+	leg := startRecordingsLeg(ctx, &cfg)
 
 	if cfg.BatchMode {
 		go func() {
@@ -148,13 +154,34 @@ func run(ctx context.Context, cfg Config) {
 		go activity.Run(ctx, cfg.Activity)
 	}
 
+	// Selkies audit webhook receiver: a separate loopback-only leg feeding
+	// the heartbeat's EventsSource buffer (desktop VMIs only). It runs on a
+	// context of its own so it stays alive during the final flush (it must
+	// still receive the recording.stop emitted by Selkies).
+	receiverCtx := ctx
+	if leg != nil {
+		receiverCtx = context.WithoutCancel(ctx)
+	}
+	if cfg.AuditReceiver != nil {
+		go func() {
+			if err := cfg.AuditReceiver.Serve(receiverCtx); err != nil && ctx.Err() == nil {
+				slog.Error("selkies audit receiver failed", "error", err)
+			}
+		}()
+	}
+
+	if leg != nil {
+		leg.runner.Run(ctx)
+		leg.flushFinal(ctx)
+		return
+	}
 	heartbeat.Run(ctx, cfg.Heartbeat)
 }
 
 // loadConfig reads the identity/credential cloud-init projects into
-// /etc/vdi-env (session_controller.go's buildCloudInitUserData) via the
-// systemd unit's EnvironmentFile, plus the backend base URL and, for
-// headless batch VMIs, the log-listener leg's settings.
+// /etc/vdi/agent.env (session_controller.go's buildCloudInitUserData), loaded
+// via the systemd unit's EnvironmentFile=/etc/vdi/agent.env, plus the backend
+// base URL and, for headless batch VMIs, the log-listener leg's settings.
 func loadConfig() (Config, error) {
 	namespace := os.Getenv("VDI_SESSION_NAMESPACE")
 	name := os.Getenv("VDI_SESSION_NAME")
@@ -162,25 +189,9 @@ func loadConfig() (Config, error) {
 	userID := os.Getenv("VDI_USER_ID")
 	batchMode := os.Getenv("VDI_BATCH_MODE") == "true"
 	// VDI_USERNAME is the sanitized, filesystem-safe name (session_controller.
-	// go's Username()-derived value) - VDI_USER_ID/userID is the opaque OIDC
-	// sub claim, which for Dex's local connector is a base64-encoded protobuf
-	// blob, not something usable as a directory name. Falls back to userID
-	// for sessions whose cloud-init predates this field.
+	// go's Username()-derived value) the guest account is created under.
+	// Chantier 1: the account is named <username> and there is no fallback.
 	username := os.Getenv("VDI_USERNAME")
-	if username == "" {
-		username = userID
-	}
-	// VDI_VNC_TOKEN is status.vncToken (session_controller.go), the value the
-	// backend's VNC reverse-proxy always sends as Basic Auth. Without it, the
-	// bootstrap KasmVNC password below would be AGENT_SECRET (a different,
-	// heartbeat-only credential) until the first successful heartbeat
-	// overwrites it, causing a 401 race window on every fresh session.
-	// Falls back to AGENT_SECRET for sessions whose cloud-init predates this
-	// field.
-	vncToken := os.Getenv("VDI_VNC_TOKEN")
-	if vncToken == "" {
-		vncToken = secret
-	}
 
 	var missing []string
 	if namespace == "" {
@@ -197,6 +208,12 @@ func loadConfig() (Config, error) {
 	// need it.
 	if userID == "" && !batchMode {
 		missing = append(missing, "VDI_USER_ID")
+	}
+	// Chantier 1: the desktop stack needs VDI_USERNAME to name the guest
+	// account and verify its identity - a session without it fails
+	// explicitly.
+	if username == "" && !batchMode {
+		missing = append(missing, "VDI_USERNAME")
 	}
 	if len(missing) > 0 {
 		return Config{}, fmt.Errorf("required environment variables are missing: %s", strings.Join(missing, ", "))
@@ -243,77 +260,70 @@ func loadConfig() (Config, error) {
 			Client:    httpClient,
 		},
 		Activity: activity.Config{
-			APIBase: apiBase,
-			UserID:  userID,
-			Name:    name,
-			Client:  httpClient,
+			APIBase:  apiBase,
+			UserID:   userID,
+			Name:     name,
+			Username: username,
+			Client:   httpClient,
 		},
 	}
 
-	// Story 9.1 AC4/Story 6.1: the KasmVNC leg only makes sense on a desktop
-	// VMI - a headless batch VMI has no KasmVNC to configure. HomeDir is
-	// derived from VDI_USERNAME rather than carried on the heartbeat payload,
-	// matching session_controller.go's own "/home/<username>" construction
-	// (AD-4, Story 9.3).
+	// Story 9.1 AC4/Story 6.1: the desktop config leg only makes sense on a
+	// desktop VMI - a headless batch VMI has no Selkies desktop to configure.
+	// HomeDir is derived from VDI_USERNAME rather than carried on the
+	// heartbeat payload, matching session_controller.go's own
+	// "/home/<username>" construction (AD-4, Story 9.3).
 	if !batchMode {
 		homeDir := "/home/" + username
-		bootstrapKasmConfig := heartbeat.KasmConfig{
-			PosixUID:    1000,
-			PosixGID:    1000,
-			Resolution:  defaultKasmResolution,
-			VncPassword: vncToken,
-		}
 		// appliedPosixIdentity remembers the UID/GID actually applied by the
-		// most recent ApplyKasmConfig (CAP-25 review fix): ApplyGitAccess
+		// most recent ApplyDesktopConfig (CAP-25 review fix): ApplyGitAccess
 		// fires during the SAME poll cycle and needs the same identity for
 		// /run/vdi ownership, but heartbeat.GitAccess carries no posix
 		// identity of its own. Race-free against tests regardless of the
 		// sequential heartbeat loop.
 		appliedPosixIdentity := &posixIdentity{}
-		cfg.Heartbeat.ApplyKasmConfig = func(kc heartbeat.KasmConfig) error {
+		subfolder := "/api/v1/vdi-sessions/" + name + "/vnc"
+		cfg.Heartbeat.ApplyDesktopConfig = func(kc heartbeat.DesktopConfig) error {
 			if kc.PosixUID == 0 {
-				kc.PosixUID = bootstrapKasmConfig.PosixUID
+				kc.PosixUID = 1000
 			}
 			if kc.PosixGID == 0 {
-				kc.PosixGID = bootstrapKasmConfig.PosixGID
+				kc.PosixGID = 1000
 			}
 			if strings.TrimSpace(kc.Resolution) == "" {
-				kc.Resolution = bootstrapKasmConfig.Resolution
+				kc.Resolution = defaultDesktopResolution
 			}
-			if kc.VncPassword == "" {
-				kc.VncPassword = bootstrapKasmConfig.VncPassword
+			// Aucun apply tant que le heartbeat n'a pas livré le master
+			// token (bootstrap cloud-init sans secret).
+			if strings.TrimSpace(kc.SelkiesMasterToken) == "" {
+				return fmt.Errorf("selkies: waiting for master token from heartbeat")
 			}
 			appliedPosixIdentity.Store(kc.PosixUID, kc.PosixGID)
-			return kasmconfig.Apply(kasmconfig.Config{
-				PosixUID:    kc.PosixUID,
-				PosixGID:    kc.PosixGID,
-				VncPassword: kc.VncPassword,
-				Resolution:  kc.Resolution,
-				HomeDir:     homeDir,
-			})
-		}
-		cfg.Heartbeat.ApplyClipboard = func(enabled bool, uid, gid int64) error {
-			if uid == 0 {
-				uid = bootstrapKasmConfig.PosixUID
-			}
-			if gid == 0 {
-				gid = bootstrapKasmConfig.PosixGID
-			}
-			return clipboard.Apply(clipboard.Config{
-				Enabled:  enabled,
-				PosixUID: uid,
-				PosixGID: gid,
+			return applySelkiesConfig(selkiesconfig.Config{
+				PosixUID:          kc.PosixUID,
+				PosixGID:          kc.PosixGID,
+				Username:          username,
+				Resolution:        kc.Resolution,
+				MasterToken:       kc.SelkiesMasterToken,
+				ClipboardEnabled:  kc.ClipboardEnabled,
+				PrintingEnabled:   kc.PrintingEnabled,
+				MicrophoneEnabled: kc.MicrophoneEnabled,
+				WebcamEnabled:     kc.WebcamEnabled,
+				AudioEnabled:      kc.AudioEnabled,
+				Subfolder:         subfolder,
+				HomeDir:           homeDir,
+				SessionName:       name,
 			})
 		}
 		// CAP-25: only a desktop VMI has a git-credential-vdi helper for the
 		// interactive user to invoke - a headless batch VMI never wires this
 		// (VDI_BATCH_MODE branch below never touches ApplyGitAccess).
 		// PosixUID/PosixGID (review fix): use the identity ACTUALLY applied
-		// by the same heartbeat's ApplyKasmConfig (per-heartbeat
-		// kasmConfig.PosixUID/GID, from the session spec's OIDC POSIX
-		// claims), not bootstrapKasmConfig's 1000/1000 fallback - on an IdP
-		// publishing real UIDs the desktop user could not read /run/vdi
-		// (0700) and git would silently re-prompt.
+		// by the same heartbeat's ApplyDesktopConfig (per-heartbeat
+		// desktopConfig.PosixUID/GID, from the session spec's OIDC POSIX
+		// claims), not a 1000/1000 fallback - on an IdP publishing real UIDs
+		// the desktop user could not read /run/vdi (0700) and git would
+		// silently re-prompt.
 		cfg.Heartbeat.ApplyGitAccess = func(ga heartbeat.GitAccess) error {
 			uid, gid := appliedPosixIdentity.Load()
 			return gitcred.Apply(gitcred.Config{
@@ -327,18 +337,33 @@ func loadConfig() (Config, error) {
 				ExpiresAt: ga.ExpiresAt,
 			})
 		}
-		// SNDS §7 phase 2: best-effort in-VM traces (clipboard metadata,
-		// execve audit, shell fallback) drained into the heartbeat body.
-		// Desktop VMIs only — batch VMIs already stream via logstream.
+		// SNDS §7 phase 2: best-effort in-VM traces (execve audit, shell
+		// fallback) drained into the heartbeat body. Desktop VMIs only —
+		// batch VMIs already stream via logstream.
 		traceBuffer := &audit.Buffer{}
 		traceCollector := &audit.Collector{HomeDir: homeDir, AuditLogPath: os.Getenv("VDI_AUDIT_LOG_PATH")}
+		// The collector provides exec and shell_fallback; clipboard and
+		// recording events come from the Selkies audit webhook into the same
+		// buffer without double-counting.
 		cfg.Heartbeat.EventsSource = func() []audit.InVmEvent {
 			for _, e := range traceCollector.Collect(time.Now()) {
 				traceBuffer.Add(e)
 			}
 			return traceBuffer.Drain()
 		}
-		cfg.BootstrapKasmConfig = &bootstrapKasmConfig
+		// The webhook receiver feeds clipboard/recording events into the same
+		// trace buffer.
+		cfg.AuditReceiver = &selkiesconfig.Receiver{
+			Addr: selkiesconfig.DefaultAddr,
+			TokenSource: func() string {
+				master := selkiesconfig.CurrentMasterToken()
+				if master == "" {
+					return ""
+				}
+				return selkiesconfig.AuditToken(master)
+			},
+			Buffer: traceBuffer,
+		}
 	}
 
 	if batchMode {

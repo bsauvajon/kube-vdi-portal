@@ -86,7 +86,7 @@ func NewPortProxyConfigFromEnv() PortProxyConfig {
 	if domain != "" {
 		invalid := strings.ContainsAny(domain, "* /:") || strings.Contains(domain, "__")
 		if invalid {
-			slog.Warn("port-proxy: PORT_PROXY_DOMAIN looks invalid; expected a bare domain like " +
+			slog.Warn("port-proxy: PORT_PROXY_DOMAIN looks invalid; expected a bare domain like "+
 				"\"apps.example.com\" - DISABLING the port-proxy (fail-closed) instead of serving an absurd domain",
 				"value", domain)
 			domain = ""

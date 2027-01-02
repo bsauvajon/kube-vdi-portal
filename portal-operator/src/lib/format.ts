@@ -24,6 +24,18 @@ export function formatSize(bytes?: number): string {
   return `${value.toFixed(1)} ${units[unitIndex]}`;
 }
 
+/** Duration in seconds → "m s" / "h m s", French wording. */
+export function formatDuration(seconds?: number): string {
+  if (seconds === undefined || Number.isNaN(seconds)) return '—';
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h} h ${m} min ${s} s`;
+  if (m > 0) return `${m} min ${s} s`;
+  return `${s} s`;
+}
+
 /** Localised date, falling back to the raw string when it isn't parseable. */
 export function formatDate(iso?: string): string {
   if (!iso) return '—';

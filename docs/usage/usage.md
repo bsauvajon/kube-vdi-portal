@@ -29,9 +29,9 @@ apparaît immédiatement, sans attendre la boucle KubeVirt.
 ### 3. Accéder au bureau
 
 Depuis une session active, ouvrez la **console** : le bureau graphique
-(KasmVNC) s'affiche directement dans le navigateur, sans plugin. L'accès est
+(Selkies) s'affiche directement dans le navigateur, sans plugin. L'accès est
 restreint au propriétaire authentifié de la session (token visuel à usage
-unique, puis cookie de session).
+unique, puis jeton de session Selkies transmis dans le fragment d'URL).
 
 ### 4. Personnaliser son image (build)
 
@@ -149,9 +149,12 @@ La console opérateur (chemin `/operator/`) est réservée aux rôles
 administratifs et sert à gérer :
 
 - les images de base et profils de ressources (`VdiProfile`, `VdiSizeProfile`) ;
-- les GPO (ex. blocage clipboard) ;
+- les GPO (ex. blocage clipboard, enregistrement des sessions) ;
 - les snippets approuvés (`VdiSnippet`) ;
-- la consultation des logs de session.
+- la consultation des logs de session ;
+- les enregistrements de session : liste filtrable (utilisateur, session,
+  période), lecture vidéo HTML5 via URL signée et téléchargement — chaque
+  accès est journalisé (SNDS §7).
 
 L'accès est contrôlé par allowlist (groupe OIDC, emails ou subjects) et
 fail-closed : sans configuration, la console est verrouillée pour tout le monde.

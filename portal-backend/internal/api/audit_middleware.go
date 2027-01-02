@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -28,6 +29,10 @@ type AuditEvent struct {
 	IP        string `json:"ip"`
 	Category  string `json:"category"`
 	Type      string `json:"type"`
+	// Detail carries metadata-only context for events that are not tied to a
+	// Gin route template (recording.upload / recording.purge): filename, size,
+	// sha256, ageDays. Never file or video content.
+	Detail string `json:"detail,omitempty"`
 }
 
 // AuditWriter is an asynchronous, non-blocking writer for AuditEvents.
@@ -241,6 +246,39 @@ var auditRouteCategory = map[string]string{
 	"PUT /api/v1/operator/gpo":                                      "D",
 }
 
+// auditAuthorizationFailureRoutes lists the route templates that are OUTSIDE
+// the audit perimeter on success (their handlers emit their own dedicated
+// events) but whose AUTHORIZATION FAILURES must still be traced — spec §7:
+// "les échecs d'autorisation sur les routes opérateur restent couverts par
+// l'audit existant des routes sensibles".
+//
+// The recordings routes are the case that made this table necessary: they are
+// deliberately absent from auditRouteCategory (recording.view /
+// recording.download / recording.upload are emitted by the handlers, with the
+// object key and the operator identity), yet a 403 from
+// OperatorAuthMiddleware used to leave NO trace at all, so a non-operator
+// probing them was invisible in the JSONL stream.
+var auditAuthorizationFailureRoutes = map[string]string{
+	"GET /api/v1/operator/recordings":     "D",
+	"GET /api/v1/operator/recordings/*id": "D",
+}
+
+// getAuditAuthorizationFailureCategory returns the SNDS category to use when a
+// request to one of the auditAuthorizationFailureRoutes routes ends in an
+// authorization failure, or "" when the route is not concerned.
+func getAuditAuthorizationFailureCategory(method, fullPath string) string {
+	if fullPath == "" {
+		return ""
+	}
+	return auditAuthorizationFailureRoutes[method+" "+fullPath]
+}
+
+// isAuthorizationFailure reports whether an HTTP status is an authorization
+// refusal (401 unauthenticated / 403 forbidden).
+func isAuthorizationFailure(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
+}
+
 // getAuditCategory returns the SNDS category for a request, or "" when the
 // route is outside the audit perimeter (no event should be emitted).
 func getAuditCategory(method, fullPath string) string {
@@ -352,6 +390,18 @@ func auditMiddleware(writer *AuditWriter) gin.HandlerFunc {
 		// the allowlist, so they return "" and are skipped.
 		category := getAuditCategory(c.Request.Method, fullPath)
 		if category == "" {
+			// Routes outside the perimeter whose authorization failures must
+			// still be traced (spec §7): the event is emitted ONLY when the
+			// request ends in 401/403, so a successful listing stays silent
+			// and the handler-level recording.* events remain the audited
+			// surface.
+			if failureCategory := getAuditAuthorizationFailureCategory(c.Request.Method, fullPath); failureCategory != "" {
+				c.Next()
+				if status := c.Writer.Status(); isAuthorizationFailure(status) {
+					writer.Emit(buildAuditEvent(c, fullPath, failureCategory, strconv.Itoa(status)))
+				}
+				return
+			}
 			c.Next()
 			return
 		}

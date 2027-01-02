@@ -10,12 +10,7 @@ import (
 func writeAuditFixture(t *testing.T, dir string) (home string) {
 	t.Helper()
 	home = filepath.Join(dir, "home")
-	vnc := filepath.Join(home, ".vnc")
-	if err := os.MkdirAll(vnc, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(vnc, "host:1.log"),
-		[]byte("noise\nDLP: client 10.0.0.5: sent 100 (100 requested) clipboard bytes, id 1\n"), 0o600); err != nil {
+	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(home, ".bash_history"), []byte("ls\n"), 0o600); err != nil {
@@ -33,14 +28,9 @@ func TestCollector_AuditdPreferred(t *testing.T) {
 	home := writeAuditFixture(t, dir)
 	c := &Collector{HomeDir: home, AuditLogPath: filepath.Join(dir, "audit.log")}
 	got := c.Collect(time.Now())
-	var clip, exec, shell int
+	var exec, shell int
 	for _, e := range got {
 		switch e.Type {
-		case EventClipboard:
-			clip++
-			if e.Direction != "out" || e.Bytes != 100 {
-				t.Fatalf("clipboard = %+v", e)
-			}
 		case EventExec:
 			exec++
 			if e.Binary != "x" || e.UID != 1000 {
@@ -50,8 +40,8 @@ func TestCollector_AuditdPreferred(t *testing.T) {
 			shell++
 		}
 	}
-	if clip != 1 || exec != 1 || shell != 0 {
-		t.Fatalf("clip=%d exec=%d shell=%d, want 1/1/0: %+v", clip, exec, shell, got)
+	if exec != 1 || shell != 0 {
+		t.Fatalf("exec=%d shell=%d, want 1/0: %+v", exec, shell, got)
 	}
 	// Second tick: nothing new.
 	if got := c.Collect(time.Now()); len(got) != 0 {
@@ -64,11 +54,9 @@ func TestCollector_ShellFallbackWithoutAuditd(t *testing.T) {
 	home := writeAuditFixture(t, dir)
 	c := &Collector{HomeDir: home, AuditLogPath: filepath.Join(dir, "missing.log")}
 	got := c.Collect(time.Now())
-	var clip, shell int
+	var shell int
 	for _, e := range got {
 		switch e.Type {
-		case EventClipboard:
-			clip++
 		case EventShellFallback:
 			shell++
 			if e.Source != "bash_history" || e.Command != "ls" {
@@ -78,8 +66,8 @@ func TestCollector_ShellFallbackWithoutAuditd(t *testing.T) {
 			t.Fatalf("exec without auditd: %+v", e)
 		}
 	}
-	if clip != 1 || shell != 1 {
-		t.Fatalf("clip=%d shell=%d, want 1/1: %+v", clip, shell, got)
+	if shell != 1 {
+		t.Fatalf("shell=%d, want 1: %+v", shell, got)
 	}
 }
 

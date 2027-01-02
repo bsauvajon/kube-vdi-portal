@@ -87,7 +87,7 @@ func resolvesUnderHome(dir, homeMountPath string) bool {
 }
 
 // chown is os.Chown behind a package var so tests (running unprivileged)
-// can stub it out, matching kasmconfig.go/clipboard.go's convention.
+// can stub it out.
 var chown = os.Chown
 
 // statfs is syscall.Statfs behind a package var so tests can stub the
@@ -238,9 +238,8 @@ func warnIfNotTmpfs(dir string) {
 	}
 }
 
-// writeOwnedFile writes content to path via a temp-file-then-rename (atomic,
-// matching kasmconfig.go's precedent), chowned to uid/gid so the desktop
-// user (not root) owns the result.
+// writeOwnedFile writes content to path via a temp-file-then-rename (atomic),
+// chowned to uid/gid so the desktop user (not root) owns the result.
 func writeOwnedFile(path string, content []byte, perm os.FileMode, uid, gid int) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")

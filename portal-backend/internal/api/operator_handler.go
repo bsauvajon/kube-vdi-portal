@@ -80,7 +80,7 @@ var operatorNamespacePattern = regexp.MustCompile(`^vdi-[0-9a-f]{32}$`)
 
 // operatorExecInPod / operatorRemovePodFile indirect the two pod-I/O calls the
 // decision paths make, so they can be exercised without a live exec channel
-// (same seam idiom as internal/agent/kasmconfig's runCmd).
+// (same seam idiom as internal/agent/selkiesconfig's runCmd).
 var (
 	operatorExecInPod     = ExecInPod
 	operatorRemovePodFile = deleteQuarantineFile
@@ -739,7 +739,7 @@ func ensureOperatorFileAccess(ctx context.Context, namespace, targetUser string)
 }
 
 // resolveNamespacePosixIDs reads the POSIX identity of the user owning the
-// namespace off any VdiSession in it — the same source resolveKasmConfig uses —
+// namespace off any VdiSession in it — the same source resolveDesktopConfig uses —
 // falling back to 1000/1000 when the user has no session, which matches
 // session_controller.go's own default.
 func resolveNamespacePosixIDs(ctx context.Context, client dynamic.Interface, namespace string) (int64, int64, error) {

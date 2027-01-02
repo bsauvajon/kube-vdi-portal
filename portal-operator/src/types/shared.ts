@@ -35,6 +35,11 @@ export interface VdiProfileSpec {
   autoApproveMaxSizeBytes?: number;
   sensitiveFilePatterns?: string[];
   clipboardEnabled?: boolean;
+  printingEnabled?: boolean;
+  microphoneEnabled?: boolean;
+  webcamEnabled?: boolean;
+  audioEnabled?: boolean;
+  recordingEnabled?: boolean;
 }
 
 export interface VdiProfile {
@@ -132,6 +137,7 @@ export interface VdiBuildJobList {
 
 export interface VdiSessionSpec {
   user: string;
+  username?: string;
   displayName: string;
   profileName: string;
   customImageName?: string;
@@ -147,7 +153,6 @@ export interface SessionStatus {
   status: string;
   ip?: string;
   vncPort?: number;
-  vncToken?: string;
   nodeName?: string;
   resourceTier?: string;
   lastActiveTime?: string;
@@ -161,6 +166,7 @@ export interface SessionStatus {
   policySyncedAt?: string;
   firstAgentHeartbeatTime?: string;
   stopReason?: string;
+  desktopStack?: string;
 }
 
 export interface VdiSession {

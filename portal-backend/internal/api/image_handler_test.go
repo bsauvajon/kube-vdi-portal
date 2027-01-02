@@ -70,7 +70,7 @@ func TestCreateCustomImage_Success(t *testing.T) {
 		"pipPackages": []string{"numpy", "pandas"},
 		"envVariables": map[string]string{
 			"PYTHONUNBUFFERED": "1",
-			"CUSTOM_CONFIG":     "value",
+			"CUSTOM_CONFIG":    "value",
 		},
 	}
 	bodyBytes, _ := json.Marshal(reqBody)
@@ -239,9 +239,9 @@ func TestCreateCustomImage_NoRebuild_IfHashMatchesExistingBuilt(t *testing.T) {
 	pipPkgs := []string{"numpy", "pandas"}
 	envVars := map[string]string{
 		"PYTHONUNBUFFERED": "1",
-		"CUSTOM_CONFIG":     "value",
+		"CUSTOM_CONFIG":    "value",
 	}
-	hash := CalculateConfigHash("cuda-python-scientific", "kasmweb/ubuntu-sharing-desktop:1.14.0", aptPkgs, pipPkgs, envVars)
+	hash := CalculateConfigHash("cuda-python-scientific", "registry.local/vdi/base-debian:latest", aptPkgs, pipPkgs, envVars)
 
 	namespace := HashUserNamespace("brice")
 	existingId := "custom-cuda-python-scientific-existing123"
@@ -250,7 +250,7 @@ func TestCreateCustomImage_NoRebuild_IfHashMatchesExistingBuilt(t *testing.T) {
 		"id":           existingId,
 		"user":         "brice",
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  aptPkgs,
 		"pipPackages":  pipPkgs,
 		"envVariables": envVars,
@@ -261,7 +261,7 @@ func TestCreateCustomImage_NoRebuild_IfHashMatchesExistingBuilt(t *testing.T) {
 
 	reqBody := map[string]interface{}{
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  aptPkgs,
 		"pipPackages":  pipPkgs,
 		"envVariables": envVars,
@@ -303,7 +303,7 @@ func TestCreateCustomImage_NoRebuild_IfHashMatchesActiveBuild(t *testing.T) {
 	aptPkgs := []string{"git"}
 	pipPkgs := []string{"numpy"}
 	envVars := map[string]string{}
-	hash := CalculateConfigHash("cuda-python-scientific", "kasmweb/ubuntu-sharing-desktop:1.14.0", aptPkgs, pipPkgs, envVars)
+	hash := CalculateConfigHash("cuda-python-scientific", "registry.local/vdi/base-debian:latest", aptPkgs, pipPkgs, envVars)
 
 	namespace := HashUserNamespace("brice")
 	existingId := "custom-cuda-python-scientific-active123"
@@ -312,7 +312,7 @@ func TestCreateCustomImage_NoRebuild_IfHashMatchesActiveBuild(t *testing.T) {
 		"id":           existingId,
 		"user":         "brice",
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  aptPkgs,
 		"pipPackages":  pipPkgs,
 		"envVariables": envVars,
@@ -323,7 +323,7 @@ func TestCreateCustomImage_NoRebuild_IfHashMatchesActiveBuild(t *testing.T) {
 
 	reqBody := map[string]interface{}{
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  aptPkgs,
 		"pipPackages":  pipPkgs,
 		"envVariables": envVars,
@@ -365,7 +365,7 @@ func TestCreateCustomImage_Rebuild_IfHashMatchesFailedBuild(t *testing.T) {
 	aptPkgs := []string{"git"}
 	pipPkgs := []string{"numpy"}
 	envVars := map[string]string{}
-	hash := CalculateConfigHash("cuda-python-scientific", "kasmweb/ubuntu-sharing-desktop:1.14.0", aptPkgs, pipPkgs, envVars)
+	hash := CalculateConfigHash("cuda-python-scientific", "registry.local/vdi/base-debian:latest", aptPkgs, pipPkgs, envVars)
 
 	namespace := HashUserNamespace("brice")
 	existingId := "custom-cuda-python-scientific-failed123"
@@ -374,7 +374,7 @@ func TestCreateCustomImage_Rebuild_IfHashMatchesFailedBuild(t *testing.T) {
 		"id":           existingId,
 		"user":         "brice",
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  aptPkgs,
 		"pipPackages":  pipPkgs,
 		"envVariables": envVars,
@@ -385,7 +385,7 @@ func TestCreateCustomImage_Rebuild_IfHashMatchesFailedBuild(t *testing.T) {
 
 	reqBody := map[string]interface{}{
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  aptPkgs,
 		"pipPackages":  pipPkgs,
 		"envVariables": envVars,
@@ -441,7 +441,7 @@ func TestCreateCustomImage_Drift_ImmediateBuild(t *testing.T) {
 
 	reqBody := map[string]interface{}{
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  []string{"git"},
 		"pipPackages":  []string{"numpy"},
 		"envVariables": map[string]string{},
@@ -504,7 +504,7 @@ func TestCreateCustomImage_Drift_GracePeriod(t *testing.T) {
 
 	reqBody := map[string]interface{}{
 		"profileName":  "cuda-python-scientific",
-		"baseImage":    "kasmweb/ubuntu-sharing-desktop:1.14.0",
+		"baseImage":    "registry.local/vdi/base-debian:latest",
 		"aptPackages":  []string{"git"},
 		"pipPackages":  []string{"numpy"},
 		"envVariables": map[string]string{},

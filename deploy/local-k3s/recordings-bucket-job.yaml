@@ -1,0 +1,53 @@
+# Crée le bucket `recordings` dans le MinIO local (chantier 3), idempotent
+# (--ignore-existing) : les enregistrements de session sont uploadés par le
+# backend sous recordings/<namespace>/<session>/<fichier>.mp4.
+# Aucune lifecycle policy n'est posée sur le bucket : la rétention SNDS 180 j
+# est appliquée par la purge backend (internal/recordings).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-recordings-bucket
+  labels:
+    app.kubernetes.io/part-of: kube-vdi
+spec:
+  backoffLimit: 10
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: kube-vdi
+        job-name: minio-recordings-bucket
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mc
+          # Épinglé sur une release MinIO : pas de `latest` dans un manifest
+          # (reproductibilité + pas de saut de version silencieux en CI).
+          image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+          env:
+            # Credentials lus depuis le Secret dev-only : aucune valeur
+            # d'identifiant en clair dans le manifest du Job.
+            - name: MC_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: portal-backend-secrets
+                  key: VDI_RECORDINGS_S3_ACCESS_KEY
+            - name: MC_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: portal-backend-secrets
+                  key: VDI_RECORDINGS_S3_SECRET_KEY
+          command:
+            - /bin/sh
+            - -c
+            - |
+              until mc alias set local http://minio.kube-vdi.svc.cluster.local:9000 "$MC_ACCESS_KEY" "$MC_SECRET_KEY"; do
+                echo "minio not ready yet, retrying"
+                sleep 2
+              done
+              mc mb --ignore-existing local/recordings
+              mc ls local/recordings
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]

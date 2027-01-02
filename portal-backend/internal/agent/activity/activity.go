@@ -60,12 +60,16 @@ var errSessionGone = errors.New("session no longer exists")
 
 // Config identifies the desktop session to the backend and carries the three
 // injectable detector seams (so the leg is unit-testable without a live
-// desktop, mirroring internal/agent/clipboard's Apply seam). Nil detectors and
-// a nil Client default to the real implementations / a bounded client.
+// desktop). Nil detectors and a nil Client default to the real
+// implementations / a bounded client.
 type Config struct {
 	APIBase string
 	UserID  string
 	Name    string
+	// Username is the guest login the desktop/terminal legs run under
+	// (chantier 1). It drives the default XAUTHORITY (/home/<Username>/
+	// .Xauthority) and the account the terminal detectors `sudo -u`.
+	Username string
 
 	// VisualIdle reports X11 idle time; below visualIdleThreshold == active.
 	VisualIdle func(context.Context) (time.Duration, error)
@@ -94,9 +98,12 @@ func Run(ctx context.Context, cfg Config) {
 	if interval == 0 {
 		interval = Interval
 	}
+	username := cfg.Username
 	visualIdle := cfg.VisualIdle
 	if visualIdle == nil {
-		visualIdle = detectVisualIdle
+		visualIdle = func(ctx context.Context) (time.Duration, error) {
+			return detectVisualIdle(ctx, username)
+		}
 	}
 	compute := cfg.Compute
 	if compute == nil {
@@ -104,7 +111,9 @@ func Run(ctx context.Context, cfg Config) {
 	}
 	terminalActive := cfg.TerminalActive
 	if terminalActive == nil {
-		terminalActive = detectTerminalActive
+		terminalActive = func(ctx context.Context) (bool, error) {
+			return detectTerminalActive(ctx, username)
+		}
 	}
 
 	backoff := minBackoff

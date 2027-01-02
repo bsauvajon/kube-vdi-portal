@@ -35,6 +35,19 @@ type VdiProfileSpec struct {
 	// resolves to enabled - callers must check for nil to distinguish
 	// "not configured" from an explicit false.
 	ClipboardEnabled *bool `json:"clipboardEnabled,omitempty"`
+	// PrintingEnabled, MicrophoneEnabled, WebcamEnabled and AudioEnabled are
+	// the operator-configured (GPO) Selkies session options served on the
+	// heartbeat response. Same *bool semantics as ClipboardEnabled: nil
+	// falls through to the next link in the resolution chain (built-in
+	// default false).
+	PrintingEnabled   *bool `json:"printingEnabled,omitempty"`
+	MicrophoneEnabled *bool `json:"microphoneEnabled,omitempty"`
+	WebcamEnabled     *bool `json:"webcamEnabled,omitempty"`
+	AudioEnabled      *bool `json:"audioEnabled,omitempty"`
+	// RecordingEnabled drives the Selkies session recorder on the guest agent
+	// (chantier 3). Same *bool semantics as above: nil falls through to the
+	// next link in the resolution chain, whose built-in default is true.
+	RecordingEnabled *bool `json:"recordingEnabled,omitempty"`
 }
 
 type VdiProfile struct {
@@ -139,7 +152,12 @@ type VdiBuildJobList struct {
 // ==========================================
 
 type VdiSessionSpec struct {
-	User                     string             `json:"user"`
+	User string `json:"user"`
+	// Username is the sanitized, filesystem-safe login name (Claims.Username())
+	// the guest account is created under. spec.user is the opaque OIDC sub
+	// claim and is never usable as a POSIX login/path segment - same split as
+	// VdiBatchJobSpec.
+	Username                 string             `json:"username,omitempty"`
 	DisplayName              string             `json:"displayName"`
 	ProfileName              string             `json:"profileName"`
 	CustomImageName          string             `json:"customImageName,omitempty"`
@@ -173,7 +191,6 @@ type SessionStatus struct {
 	Status                  string `json:"status"` // "ARRÊTÉE" | "EN COURS DE COMPILATION" | "DÉMARRÉE" | "Pending" | "Error"
 	IP                      string `json:"ip,omitempty"`
 	VncPort                 int    `json:"vncPort,omitempty"`
-	VncToken                string `json:"vncToken,omitempty"`
 	NodeName                string `json:"nodeName,omitempty"`
 	ResourceTier            string `json:"resourceTier,omitempty"`
 	LastActiveTime          string `json:"lastActiveTime,omitempty"`
@@ -192,6 +209,9 @@ type SessionStatus struct {
 	// StopReason records why the session was last stopped automatically (e.g.
 	// "inactivity"). Set only by the sweeper; absent for a manual stop.
 	StopReason string `json:"stopReason,omitempty"`
+	// DesktopStack identifie la pile de bureau invité de la session
+	// (toujours "selkies") ; conservé pour compatibilité API/CRD.
+	DesktopStack string `json:"desktopStack,omitempty"`
 }
 
 type VdiSession struct {
@@ -216,9 +236,9 @@ type VdiBatchJobSpec struct {
 	// Username is the sanitized, filesystem-safe name (Claims.Username()) used
 	// for the NFS home export path. spec.user is the opaque OIDC sub claim and
 	// is never usable as a path segment - same split as VdiSessionSpec.
-	Username        string             `json:"username,omitempty"`
-	DisplayName     string             `json:"displayName"`
-	CustomImageName string             `json:"customImageName"`
+	Username        string `json:"username,omitempty"`
+	DisplayName     string `json:"displayName"`
+	CustomImageName string `json:"customImageName"`
 	// ProfileName selects the base VdiProfile whose spec.image boots when no
 	// custom image is set (AD-3: the batch VMI boots the same disk artifact as
 	// the interactive session).
@@ -233,7 +253,7 @@ type VdiBatchJobSpec struct {
 const BatchJobStatusScheduled = "Scheduled"
 
 type BatchJobStatus struct {
-	Status         string `json:"status"` // "Pending" | "Scheduled" | "Running" | "Completed" | "Failed"
+	Status         string `json:"status"`                // "Pending" | "Scheduled" | "Running" | "Completed" | "Failed"
 	ExecutionID    string `json:"executionId,omitempty"` // VMI UID
 	IP             string `json:"ip,omitempty"`
 	StartTime      string `json:"startTime,omitempty"`

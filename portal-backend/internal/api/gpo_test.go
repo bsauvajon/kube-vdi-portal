@@ -192,7 +192,7 @@ func TestUpsertGlobalProfile_MockMode_CreatesWhenAbsent(t *testing.T) {
 	ClearMockStore()
 	delete(store.profiles, GlobalProfileName)
 
-	spec := buildGlobalProfileSpec(boolPtr(false), 999, []string{"*.env"})
+	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, nil, 999, []string{"*.env"})
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -214,7 +214,7 @@ func TestUpsertGlobalProfile_MockMode_UpdatesWhenPresent(t *testing.T) {
 	store.profiles[GlobalProfileName] = map[string]interface{}{"clipboardEnabled": true}
 	store.mu.Unlock()
 
-	spec := buildGlobalProfileSpec(boolPtr(false), 0, nil)
+	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, nil, 0, nil)
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -231,7 +231,7 @@ func TestUpsertGlobalProfile_LiveMode_CreatesWhenAbsent(t *testing.T) {
 	_, cleanup := newAgentFakeClient()
 	defer cleanup()
 
-	spec := buildGlobalProfileSpec(boolPtr(true), 4096, nil)
+	spec := buildGlobalProfileSpec(boolPtr(true), nil, nil, nil, nil, nil, 4096, nil)
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -251,7 +251,7 @@ func TestUpsertGlobalProfile_LiveMode_UpdatesWhenPresent(t *testing.T) {
 	_, cleanup := newAgentFakeClient(existing)
 	defer cleanup()
 
-	spec := buildGlobalProfileSpec(boolPtr(false), 0, nil)
+	spec := buildGlobalProfileSpec(boolPtr(false), nil, nil, nil, nil, nil, 0, nil)
 	if err := upsertGlobalProfile(context.Background(), spec); err != nil {
 		t.Fatalf("upsertGlobalProfile() error = %v", err)
 	}
@@ -286,5 +286,182 @@ func TestResolveEffectivePolicy_ZeroThresholdApplied(t *testing.T) {
 	if policy.AutoApproveMaxSizeBytes != 0 {
 		t.Errorf("AutoApproveMaxSizeBytes = %d, want 0 (explicit zero must not fall through to default %d)",
 			policy.AutoApproveMaxSizeBytes, DefaultAutoApproveMaxSizeBytes)
+	}
+}
+
+// --- Chantier 2: session options GPO ---
+
+func TestResolveEffectivePolicy_MockMode_SessionOptionDefaults(t *testing.T) {
+	ClearMockStore()
+	delete(store.profiles, GlobalProfileName)
+
+	policy, _, err := ResolveEffectivePolicy(context.Background(), "")
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+	}
+	if !policy.ClipboardEnabled {
+		t.Errorf("ClipboardEnabled = false, want true (built-in default)")
+	}
+	if policy.PrintingEnabled {
+		t.Errorf("PrintingEnabled = true, want false (built-in default)")
+	}
+	if policy.MicrophoneEnabled {
+		t.Errorf("MicrophoneEnabled = true, want false (built-in default)")
+	}
+	if policy.WebcamEnabled {
+		t.Errorf("WebcamEnabled = true, want false (built-in default)")
+	}
+	if policy.AudioEnabled {
+		t.Errorf("AudioEnabled = true, want false (built-in default)")
+	}
+}
+
+func TestResolveEffectivePolicy_MockMode_SessionOptionsChain(t *testing.T) {
+	cases := []struct {
+		field string
+		def   bool
+		get   func(EffectivePolicy) bool
+	}{
+		{"clipboardEnabled", true, func(p EffectivePolicy) bool { return p.ClipboardEnabled }},
+		{"printingEnabled", false, func(p EffectivePolicy) bool { return p.PrintingEnabled }},
+		{"microphoneEnabled", false, func(p EffectivePolicy) bool { return p.MicrophoneEnabled }},
+		{"webcamEnabled", false, func(p EffectivePolicy) bool { return p.WebcamEnabled }},
+		{"audioEnabled", false, func(p EffectivePolicy) bool { return p.AudioEnabled }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			ClearMockStore()
+			delete(store.profiles, GlobalProfileName)
+			delete(store.profiles, "image-option")
+
+			// Built-in default.
+			policy, _, err := ResolveEffectivePolicy(context.Background(), "")
+			if err != nil {
+				t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+			}
+			if tc.get(policy) != tc.def {
+				t.Errorf("default %s = %v, want %v", tc.field, tc.get(policy), tc.def)
+			}
+
+			// Global profile overrides the built-in default (explicit false
+			// for clipboard against its true default).
+			store.mu.Lock()
+			store.profiles[GlobalProfileName] = map[string]interface{}{tc.field: !tc.def}
+			store.mu.Unlock()
+			policy, _, err = ResolveEffectivePolicy(context.Background(), "")
+			if err != nil {
+				t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+			}
+			if tc.get(policy) != !tc.def {
+				t.Errorf("global override %s = %v, want %v", tc.field, tc.get(policy), !tc.def)
+			}
+
+			// Image profile overrides the global profile.
+			store.mu.Lock()
+			store.profiles["image-option"] = map[string]interface{}{tc.field: tc.def}
+			store.mu.Unlock()
+			policy, _, err = ResolveEffectivePolicy(context.Background(), "image-option")
+			if err != nil {
+				t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+			}
+			if tc.get(policy) != tc.def {
+				t.Errorf("image override %s = %v, want %v", tc.field, tc.get(policy), tc.def)
+			}
+
+			// Image profile leaving the field unset falls through to global.
+			store.mu.Lock()
+			store.profiles["image-option"] = map[string]interface{}{"autoApproveMaxSizeBytes": int64(123)}
+			store.mu.Unlock()
+			policy, _, err = ResolveEffectivePolicy(context.Background(), "image-option")
+			if err != nil {
+				t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+			}
+			if tc.get(policy) != !tc.def {
+				t.Errorf("image unset %s = %v, want global value %v", tc.field, tc.get(policy), !tc.def)
+			}
+
+			// Explicit false on the image profile beats an explicit true on
+			// the global profile (including clipboard against its default).
+			store.mu.Lock()
+			store.profiles[GlobalProfileName] = map[string]interface{}{tc.field: true}
+			store.profiles["image-option"] = map[string]interface{}{tc.field: false}
+			store.mu.Unlock()
+			policy, _, err = ResolveEffectivePolicy(context.Background(), "image-option")
+			if err != nil {
+				t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+			}
+			if tc.get(policy) {
+				t.Errorf("explicit false image %s = true, want false", tc.field)
+			}
+		})
+	}
+}
+
+func TestResolveEffectivePolicy_LiveMode_SessionOptionsChain(t *testing.T) {
+	global := agentProfileObject(GlobalProfileName, nil)
+	_ = unstructured.SetNestedField(global.Object, false, "spec", "printingEnabled")
+	_ = unstructured.SetNestedField(global.Object, true, "spec", "microphoneEnabled")
+	_ = unstructured.SetNestedField(global.Object, true, "spec", "webcamEnabled")
+	_ = unstructured.SetNestedField(global.Object, true, "spec", "audioEnabled")
+	image := agentProfileObject("image-profile", nil)
+	_ = unstructured.SetNestedField(image.Object, true, "spec", "printingEnabled")
+	_ = unstructured.SetNestedField(image.Object, false, "spec", "webcamEnabled")
+	_, cleanup := newAgentFakeClient(global, image)
+	defer cleanup()
+
+	policy, _, err := ResolveEffectivePolicy(context.Background(), "image-profile")
+	if err != nil {
+		t.Fatalf("ResolveEffectivePolicy() error = %v", err)
+	}
+	if !policy.ClipboardEnabled {
+		t.Errorf("ClipboardEnabled = false, want true (built-in default)")
+	}
+	if !policy.PrintingEnabled {
+		t.Errorf("PrintingEnabled = false, want true (image profile wins)")
+	}
+	if !policy.MicrophoneEnabled {
+		t.Errorf("MicrophoneEnabled = false, want true (falls through to global)")
+	}
+	if policy.WebcamEnabled {
+		t.Errorf("WebcamEnabled = true, want false (image profile wins)")
+	}
+	if !policy.AudioEnabled {
+		t.Errorf("AudioEnabled = false, want true (falls through to global)")
+	}
+}
+
+func TestHashPolicy_ChangesWithEachSessionOption(t *testing.T) {
+	base := EffectivePolicy{ClipboardEnabled: true, AutoApproveMaxSizeBytes: 100}
+	baseHash := hashPolicy(base)
+
+	// Stable when nothing changes.
+	if again := hashPolicy(base); again != baseHash {
+		t.Fatalf("hashPolicy is not stable: %s != %s", again, baseHash)
+	}
+
+	mutations := []struct {
+		name   string
+		mutate func(*EffectivePolicy)
+	}{
+		{"clipboardEnabled", func(p *EffectivePolicy) { p.ClipboardEnabled = false }},
+		{"printingEnabled", func(p *EffectivePolicy) { p.PrintingEnabled = true }},
+		{"microphoneEnabled", func(p *EffectivePolicy) { p.MicrophoneEnabled = true }},
+		{"webcamEnabled", func(p *EffectivePolicy) { p.WebcamEnabled = true }},
+		{"audioEnabled", func(p *EffectivePolicy) { p.AudioEnabled = true }},
+	}
+	seen := map[string]string{baseHash: "base"}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			p := base
+			tc.mutate(&p)
+			h := hashPolicy(p)
+			if h == baseHash {
+				t.Errorf("changing %s left hashPolicy unchanged", tc.name)
+			}
+			if other, dup := seen[h]; dup {
+				t.Errorf("hashPolicy collision between %s and %s", tc.name, other)
+			}
+			seen[h] = tc.name
+		})
 	}
 }

@@ -20,7 +20,6 @@ type sessionTarget struct {
 	Name      string
 	IP        string
 	VncPort   int64
-	VncToken  string
 }
 
 var (
@@ -37,10 +36,6 @@ var (
 // status == Running and status.ip != "". Works in both live and mock mode.
 // The namespace is ALWAYS derived from the authenticated identity, never
 // from request-controlled input - this is the inter-user isolation invariant.
-//
-// VncToken is returned as-is, possibly empty: requiring a non-empty VNC
-// token is a VNC-specific rule, enforced by HijackVncConnection, not by this
-// shared resolver (the application-port proxy has no such requirement).
 func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarget, error) {
 	namespace := security.HashUserNamespace(userID)
 	target := sessionTarget{Namespace: namespace, Name: name, VncPort: 8443}
@@ -75,8 +70,6 @@ func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarg
 			target.VncPort = port
 		}
 
-		vncToken, _, _ := unstructured.NestedString(session.Object, "status", "vncToken")
-		target.VncToken = vncToken
 		return target, nil
 	}
 
@@ -112,7 +105,5 @@ func resolveSessionTarget(ctx context.Context, userID, name string) (sessionTarg
 		target.VncPort = int64(portInt)
 	}
 
-	vncToken, _ := sess["vncToken"].(string)
-	target.VncToken = vncToken
 	return target, nil
 }

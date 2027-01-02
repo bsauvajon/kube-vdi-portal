@@ -60,8 +60,6 @@ spec:
                   type: string
                 vncPort:
                   type: integer
-                vncToken:
-                  type: string
                 nodeName:
                   type: string
                 resourceTier:
@@ -95,6 +93,10 @@ spec:
                 firstAgentHeartbeatTime:
                   type: string
                 stopReason:
+                  type: string
+                # Guest desktop stack (always "selkies"). Must be declared
+                # here or the API server prunes it from status.
+                desktopStack:
                   type: string
       additionalPrinterColumns:
         - name: Applied-Policy-Hash
