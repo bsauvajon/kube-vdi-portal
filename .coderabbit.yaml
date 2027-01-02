@@ -1,0 +1,158 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Règles de revue de Kube-VDI. Elles répètent CONTRIBUTING.md et les ADR du
+# dépôt pour que la première passe automatique (CodeRabbit) attrape ce que les
+# mainteneurs demandent. Toute évolution d'une règle projet se fait ici ET dans
+# CONTRIBUTING.md.
+language: fr
+early_access: false
+reviews:
+  profile: chill
+  high_level_summary: true
+  collapse_walkthrough: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+    # Par défaut CodeRabbit met la revue automatique en pause après 5 pushes
+    # revus ; 0 garde une revue à chaque push (cf. CONTRIBUTING.md).
+    auto_pause_after_reviewed_commits: 0
+    # Les PR de bump de dépendances sont exemptées d'issue et mergées
+    # automatiquement quand la CI est verte : pas de revue CodeRabbit.
+    ignore_usernames:
+      - "dependabot[bot]"
+      - "renovate[bot]"
+  path_filters:
+    - "!**/node_modules/**"
+    - "!**/dist/**"
+    - "!**/dist-operator/**"
+    - "!docs/archive/**"
+  path_instructions:
+    - path: "portal-backend/**/*.go"
+      instructions: |
+        Modèle de sécurité et règles du backend Go (voir CONTRIBUTING.md et CLAUDE.md) :
+        - Isolation : chaque utilisateur vit dans son namespace `vdi-<md5(userId)>`
+          (HashUserNamespace / HashUserID, internal/security). Toute route qui résout
+          une ressource doit dériver le namespace du userId authentifié ; flagger une
+          route qui accepte un namespace ou un nom de ressource arbitraire du client.
+        - Authentification : les routes sensibles (/vnc-token, /approved-snippets,
+          /custom-images, proxy VNC, /api/v1/operator/*) exigent OIDC
+          (OIDCAuthMiddleware) ou l'allowlist opérateur (fail-closed,
+          internal/security/operator.go). Flagger une route sensible qui lit
+          seulement X-User-Id sans middleware. X-User-Id n'est fiable qu'en mode
+          dev/mock (VDI_LOCAL_MODE) : ne jamais l'accepter en production.
+        - Mode dual mock/live : chaque handler vérifie DynamicClient != nil. Tout
+          chemin live doit avoir son pendant mock et des tests unitaires
+          (ClearMockStore() entre les tests, `go test -race` passe en CI).
+        - Secrets : ne jamais logguer ni renvoyer de secret (tokens, kubeconfig,
+          valeurs de VdiSecret). Le journal d'audit (auditMiddleware, export_log.go)
+          ne doit contenir aucune donnée sensible : seulement des métadonnées
+          (userId, ip, sessionId, hash SHA-256, taille) — pas le contenu des
+          fichiers, ni mot de passe, ni token.
+        - Exécution de commandes : pas de shell avec une entrée de requête ; utiliser
+          exec.CommandContext avec arguments séparés et timeout.
+        - Concurrence : propager r.Context(), fermer corps/rows, aucune goroutine
+          sans mécanisme d'arrêt.
+        - Entrées : validation (taille, format, allow-list) avant tout appel
+          Kubernetes ou toute écriture disque.
+    - path: "portal-backend/internal/security/**/*.go"
+      instructions: |
+        Cœur de sécurité : HashUserNamespace, vérification JWT/JWKS OIDC, tokens
+        visuels VNC à usage unique, sessions actives, allowlist opérateur
+        fail-closed, credentials d'agent/tunnel/git. Toute modification est un
+        changement de sécurité : flagger tout assouplissement (skip de vérification
+        de signature, acceptation d'un token non signé hors VDI_LOCAL_MODE=true,
+        comparaison non constant-time, token réutilisable, valeur par défaut
+        permissive). L'absence de OIDC_JWKS_URL ne désactive la vérification qu'en
+        mode local explicite. Chaque changement doit venir avec un test.
+    - path: "portal-backend/internal/controllers/**/*.go"
+      instructions: |
+        Boucles de réconciliation Kubernetes. Vérifier : idempotence, requeue avec
+        backoff, pas de panic sur objet nil/inconnu, gestion des conflits
+        (resourceVersion), pas de fuite de goroutine. AD-1 : l'unité d'exécution
+        batch est un VirtualMachineInstance headless, jamais un Job batch/v1
+        (garde automatisée en CI sur batch_controller.go).
+    - path: "portal-backend/internal/proxy/**/*.go"
+      instructions: |
+        Proxy WebSocket VNC et proxy de port applicatif : vérifier
+        l'authentification avant hijack, l'autorisation par session (possesseur ou
+        opérateur), la validation de l'hôte/port cible (pas de SSRF ni
+        contournement des NetworkPolicies), les limites de taille, la fermeture des
+        deux côtés et la journalisation d'audit des ouvertures/fermetures.
+    - path: "portal-backend/pkg/apis/vdi/v1alpha1/types.go"
+      instructions: |
+        Source de vérité des CRD. Toute modification doit être accompagnée de la
+        régénération des types TypeScript (`make generate-types` → shared.ts dans
+        portal-frontend et portal-operator) et de la mise à jour des schémas dans
+        deploy/crds/ si le schéma change. Flagger si l'un des deux manque.
+    - path: "portal-frontend/src/**/*.{ts,tsx}"
+      instructions: |
+        Portail utilisateur (ADR-05) : zéro code d'administration (pas d'appel
+        /api/v1/operator/*, pas de composant opérateur). Ne jamais éditer
+        src/types/shared.ts à la main (généré par `make generate-types`). React 19 +
+        TypeScript strict : pas de `any` non justifié, pas de
+        dangerouslySetInnerHTML avec des données dynamiques. `npm run lint` et
+        `npm run build` doivent passer.
+    - path: "portal-operator/src/**/*.{ts,tsx}"
+      instructions: |
+        Console opérateur : codebase indépendante (ADR-05). Aucun import croisé
+        depuis ou vers portal-frontend — dupliquer, ne pas partager. Ne jamais
+        éditer src/types/shared.ts à la main. Vérifier que chaque endpoint
+        /api/v1/operator/* appelé existe et reste fail-closed côté backend.
+    - path: "deploy/**"
+      instructions: |
+        Manifests Kubernetes. Les placeholders `__NOM__` de deploy/production/ ne
+        doivent jamais être remplacés par de vraies valeurs dans le dépôt (secrets,
+        IP, domaines réels) : flagger toute valeur en dur. `make
+        validate-production-packaging` (kustomize + kubeconform) doit passer. Toute
+        modification de CRD reste cohérente avec pkg/apis/vdi/v1alpha1/types.go.
+        Vérifier les NetworkPolicies (zero-trust par namespace utilisateur) et le
+        moindre privilège des ServiceAccounts, RBAC et securityContext.
+    - path: ".github/workflows/**"
+      instructions: |
+        Ne jamais exposer de secrets dans un workflow `pull_request` venant d'un
+        fork. Signaler toute permission (`permissions:`) plus large que nécessaire
+        et préférer les actions épinglées par SHA pour les actions tierces.
+    - path: "scripts/**"
+      instructions: |
+        Scripts shell : `set -euo pipefail`, pas de `eval`, variables quotées,
+        nettoyage des fichiers temporaires. ShellCheck doit passer.
+  pre_merge_checks:
+    title:
+      mode: warning
+    description:
+      mode: warning
+    issue_assessment:
+      mode: warning
+    custom_checks:
+      - name: "Issue liée requise"
+        mode: error
+        uses_linked_issues: true
+        instructions: |
+          La PR doit lier une issue GitHub existante : mot-clé de fermeture dans le
+          corps (« Closes #N », « Fixes #N » ou « Resolves #N ») ou lien via le
+          panneau Development. Échouer si aucune issue n'est liée. Exceptions : PR
+          ouvertes par Dependabot ou Renovate, ou PR portant le label `no-issue`
+          (même exemption que le check CI `Issue linked`).
+  tools:
+    golangci-lint:
+      enabled: true
+      config_file: "portal-backend/.golangci.yml"
+    eslint:
+      enabled: true
+    shellcheck:
+      enabled: true
+    hadolint:
+      enabled: true
+    yamllint:
+      enabled: true
+    markdownlint:
+      enabled: false
+    actionlint:
+      enabled: true
+    zizmor:
+      enabled: true
+    gitleaks:
+      enabled: true
+knowledge_base:
+  web_search:
+    enabled: false

@@ -6,6 +6,22 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Kube-VDI is a self-service portal for provisioning isolated virtual desktop environments (VDI) in a Kubernetes cluster. Users can create/start/stop KubeVirt-backed VMs (KasmWeb desktops), build custom container images via Kaniko, run batch GPU jobs, and manage user secrets. The backend connects to Kubernetes via `client-go` dynamic client; when no kubeconfig is available it falls back to an in-process mock store.
 
+## Development workflow (mandatory)
+
+- **Issue first.** Every change starts with a GitHub issue (`bug_report` or
+  `feature_request` template). If none exists, create it (`gh issue create`)
+  before writing code or opening a branch. Never push directly to `main`.
+- **Branch + PR.** Work on `feat/<slug>` or `fix/<slug>`; open a pull request
+  whose body contains `Closes #<issue>`. The CI check `Issue linked` fails any
+  PR without a linked issue (exempt: Dependabot/Renovate, or the `no-issue`
+  label).
+- **CodeRabbit reviews every PR.** Its project rules live in `.coderabbit.yaml`
+  (repeating this file and CONTRIBUTING.md). Read the walkthrough and inline
+  comments, fix what is right, reply (`@coderabbitai ...`) where it is wrong,
+  and resolve the conversations before merging.
+- **Merge only when CI is green and review conversations are resolved.** Report
+  the real CI state; never claim green or merged without live evidence.
+
 ## Commands
 
 ### Backend (Go)
