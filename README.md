@@ -158,15 +158,20 @@ la remplace pas.
 
 ### Required status checks
 
-Pour garantir qu'aucune régression de packaging n'est mergée, configurez la
-protection de branche `main` (Settings → Branches → Branch protection rules)
-pour exiger, avant tout merge — GitHub affiche ces checks par leur `name:` de
-workflow, pas par l'ID du job YAML :
+La branche `main` est protégée par le ruleset `protect-main` (Settings →
+Rules → Rulesets) : PR obligatoire, squash seul, conversations de revue à
+résoudre, et ces checks requis avant tout merge — GitHub les affiche par leur
+`name:` de workflow, pas par l'ID du job YAML :
 - `Backend Lint`
 - `Backend Tests & Build`
 - `Frontend Lint & Build`
 - `Operator Console Lint & Build`
 - `Production Packaging Validation`
+- `E2E Port Proxy (mock)`
+- `Issue linked` (PR liée à une issue, cf. `CONTRIBUTING.md`)
+- `CodeRabbit` (revue automatique, cf. `.coderabbit.yaml`)
 
-Ceci doit être fait manuellement dans les paramètres du dépôt GitHub — un
-fichier de workflow ne peut pas, à lui seul, rendre un check obligatoire.
+L'installation de l'application GitHub `coderabbitai` et l'activation du
+ruleset sont des prérequis mainteneur, faits dans les paramètres du dépôt
+GitHub — un fichier de workflow ne peut pas, à lui seul, rendre un check
+obligatoire.

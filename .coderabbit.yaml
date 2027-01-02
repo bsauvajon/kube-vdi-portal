@@ -13,6 +13,9 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    # Par défaut CodeRabbit met la revue automatique en pause après 5 pushes
+    # revus ; 0 garde une revue à chaque push (cf. CONTRIBUTING.md).
+    auto_pause_after_reviewed_commits: 0
   path_filters:
     - "!**/node_modules/**"
     - "!**/dist/**"
@@ -122,8 +125,9 @@ reviews:
         instructions: |
           La PR doit lier une issue GitHub existante : mot-clé de fermeture dans le
           corps (« Closes #N », « Fixes #N » ou « Resolves #N ») ou lien via le
-          panneau Development. Échouer si aucune issue n'est liée. Exception : PR
-          ouvertes par Dependabot ou Renovate.
+          panneau Development. Échouer si aucune issue n'est liée. Exceptions : PR
+          ouvertes par Dependabot ou Renovate, ou PR portant le label `no-issue`
+          (même exemption que le check CI `Issue linked`).
   tools:
     golangci-lint:
       enabled: true

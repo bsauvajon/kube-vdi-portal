@@ -9,7 +9,6 @@ on:
     types: [opened, edited, synchronize, reopened, labeled, unlabeled]
 
 permissions:
-  contents: read
   pull-requests: read
   issues: read
 
@@ -35,5 +34,5 @@ jobs:
               --jq '.closingIssuesReferences[] | "#" + (.number | tostring) + " " + .title'
             exit 0
           fi
-          echo "::error::Aucune issue liée. Ajoutez « Closes #<numéro> » dans le corps de la PR, ou liez l'issue via le panneau Development."
+          echo "::error::Aucune issue liée. Ajoutez « Closes #<numéro> » dans le corps de la PR (le check se relance). Sinon, liez l'issue via le panneau Development, puis relancez le job « Issue linked » (le panneau ne redéclenche pas ce check)."
           exit 1

@@ -32,9 +32,14 @@ contributeur humain.
    check `CodeRabbit` est vert, les conversations sont résolues ; un mainteneur
    merge sur `main` (squash).
 
-> La branche `main` est protégée : PR obligatoire, conversations de revue
-> résolues, checks requis (CI, `Issue linked`, `CodeRabbit`). La CI s'exécute
-> sur chaque push/PR.
+> La branche `main` est protégée par le ruleset `protect-main` : PR
+> obligatoire, conversations de revue résolues. Checks requis, par leur nom
+> exact : `Backend Lint`, `Backend Tests & Build`, `Frontend Lint & Build`,
+> `Operator Console Lint & Build`, `Production Packaging Validation`,
+> `E2E Port Proxy (mock)`, `Issue linked`, `CodeRabbit`. L'installation de
+> l'application CodeRabbit et l'activation du ruleset sont des prérequis
+> mainteneur, faits dans les réglages GitHub du dépôt (un workflow ne peut pas
+> rendre un check obligatoire). La CI s'exécute sur chaque push/PR.
 
 ## Revue automatique (CodeRabbit)
 
