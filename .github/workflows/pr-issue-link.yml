@@ -1,0 +1,39 @@
+name: PR Issue Link
+
+# Règle du workflow de développement (CONTRIBUTING.md) : chaque modification passe
+# par une issue. Ce job échoue si la PR ne lie aucune issue GitHub.
+# Exemptions : PR Dependabot/Renovate, ou label `no-issue` posé explicitement.
+# Le job `Issue linked` est requis par la protection de branche de `main`.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  issue-link:
+    name: Issue linked
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'renovate[bot]' &&
+      !contains(github.event.pull_request.labels.*.name, 'no-issue')
+    steps:
+      - name: Check the PR links an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          linked=$(gh pr view "$PR_NUMBER" --json closingIssuesReferences --jq '.closingIssuesReferences | length')
+          if [ "$linked" -gt 0 ]; then
+            echo "OK : la PR lie $linked issue(s) :"
+            gh pr view "$PR_NUMBER" --json closingIssuesReferences \
+              --jq '.closingIssuesReferences[] | "#" + (.number | tostring) + " " + .title'
+            exit 0
+          fi
+          echo "::error::Aucune issue liée. Ajoutez « Closes #<numéro> » dans le corps de la PR, ou liez l'issue via le panneau Development."
+          exit 1
